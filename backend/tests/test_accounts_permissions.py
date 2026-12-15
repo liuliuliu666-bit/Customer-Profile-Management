@@ -750,7 +750,9 @@ class MigrationTest(TestCase):
             accounts.add_account(store, "other-admin", PASSWORD, "admin")
             command = [sys.executable, "scripts/promote_superadmin.py", "--root", str(root),
                        "--username", "named-admin"]
-            env = {**os.environ, "PYTHONPATH": str(Path(__file__).resolve().parents[2])}
+            # 子进程中文输出固定 UTF-8，避免 Windows 本地代码页导致确定性测试解码失败。
+            env = {**os.environ, "PYTHONPATH": str(Path(__file__).resolve().parents[2]),
+                   "PYTHONIOENCODING": "utf-8"}
             first = subprocess.run(command, cwd=Path(__file__).resolve().parents[2], env=env,
                                    capture_output=True, text=True, encoding="utf-8", check=True)
             self.assertIn("已升级", first.stdout)

@@ -27,8 +27,8 @@ class Workbench(unittest.TestCase):
         self.store.worker.shutdown()
         self.folder.cleanup()
 
-    def request(self, path, body=None, expected=200, *, send_origin=True):
-        request = Request(self.url + path)
+    def request(self, path, body=None, expected=200, *, send_origin=True, method=None):
+        request = Request(self.url + path, method=method)
         if body is not None:
             request.data = json.dumps(body).encode()
             request.add_header("Content-Type", "application/json")
@@ -101,7 +101,8 @@ class Workbench(unittest.TestCase):
             restarted.worker.shutdown()
 
     def test_import_validation_and_loopback_origin(self):
-        self.assertEqual(self.request("/api/batches", {"mode": "example"}, 403, send_origin=False)["error"], "invalid_origin")
+        self.assertEqual(self.request("/api/batches", None, 403, send_origin=False, method="POST")["error"],
+                         "invalid_origin")
         files = [{"path": "../outside.txt", "data": "QQ=="}]
         self.assertEqual(self.request("/api/batches", {"mode": "folder", "name": "1Example", "files": files}, 400)["error"],
                          "invalid_upload")
