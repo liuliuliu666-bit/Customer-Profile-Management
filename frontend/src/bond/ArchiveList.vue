@@ -1,16 +1,24 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, ref, watch, watchEffect } from "vue";
-import { useRoute } from "vue-router";
+import { computed, nextTick, onBeforeUnmount, ref, watch, watchEffect } from "vue";
+import { onBeforeRouteLeave, useRoute } from "vue-router";
 import {
   type BatchDeleteResult, type BatchPackageCase, type BatchPackageReport,
   type CaseSummary, type CaseStats, type RegistryCounts,
   emptyFilters, isAdmin, can, caseQuality, caseStatus, caseTypeLabel, formatDateTime, caseDetailPath,
   parsePackageSummary, readArchiveList, saveArchiveList
 } from "./contract";
+import {
+  archiveListScope, archiveListScrollTarget, clearArchiveListPosition,
+  readArchiveListPosition, saveArchiveListPosition, type ArchiveListPositionSnapshot
+} from "./archive-list-position";
 import { api, session } from "./session";
 import { localRecognition } from "./recognition-mode";
 
 const route = useRoute();
+const listScope = computed(() => archiveListScope(route.name));
+const pendingPosition = ref<ArchiveListPositionSnapshot | null>(
+  readArchiveListPosition(session.state.user, listScope.value)
+);
 const admin = computed(() => isAdmin(session.state.user));
 const canCreate = computed(() => can(session.state.user, "case.create"));
 const canPackage = computed(() => can(session.state.user, "case.package"));
@@ -42,6 +50,9 @@ const progressOpen = ref(false);
 const progressExporting = ref(false);
 const progressRange = ref<{ start: string; end: string }>({ start: "", end: "" });
 let active: AbortController | null = null;
+let restoreFrame = 0;
+let restoreStarted = false;
+let mounted = true;
 
 const STATUS_META: Record<BatchPackageCase["status"], { tag: "success" | "warning" | "danger"; label: string }> = {
   exported: { tag: "success", label: "已导出" },
@@ -149,11 +160,35 @@ function addressStatus(row: CaseSummary) {
   }
 }
 
+function findCaseAnchor(caseNo: string) {
+  return Array.from(document.querySelectorAll<HTMLElement>("[data-case-no]"))
+    .find(element => element.dataset.caseNo === caseNo);
+}
+
+function restorePositionAfterRender() {
+  const position = pendingPosition.value;
+  if (!position || restoreStarted) return;
+  restoreStarted = true;
+  void nextTick(() => {
+    if (!mounted) return;
+    restoreFrame = requestAnimationFrame(() => {
+      restoreFrame = 0;
+      if (!mounted) return;
+      const anchor = findCaseAnchor(position.caseNo);
+      const anchorDocumentTop = anchor ? window.scrollY + anchor.getBoundingClientRect().top : null;
+      window.scrollTo(0, archiveListScrollTarget(anchorDocumentTop, position));
+      clearArchiveListPosition(session.state.user, position.scope);
+      pendingPosition.value = null;
+    });
+  });
+}
+
 async function load(background = false) {
   active?.abort();
   const request = new AbortController();
   active = request;
   const epoch = session.state.epoch;
+  let loaded = false;
   const stillCurrent = () => active === request && !request.signal.aborted && epoch === session.state.epoch;
   if (!background) {
     loading.value = true;
@@ -171,6 +206,7 @@ async function load(background = false) {
     total.value = result.total;
     stats.value = result.stats;
     registry.value = {};
+    loaded = true;
     // The existing list obtains registry counts from a separate read-only endpoint.
     void api.registryCounts(request.signal).then(({ counts }) => {
       if (stillCurrent()) registry.value = counts || {};
@@ -183,7 +219,10 @@ async function load(background = false) {
     registry.value = {};
     error.value = failure instanceof Error ? failure.message : "无法读取档案列表";
   } finally {
-    if (active === request) loading.value = false;
+    if (active === request) {
+      loading.value = false;
+      if (loaded) restorePositionAfterRender();
+    }
   }
 }
 
@@ -219,7 +258,22 @@ watch([form, applied, page, pageSize], () => {
 watchEffect(() => {
   if (route.name === "owners") ownerInput.value?.focus();
 }, { flush: "post" });
-onBeforeUnmount(() => active?.abort());
+onBeforeRouteLeave(to => {
+  if (to.name !== "case-detail" || !session.state.user) return;
+  const caseNo = typeof to.params.caseNo === "string" ? to.params.caseNo : "";
+  if (!caseNo) return;
+  const anchor = findCaseAnchor(caseNo);
+  saveArchiveListPosition(session.state.user, listScope.value, {
+    caseNo,
+    viewportTop: anchor ? anchor.getBoundingClientRect().top : null,
+    fallbackScrollY: window.scrollY
+  });
+});
+onBeforeUnmount(() => {
+  mounted = false;
+  if (restoreFrame) cancelAnimationFrame(restoreFrame);
+  active?.abort();
+});
 </script>
 
 <template>
@@ -308,7 +362,8 @@ onBeforeUnmount(() => active?.abort());
         <el-table-column v-if="!inTrash" type="selection" width="44" reserve-selection />
         <el-table-column prop="case_no" label="档案编号" min-width="150">
           <template #default="{ row }">
-            <router-link v-if="!inTrash" class="archive-detail-link" :to="caseDetailPath(row.case_no, route.name === 'owners')">{{ row.case_no }}</router-link>
+            <router-link v-if="!inTrash" class="archive-detail-link" :data-case-no="row.case_no"
+                         :to="caseDetailPath(row.case_no, route.name === 'owners')">{{ row.case_no }}</router-link>
             <span v-else>{{ row.display_no || row.case_no }}</span>
           </template>
         </el-table-column>
@@ -367,7 +422,8 @@ onBeforeUnmount(() => active?.abort());
               <div v-for="item in row.materials.review" :key="item"><el-tag type="warning">{{ item }}</el-tag></div>
               <div v-if="row.materials.unclassified">{{ row.materials.unclassified }} 份材料类型待确认</div>
               <span v-if="row.materials.state === 'complete'">材料齐全</span>
-              <router-link v-else :to="{ path: caseDetailPath(row.case_no), query: { append: '1', ...(admin ? { from: 'owners' } : {}) } }">补传材料</router-link>
+              <router-link v-else :data-case-no="row.case_no"
+                           :to="{ path: caseDetailPath(row.case_no), query: { append: '1', ...(admin ? { from: 'owners' } : {}) } }">补传材料</router-link>
             </template>
           </template>
         </el-table-column>
