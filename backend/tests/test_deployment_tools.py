@@ -7,7 +7,7 @@ from io import StringIO
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from threading import Thread
-from unittest import TestCase
+from unittest import TestCase, skipUnless
 from unittest.mock import Mock, patch
 import json
 import os
@@ -162,6 +162,7 @@ class ReleaseBackupTest(TestCase):
             with redirect_stdout(StringIO()), self.assertRaises(SystemExit):
                 release_tools.verify_backup(Namespace(backup=str(backup)))
 
+    @skipUnless(os.name == "nt", "Windows robocopy fallback")
     def test_windows_copy_falls_back_to_robocopy_for_long_paths(self):
         with TemporaryDirectory() as directory:
             source = Path(directory) / "source"
