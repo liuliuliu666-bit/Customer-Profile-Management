@@ -1,0 +1,17 @@
+{
+  "compilerOptions": {
+    "target": "ESNext",
+    "module": "ESNext",
+    "moduleResolution": "bundler",
+    "strict": true,
+    "skipLibCheck": true,
+    "isolatedModules": true,
+    "lib": ["ESNext", "DOM"],
+    "paths": { "@/*": ["./src/*"] },
+    "types": ["node", "vite/client", "element-plus/global"]
+  },
+  "include": [
+    "src/bond/**/*.ts", "src/bond/**/*.vue", "src/main.ts", "src/App.vue",
+    "src/layout/index.vue", "vite.config.ts"
+  ]
+}

@@ -1,0 +1,9 @@
+[Unit]
+Description=BOND API and evidence worker health alert
+
+[Service]
+Type=oneshot
+User=bond
+Group=bond
+EnvironmentFile=-/etc/bond/health.env
+ExecStart=/srv/bond/current/.venv/bin/python /srv/bond/current/deploy/bond_health_alert.py

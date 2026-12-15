@@ -1,0 +1,28 @@
+[Unit]
+Description=BOND address evidence browser worker
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=bond
+Group=bond
+UMask=0077
+WorkingDirectory=/srv/bond/current
+EnvironmentFile=/etc/bond/address-evidence.env
+Environment=BOND_EVIDENCE_WORKER_MODE=subprocess
+ExecStart=/usr/bin/xvfb-run -a -s "-screen 0 1600x1200x24" /srv/bond/current/.venv/bin/python -B -u -m backend.app.workers.address_evidence_worker
+Restart=always
+RestartSec=3
+KillSignal=SIGTERM
+TimeoutStopSec=45
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/srv/bond-data /var/log/bond
+StandardOutput=append:/var/log/bond/address-evidence-worker.log
+StandardError=append:/var/log/bond/address-evidence-worker.log
+
+[Install]
+WantedBy=multi-user.target

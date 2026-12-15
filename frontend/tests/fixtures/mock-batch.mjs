@@ -1,0 +1,182 @@
+import { createHash, randomUUID } from "node:crypto";
+import { setTimeout as wait } from "node:timers/promises";
+import limits from "../../src/bond/batch-limits.json" with { type: "json" };
+
+const sha = bytes => createHash("sha256").update(bytes).digest("hex");
+const isActive = batch => ["uploading", "failed"].includes(batch.status);
+const isIssue = file => ["problem", "skipped", "missing"].includes(file.status);
+const isReady = file => isIssue(file) || ["uploaded", "finalized"].includes(file.status);
+const chunkSize = 128;
+const token = () => randomUUID().replaceAll("-", "");
+const sum = (items, select) => items.reduce((total, item) => total + select(item), 0);
+
+function publicFile({ chunks, bytes, ...file }, includeIndexes = false) {
+  return includeIndexes ? { ...file, completed_chunks: [...chunks.keys()].sort((a, b) => a - b),
+    missing_chunks: Array.from({ length: file.chunk_count }, (_, index) => index).filter(index => !chunks.has(index)) } : file;
+}
+
+function accounting(cases) {
+  const built = cases.filter(item => item.case_no);
+  const count = status => built.filter(item => item.recognition_status === status).length;
+  return {
+    manifest_files: sum(cases, item => item.file_count),
+    received_files: sum(cases, item => item.received_count ?? 0),
+    deduped_files: sum(cases, item => item.dedupe_count ?? 0),
+    mounted_files: sum(cases, item => item.mounted_count ?? 0),
+    cases: cases.length, built_cases: built.length,
+    recognized_cases: count("succeeded") + count("needs_review"),
+    recognized_clean: count("succeeded"), needs_review: count("needs_review"),
+    recognition_failed: count("failed"),
+    recognition_pending: built.length - count("succeeded") - count("needs_review") - count("failed")
+  };
+}
+
+function publicBatch({ owner, cases, ...batch }, includeCases = true, includeFiles = true) {
+  const summary = { ...batch, uploaded_bytes: sum(cases, item => sum(item.files, file => file.uploaded_bytes)) };
+  if (!includeCases) return summary;
+  const detailed = cases.map(({ files, ...item }) => {
+    const received = files.filter(file => ["uploaded", "finalized"].includes(file.status)).length;
+    const mounted = item.case_no ? files.filter(file => file.status === "finalized").length : 0;
+    return { ...item, uploaded_bytes: sum(files, file => file.uploaded_bytes),
+      received_count: received, mounted_count: mounted, dedupe_count: 0,
+      ...(includeFiles ? { files: files.map(file => publicFile(file)) } : {}) };
+  });
+  return { ...summary, cases: detailed, accounting: accounting(detailed) };
+}
+
+async function read(request, limit) {
+  let size = 0;
+  const blocks = [];
+  for await (const block of request.iterator({ destroyOnReturn: false })) {
+    size += block.length;
+    if (size > limit) return null;
+    blocks.push(block);
+  }
+  return Buffer.concat(blocks);
+}
+
+export function mockBatchRoute({ delay, now, createArchive, allowedExtensions, demoFailures = false }) {
+  const batches = new Map();
+  return async (request, respond, user, url) => {
+    const path = url.pathname.slice("/api/upload-batches".length).split("/").filter(Boolean).map(decodeURIComponent);
+    const send = (status, detail) => respond(status, { detail });
+    const visible = batch => batch && (user.role === "admin" || batch.owner === user.id);
+    if (!path.length) {
+      if (request.method === "GET") {
+        const activeOnly = url.searchParams.get("active_only") !== "false";
+        const limit = Number(url.searchParams.get("limit")) || 20;
+        return respond(200, { items: [...batches.values()].reverse().filter(batch => visible(batch) && (!activeOnly || isActive(batch)))
+          .slice(0, limit).map(batch => publicBatch(batch, false)) });
+      }
+      if (request.method === "POST") {
+        const { note = "", case_type, cases } = JSON.parse((await read(request, 32 * 1024 * 1024))?.toString() || "null") ?? {};
+        if (!["own", "client"].includes(case_type)) return send(400, "请选择档案类型：自有公司(own) 或 客户公司(client)");
+        if (!Array.isArray(cases) || !cases.length || cases.length > limits.maxBatchCases) {
+          return send(400, "每批最多 " + limits.maxBatchCases + " 个公司目录，请减少选择或拆成新批次。");
+        }
+        const keys = new Set();
+        const groups = [];
+        for (const { folder_key, folder_name, files } of cases) {
+          if (!folder_key || !folder_name || keys.has(folder_key) || !files?.length) return send(400, "文件夹无效或重复");
+          keys.add(folder_key);
+          const paths = new Set();
+          for (const { name, relative_path, size } of files) {
+            const extension = /\.([^.]+)$/.exec(name)?.[1].toLowerCase();
+            if (!relative_path || paths.has(relative_path) || !allowedExtensions.has(extension) || !Number.isSafeInteger(size) || size < 0) {
+              return send(400, "文件路径、类型或大小无效");
+            }
+            paths.add(relative_path);
+          }
+          groups.push({ token: token(), folder_key, folder_name, case_no: null, status: "uploading",
+            file_count: files.length, total_bytes: sum(files, file => file.size),
+            files: files.map(({ name, relative_path, size, mime }) => ({
+              token: token(), original_name: name, relative_path, size, mime, status: size ? "pending" : "problem",
+              error: size ? null : "空文件（0 字节），待补充资料", sha256: null,
+              uploaded_bytes: 0, uploaded_chunks: 0, chunk_size: chunkSize, chunk_count: Math.ceil(size / chunkSize), chunks: new Map()
+            })) });
+        }
+        const total = sum(groups, group => group.total_bytes);
+        const count = sum(groups, group => group.files.length);
+        if (count > limits.maxBatchFiles || total > 50 * 1024 ** 3 || groups.some(group => group.files.some(file => file.size > 5 * 1024 ** 3))) {
+          return send(400, "每批最多 20,000 份材料，请拆成新批次。");
+        }
+        const batch = { token: token(), owner: user.id, case_type, note, cases: groups, status: "uploading",
+          total_cases: groups.length, total_files: count, total_bytes: total,
+          created_at: new Date(now()).toISOString(), expires_at: new Date(now() + 72 * 3600000).toISOString() };
+        batches.set(batch.token, batch);
+        return respond(201, { batch: publicBatch(batch) });
+      }
+    }
+
+    const batch = batches.get(path[0]);
+    if (!visible(batch)) return send(404, "批量上传任务不存在");
+    if (path.length === 1 && request.method === "GET") {
+      return respond(200, { batch: publicBatch(batch, true, url.searchParams.get("include_files") !== "false") });
+    }
+    if (path.length === 2 && path[1] === "cancel" && request.method === "POST") {
+      if (batch.status === "completed") return send(409, "已完成批次不能取消");
+      batch.status = "cancelled";
+      for (const group of batch.cases.filter(group => group.status !== "queued")) {
+        group.status = "cancelled";
+        for (const file of group.files) { file.chunks.clear(); file.bytes = undefined; }
+      }
+      return respond(200, { batch: publicBatch(batch, true, false) });
+    }
+    if (path[1] === "files") {
+      const file = batch.cases.flatMap(group => group.files).find(file => file.token === path[2]);
+      if (!file) return send(404, "上传文件不存在");
+      const result = () => respond(200, { file: publicFile(file, true) });
+      if (path.length === 3 && request.method === "GET") return result();
+      if (!isActive(batch)) return send(409, "批次当前状态不允许继续上传");
+      if (path[3] === "chunks" && path.length === 5 && request.method === "PUT") {
+        const index = Number(path[4]);
+        if (!Number.isInteger(index) || index < 0 || index >= file.chunk_count) return send(404, "分片序号无效");
+        const expected = Math.min(chunkSize, file.size - index * chunkSize);
+        const bytes = await read(request, expected);
+        if (!bytes || bytes.length !== expected) return send(400, "分片大小不正确");
+        if (sha(bytes) !== request.headers["x-chunk-sha256"]?.toLowerCase()) return send(400, "分片 SHA256 校验失败");
+        if (delay) await wait(delay + index % 6 * 40);
+        if (request.aborted || request.socket.destroyed) return;
+        if (!isActive(batch) || isReady(file)) return send(409, "文件当前状态不允许继续上传");
+        if (demoFailures && file.original_name === "拒收演示.txt") {
+          return send(422, { code: "upload_file_rejected", file_token: file.token, can_skip: true, message: "合成拒收：文件内容不可用" });
+        }
+        file.chunks.set(index, bytes);
+        file.uploaded_chunks = file.chunks.size;
+        file.uploaded_bytes = sum([...file.chunks.values()], chunk => chunk.length);
+        return result();
+      }
+      if (path[3] === "complete" && request.method === "POST") {
+        if (isReady(file)) return result();
+        if (file.chunks.size !== file.chunk_count) return send(409, "文件分片尚未上传完整");
+        file.bytes = Buffer.concat(Array.from({ length: file.chunk_count }, (_, i) => file.chunks.get(i)));
+        file.sha256 = sha(file.bytes);
+        file.status = "uploaded";
+        return result();
+      }
+      if (path[3] === "skip" && request.method === "POST") {
+        if (["uploaded", "finalized"].includes(file.status)) return send(409, "已完成文件不能跳过");
+        const { reason } = JSON.parse((await read(request, 2048))?.toString() || "{}");
+        file.error = String(reason || "上传失败，已跳过").slice(0, 200);
+        file.status = "skipped";
+        file.chunks.clear();
+        return result();
+      }
+    }
+    if (path[1] === "cases" && path[3] === "finalize" && request.method === "POST") {
+      if (batch.status === "cancelled") return send(409, "批次当前状态不允许创建档案");
+      const group = batch.cases.find(group => group.token === path[2]);
+      if (!group) return send(404, "批量上传文件夹不存在");
+      if (group.status === "queued") return respond(200, { status: "queued", case_no: group.case_no, job: null });
+      if (!group.files.every(isReady)) return send(409, "文件夹内仍有文件未上传完成");
+      const file_issues = group.files.filter(isIssue).map(file => ({ name: file.original_name, reason: file.error }));
+      const good = group.files.filter(file => file.status === "uploaded");
+      const { caseNo, job } = createArchive(batch, group, good, file_issues);
+      for (const file of good) { file.status = "finalized"; file.chunks.clear(); file.bytes = undefined; }
+      Object.assign(group, { case_no: caseNo, status: "queued" });
+      if (batch.cases.every(group => group.status === "queued")) batch.status = "completed";
+      return respond(200, { status: "queued", case_no: caseNo, job, file_issues, skipped_files: file_issues.map(item => item.name) });
+    }
+    return send(404, "不存在");
+  };
+}

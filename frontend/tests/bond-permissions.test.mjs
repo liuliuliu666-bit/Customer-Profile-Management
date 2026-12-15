@@ -1,0 +1,72 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import { readFile } from "node:fs/promises";
+import { can, createBondApi, menuFor, routeAccess } from "../src/bond/contract.ts";
+
+const user = { id: 1, username: "user", role: "user" };
+const admin = { id: 2, username: "admin", role: "admin" };
+const boss = { id: 3, username: "boss", role: "superadmin" };
+
+test("navigation and route guards follow server permissions, not role names alone", () => {
+  const limited = { ...user, permissions: ["address.view"] };
+  assert.deepEqual(menuFor(limited).map(item => item.path), ["/", "/address-reviews"]);
+  assert.equal(can(limited, "case.create"), false);
+  assert.deepEqual(routeAccess("/new", { permission: "case.create" }, null, limited), { name: "forbidden" });
+  assert.equal(routeAccess("/", { permission: "address.view" }, null, limited), true);
+  assert.equal(menuFor(admin).some(item => item.path === "/accounts"), true);
+  assert.equal(menuFor(admin).some(item => item.path === "/dashboard"), false);
+  assert.equal(menuFor({ ...admin, permissions: [...(admin.permissions ?? []), "dashboard.view"] })
+    .some(item => item.path === "/dashboard"), false);
+  assert.equal(menuFor(boss).some(item => item.path === "/dashboard"), true);
+});
+
+test("account writes send the CSRF header and stable API paths", async () => {
+  const calls = [];
+  const api = createBondApi(async (path, options) => {
+    calls.push([path, options]);
+    return Response.json({ id: 9, username: "target", role: "user", permissions: [] });
+  });
+  await api.register({ invite_code: "invite", username: "new", display_name: "New", password: "password123" });
+  await api.approveAccount(9);
+  await api.changeAccountRole(9, "user");
+  await api.setAccountPermissions(9, { "audit.view": true });
+  assert.deepEqual(calls.map(([path]) => path), [
+    "/api/auth/register", "/api/accounts/9/approve", "/api/accounts/9/role", "/api/accounts/9/permissions"
+  ]);
+  assert.ok(calls.every(([, options]) => options.headers.get("X-CSRF-Token") === "node-test-csrf"));
+});
+
+test("role policy API publishes versions and page is superadmin-writable", async () => {
+  const calls = [];
+  const api = createBondApi(async (path, options) => {
+    calls.push([path, options]);
+    return Response.json({ id: 2, version: 2, entries: [] });
+  });
+  await api.rolePolicies();
+  await api.rolePolicyVersion(1);
+  await api.publishRolePolicies([{ state: "California", company_type: "LLC",
+    responsible_roles: ["member"], review_roles: [], ignored_roles: [],
+    inactive_action: "review", terminal_action: "block", active: true }]);
+  assert.deepEqual(calls.map(([path]) => path), [
+    "/api/role-policies", "/api/role-policies/versions/1", "/api/role-policies/publish"
+  ]);
+  assert.equal(calls[2][1].method, "POST");
+  assert.equal(calls[2][1].headers.get("X-CSRF-Token"), "node-test-csrf");
+  const source = await readFile(new URL("../src/bond/RolePermissions.vue", import.meta.url), "utf8");
+  assert.match(source, /canEdit = computed\(\(\) => session\.state\.user\?\.role === "superadmin"\)/);
+  assert.match(source, /发布新版本/);
+  assert.match(source, /受影响州/);
+  assert.match(source, /openVersion/);
+});
+
+test("registration and dashboard routes are present and dashboard refreshes every 30 seconds", async () => {
+  const router = await readFile(new URL("../src/bond/router.ts", import.meta.url), "utf8");
+  const dashboard = await readFile(new URL("../src/bond/OwnerDashboard.vue", import.meta.url), "utf8");
+  assert.match(router, /path: "\/register"/);
+  assert.match(router, /path: "dashboard"/);
+  assert.match(router, /permission: "dashboard\.view"/);
+  assert.match(router, /superadmin: true/);
+  assert.match(dashboard, /30_000/);
+  assert.match(dashboard, /owner-skeleton/);
+  assert.match(dashboard, /v-if="!data"/);
+});

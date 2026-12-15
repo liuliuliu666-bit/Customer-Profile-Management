@@ -1,0 +1,871 @@
+"""真实批量入档的批次存储：分片接收、完整性校验与逐案终结。
+
+批次、公司组和文件状态存单档 Store 同库的 SQLite 表，分片与合并文件落
+在 Store 根目录的 upload-batches/ 下。终结时把一家公司已合并的材料交给
+Store.store_upload 建档并排队单档识别（复用既有 Worker、字段提取和证据
+定位）。终结回执、档案和任务同事务提交，提交后才清理临时数据。过期、
+取消和写入共用同一把锁，重启只清理已提交或已作废的数据。
+"""
+from functools import wraps
+from hashlib import sha256
+from math import ceil
+from pathlib import Path, PurePosixPath
+from threading import RLock
+import contextlib
+import json
+import os
+import re
+from collections import Counter
+import shutil
+import time
+import uuid
+from datetime import datetime, timezone
+
+from backend.app import storage_guard
+from backend.app.permissions import batch_scope
+from backend.app.services import company_sheet, local_recognition as recognition
+from backend.app.services import sheet_image_classifier
+from backend.app.storage import local_case_store
+from backend.app.storage.local_case_store import ApiError, MAX_FILES, MAX_TOTAL, iso_now, upload_file_limit
+
+CHUNK_SIZE = 8 * 1024**2          # 分片大小由服务端定义，前端按回执自适应。
+MAX_BATCH_CASES = 500             # 与 frontend/src/bond/batch-limits.json 一致。
+MAX_BATCH_FILES = 20000
+BATCH_TTL = 72 * 3600
+ACTIVE_BATCH = ("uploading",)
+READY = ("uploaded", "finalized", "problem", "skipped", "missing")
+ISSUE = ("problem", "skipped", "missing")
+MAX_SHEET_BYTES = 512 * 1024**2   # 「公司地址表」单文件上限。
+SHEET_IMAGE_LABELS = company_sheet.LABELS
+
+
+def token():
+    return uuid.uuid4().hex
+
+
+def chunk_count(size):
+    return max(1, ceil(size / CHUNK_SIZE))
+
+
+def serialized(method):
+    """同一存储中的过期、取消与写入互斥；状态复核在同一把锁内。"""
+    @wraps(method)
+    def run(self, *args, **kwargs):
+        with self.lock:
+            return method(self, *args, **kwargs)
+    return run
+
+
+def atomic_bytes(path, data):
+    staging = path.with_suffix(".part")
+    staging.write_bytes(data)
+    staging.replace(path)
+
+
+class UploadBatchStore:
+    def __init__(self, store):
+        self.cases = store
+        self.root = store.root / "upload-batches"
+        self.root.mkdir(exist_ok=True)
+        if self.root.resolve().parent != store.root or self.root.is_symlink():
+            raise ValueError("invalid_upload_directory")
+        self.lock = RLock()
+        with self.cases.db(write=True) as db:
+            db.executescript("""CREATE TABLE IF NOT EXISTS upload_batches (
+                token TEXT PRIMARY KEY, owner_id INTEGER NOT NULL REFERENCES accounts(id),
+                case_type TEXT NOT NULL, note TEXT NOT NULL DEFAULT '', status TEXT NOT NULL,
+                created_at TEXT NOT NULL, expires_at REAL NOT NULL);
+                CREATE TABLE IF NOT EXISTS upload_groups (
+                token TEXT PRIMARY KEY,
+                batch_token TEXT NOT NULL REFERENCES upload_batches(token) ON DELETE CASCADE,
+                folder_key TEXT NOT NULL, folder_name TEXT NOT NULL,
+                case_no TEXT, status TEXT NOT NULL);
+                CREATE TABLE IF NOT EXISTS upload_files (
+                token TEXT PRIMARY KEY,
+                group_token TEXT NOT NULL REFERENCES upload_groups(token) ON DELETE CASCADE,
+                original_name TEXT NOT NULL, relative_path TEXT NOT NULL,
+                size INTEGER NOT NULL, status TEXT NOT NULL, error TEXT, sha256 TEXT,
+                uploaded_bytes INTEGER NOT NULL DEFAULT 0, uploaded_chunks INTEGER NOT NULL DEFAULT 0);
+                CREATE INDEX IF NOT EXISTS upload_groups_batch ON upload_groups(batch_token);
+                CREATE INDEX IF NOT EXISTS upload_files_group ON upload_files(group_token);
+                CREATE TABLE IF NOT EXISTS upload_sheets (
+                token TEXT PRIMARY KEY,
+                batch_token TEXT NOT NULL REFERENCES upload_batches(token) ON DELETE CASCADE,
+                original_name TEXT NOT NULL, size INTEGER NOT NULL, status TEXT NOT NULL,
+                error TEXT, sha256 TEXT,
+                uploaded_bytes INTEGER NOT NULL DEFAULT 0, uploaded_chunks INTEGER NOT NULL DEFAULT 0);""")
+        with self.cases.db(write=True) as db:
+            columns = {row["name"] for row in db.execute("PRAGMA table_info(upload_batches)")}
+            if "number_base" not in columns:
+                db.execute("ALTER TABLE upload_batches ADD COLUMN number_base INTEGER NOT NULL DEFAULT 0")
+        with self.cases.db() as db:
+            closed = [row["token"] for row in db.execute(
+                "SELECT token FROM upload_batches WHERE status IN ('completed','cancelled','expired')")]
+            linked = db.execute("""SELECT g.batch_token, f.token FROM upload_files f
+                                 JOIN upload_groups g ON g.token=f.group_token
+                                 JOIN upload_batches b ON b.token=g.batch_token
+                                 WHERE g.status='queued' AND b.status='uploading'""").fetchall()
+        for batch in closed:
+            with contextlib.suppress(OSError):
+                self._discard(batch)
+        for file in linked:
+            self._clean_finalized(file["batch_token"], [file])
+
+    # ---- 序列化 ---------------------------------------------------------------
+
+    def public_file(self, row, detailed=False):
+        file = {key: row[key] for key in ("token", "original_name", "relative_path", "size", "status",
+                                          "error", "sha256", "uploaded_bytes", "uploaded_chunks")}
+        file.update(chunk_size=CHUNK_SIZE, chunk_count=chunk_count(row["size"]))
+        if detailed:
+            if row["status"] in ("uploaded", "finalized"):
+                indexes = list(range(file["chunk_count"]))
+            else:
+                directory = self.root / row["batch"] / row["token"]
+                indexes = sorted(int(path.name.split(".")[0]) for path in directory.glob("*.chunk"))
+            file.update(completed_chunks=indexes,
+                        missing_chunks=[index for index in range(file["chunk_count"]) if index not in indexes])
+        return file
+
+    def _groups(self, batch_token, include_files=True):
+        with self.cases.db() as db:
+            rows = db.execute("""SELECT g.*, c.result, c.edits, j.status AS job_status, j.id AS job_id, j.message,
+                                        (SELECT COUNT(*) FROM documents d WHERE d.case_no=g.case_no) AS mounted_count
+                                 FROM upload_groups g LEFT JOIN cases c ON c.case_no=g.case_no
+                                 LEFT JOIN jobs j ON j.id=(SELECT MAX(id) FROM jobs WHERE case_no=g.case_no)
+                                 WHERE g.batch_token=? ORDER BY g.rowid""", (batch_token,)).fetchall()
+            files = {}
+            for row in db.execute("""SELECT f.*, g.batch_token AS batch FROM upload_files f
+                                     JOIN upload_groups g ON g.token=f.group_token WHERE g.batch_token=?""",
+                                   (batch_token,)):
+                files.setdefault(row["group_token"], []).append(row)
+        groups = []
+        for row in rows:
+            members = files.get(row["token"], [])
+            group = {key: row[key] for key in ("token", "folder_key", "folder_name", "case_no", "status")}
+            received = sum(file["status"] in ("uploaded", "finalized") for file in members)
+            finalized = sum(file["status"] == "finalized" for file in members)
+            group.update(file_count=len(members), total_bytes=sum(file["size"] for file in members),
+                         uploaded_bytes=sum(file["uploaded_bytes"] for file in members),
+                         received_count=received,
+                         mounted_count=row["mounted_count"] or 0,
+                         dedupe_count=max(0, finalized - (row["mounted_count"] or 0)))
+            if row["case_no"]:
+                status = row["job_status"]
+                result, fields, checks = self.cases.reviewed_fields(row)
+                core = [field for field in fields if field["required"] and field["group"] != "contact"]
+                group["core_present"] = sum(bool(field["value"]) for field in core)
+                group["core_total"] = len(core)
+                group["low_confidence"] = sum(field.get("status") in ("low_confidence", "multiple_candidates")
+                                              for field in core)
+                group["subject_conflict"] = sum(field.get("status") == "subject_mismatch" for field in core)
+                group["value_conflict"] = sum(field.get("status") == "conflict" for field in core)
+                agent = result.get("agent_review") or {}
+                group["agent_calls"] = agent.get("calls", 0)
+                group["agent_success"] = agent.get("success", 0)
+                group["agent_timeout"] = agent.get("timeout", 0)
+                group["agent_ms"] = agent.get("elapsed_ms", 0)
+                reasons = {field["label"] + "未定位" for field in core if not field["value"]}
+                reasons.update(item["message"] for item in checks if item["status"] in ("error", "warn"))
+                group["quality_reasons"] = sorted(reasons)[:6]
+                if status == "succeeded" and any(item["status"] in ("error", "warn") for item in checks):
+                    status = "needs_review"
+                group.update(recognition_status=status, recognition_job_id=row["job_id"], recognition_message=row["message"])
+            if include_files:
+                group["files"] = [self.public_file(file) for file in members]
+            groups.append(group)
+        return groups
+
+    def public_sheet(self, row, detailed=False):
+        sheet = {key: row[key] for key in ("token", "original_name", "size", "status",
+                                           "error", "sha256", "uploaded_bytes", "uploaded_chunks")}
+        sheet.update(chunk_size=CHUNK_SIZE, chunk_count=chunk_count(row["size"]))
+        if detailed:
+            # 与材料分片一致：已合并（uploaded/parsed/problem）视为全部分片完成，
+            # 其余状态从磁盘读取实际接收的分片，供断点续传核对。
+            if row["status"] in ("uploaded", "parsed", "problem"):
+                indexes = list(range(sheet["chunk_count"]))
+            else:
+                directory = self.root / row["batch_token"] / "sheet"
+                indexes = sorted(int(path.name.split(".")[0]) for path in directory.glob("*.chunk"))
+            sheet.update(completed_chunks=indexes,
+                         missing_chunks=[index for index in range(sheet["chunk_count"]) if index not in indexes])
+        return sheet
+
+    def _sheet_row(self, batch_token):
+        with self.cases.db() as db:
+            row = db.execute("SELECT * FROM upload_sheets WHERE batch_token=?", (batch_token,)).fetchone()
+        return row
+
+    def public_batch(self, batch, include_cases=True, include_files=True):
+        with self.cases.db() as db:
+            counts = db.execute("""SELECT (SELECT COUNT(*) FROM upload_groups WHERE batch_token=?) AS groups,
+                                    COUNT(*) AS files, COALESCE(SUM(f.size), 0) AS total,
+                                    COALESCE(SUM(f.uploaded_bytes), 0) AS uploaded
+                                    FROM upload_files f JOIN upload_groups g ON g.token=f.group_token
+                                    WHERE g.batch_token=?""", (batch["token"],batch["token"])).fetchone()
+        detail = {key: batch[key] for key in ("token", "status", "case_type", "note", "created_at")}
+        detail["expires_at"] = _iso(batch["expires_at"])
+        detail.update(total_cases=counts["groups"], total_files=counts["files"], total_bytes=counts["total"],
+                      uploaded_bytes=counts["uploaded"])
+        sheet = self._sheet_row(batch["token"])
+        detail["sheet"] = self.public_sheet(sheet) if sheet else None
+        if not include_cases:
+            return detail
+        groups = self._groups(batch["token"], include_files)
+        detail["total_cases"] = len(groups)
+        detail["cases"] = groups
+        detail["accounting"] = self._accounting(groups)
+        return detail
+
+    @staticmethod
+    def _accounting(groups):
+        """批次对账：解释清单件数、实际接收、重复去重、实际挂载与建档识别进度。
+
+        manifest_files 是清单声明件数；received_files 只统计真正接收完成的
+        （uploaded + finalized），上传未完成或跳过/待补充件不会混入，避免误报。
+        """
+        def count(status):
+            return sum(group.get("recognition_status") == status for group in groups)
+        built = [group for group in groups if group["case_no"]]
+        recognized = [group for group in built if group.get("recognition_status") in ("succeeded", "needs_review")]
+        return {
+            "manifest_files": sum(group["file_count"] for group in groups),
+            "received_files": sum(group["received_count"] for group in groups),
+            "deduped_files": sum(group["dedupe_count"] for group in groups),
+            "mounted_files": sum(group["mounted_count"] for group in groups),
+            "cases": len(groups),
+            "built_cases": len(built),
+            "recognized_cases": len(recognized),
+            "recognized_clean": count("succeeded"),
+            "needs_review": count("needs_review"),
+            "recognition_failed": count("failed"),
+            "recognition_pending": len(built) - len(recognized) - count("failed"),
+            "core_present": sum(group.get("core_present", 0) for group in built),
+            "core_total": sum(group.get("core_total", 0) for group in built),
+            "incomplete_cases": sum(1 for group in built if group.get("core_present", 0) < group.get("core_total", 0)),
+            "quality_reasons": dict(Counter(reason for group in built for reason in group.get("quality_reasons", []))),
+            "source_insufficient_cases": sum(1 for group in built if group.get("core_present", 0) == 0),
+            "low_confidence_fields": sum(group.get("low_confidence", 0) for group in built),
+            "subject_conflicts": sum(group.get("subject_conflict", 0) for group in built),
+            "value_conflicts": sum(group.get("value_conflict", 0) for group in built),
+            "agent_calls": sum(group.get("agent_calls", 0) for group in built),
+            "agent_success": sum(group.get("agent_success", 0) for group in built),
+            "agent_timeout": sum(group.get("agent_timeout", 0) for group in built),
+            "agent_ms": sum(group.get("agent_ms", 0) for group in built),
+        }
+
+    # ---- 读取与过期 -----------------------------------------------------------
+
+    def _read(self, token, user):
+        scope, params = batch_scope(user, "owner_id", "owner")
+        with self.cases.db() as db:
+            batch = db.execute(
+                f"SELECT * FROM upload_batches WHERE token=? AND ({scope})",
+                [token, *params],
+            ).fetchone()
+        if batch is None:
+            raise ApiError(404, "批量上传任务不存在")
+        batch = dict(batch)
+        if batch["status"] == "uploading" and batch["expires_at"] < time.time():
+            with self.cases.db(write=True) as db:
+                db.execute("UPDATE upload_batches SET status='expired' WHERE token=? AND status='uploading'", (token,))
+            batch["status"] = "expired"
+            with contextlib.suppress(OSError):
+                self._discard(token)
+        return batch
+
+    @serialized
+    def list(self, user, active_only=True, limit=20):
+        scope, params = batch_scope(user, "b.owner_id", "owner")
+        # 顺带作废全部过期批次并清理分片，无需独立定时器。
+        with self.cases.db() as db:
+            stale = [row["token"] for row in db.execute(
+                "SELECT token FROM upload_batches WHERE status='uploading' AND expires_at < ?", (time.time(),))]
+        for token in stale:
+            with self.cases.db(write=True) as db:
+                db.execute("UPDATE upload_batches SET status='expired' WHERE token=? AND status='uploading'", (token,))
+            with contextlib.suppress(OSError):
+                self._discard(token)
+        with self.cases.db() as db:
+            rows = db.execute(f"""SELECT b.* FROM upload_batches b
+                                  WHERE {scope} ORDER BY b.created_at DESC, b.token""", params).fetchall()
+        items = []
+        for row in rows:
+            if active_only and row["status"] not in ACTIVE_BATCH:
+                continue
+            items.append(self.public_batch(dict(row), include_cases=False))
+            if len(items) >= max(1, limit):
+                break
+        return {"items": items}
+
+    @serialized
+    def get(self, token, user, include_files=True):
+        batch = self._read(token, user)
+        return self.public_batch(batch, True, include_files)
+
+    # ---- 创建 -----------------------------------------------------------------
+
+    def create(self, user, body):
+        case_type = body.get("case_type")
+        if case_type not in ("own", "client"):
+            raise ApiError(400, "请选择档案类型：自有公司(own) 或 客户公司(client)")
+        groups = body.get("cases")
+        note = body.get("note") or ""
+        if not isinstance(note, str) or len(note) > 500:
+            raise ApiError(400, "批次备注需为 500 字以内")
+        if not isinstance(groups, list) or not groups:
+            raise ApiError(400, "至少选择 1 个公司目录")
+        if len(groups) > MAX_BATCH_CASES:
+            raise ApiError(400, f"每批最多 {MAX_BATCH_CASES} 个公司目录，请减少选择或拆成新批次。")
+        keys, prepared = set(), []
+        for group in groups:
+            if (not isinstance(group, dict) or not isinstance(group.get("folder_key"), str)
+                    or not isinstance(group.get("folder_name"), str)
+                    or not group["folder_key"].strip() or not group["folder_name"].strip()
+                    or group["folder_key"] in keys or not isinstance(group.get("files"), list) or not group["files"]):
+                raise ApiError(400, "文件夹无效或重复")
+            keys.add(group["folder_key"])
+            paths, files = set(), []
+            for file in group["files"]:
+                if (not isinstance(file, dict) or not isinstance(file.get("name"), str)
+                        or not isinstance(file.get("relative_path"), str) or type(file.get("size")) is not int):
+                    raise ApiError(400, "文件路径、类型或大小无效")
+                name, path, size = file["name"], file["relative_path"], file["size"]
+                suffix = Path(name).suffix.lower()
+                if (not path or path in paths or suffix not in recognition.MIME or size < 0 or
+                        not name or len(name) > 240 or any(ord(char) < 32 or ord(char) == 127 for char in name)):
+                    raise ApiError(400, "文件路径、类型或大小无效")
+                paths.add(path)
+                status, error = "pending", None
+                if size == 0:
+                    status, error = "problem", "空文件（0 字节），待补充资料"
+                elif size > upload_file_limit(suffix):
+                    cap = upload_file_limit(suffix) // 1024**2
+                    status, error = "problem", f"文件超过 {cap} MiB 上限，待补充资料"
+                files.append({"token": token(), "name": name, "path": path, "size": size,
+                              "status": status, "error": error})
+            if len(files) > MAX_FILES:
+                raise ApiError(400, f"每个公司文件夹最多 {MAX_FILES} 份材料")
+            if sum(file["size"] for file in files) > MAX_TOTAL:
+                raise ApiError(400, f"单个公司文件夹总大小超过 {MAX_TOTAL // 1024**2} MiB 限制")
+            prepared.append((group["folder_key"], group["folder_name"], files))
+        if sum(len(files) for _, _, files in prepared) > MAX_BATCH_FILES:
+            raise ApiError(400, f"每批最多 {MAX_BATCH_FILES:,} 份材料，请拆成新批次。")
+        # 「公司地址表」与材料目录是本页的两个必传入口：没有表格就没有公司顺序、
+        # 无法给档案编号排序，也没法在导出时带上每行的四张截图。
+        sheet_info = body.get("company_sheet")
+        if (not isinstance(sheet_info, dict) or not isinstance(sheet_info.get("name"), str)
+                or not sheet_info["name"].strip() or type(sheet_info.get("size")) is not int
+                or not 0 < sheet_info["size"] <= MAX_SHEET_BYTES):
+            raise ApiError(400, "请上传「公司地址表」（xlsx 或 xlsm 任选其一）：材料目录与地址表都上传后才能进入分析")
+        batch_token = token()
+        with self.cases.db(write=True) as db:
+            # 排号基准 = 当日已占用序号的最大值：同一天上传多张原始表时，
+            # 每张表从上一张的末尾接着排（基准+行序），公司名顺序与档案编号
+            # 一一对应，不受文件夹完成上传先后影响。
+            day = local_case_store.beijing_day(datetime.now(timezone.utc))
+            used = [int(row["case_no"][8:]) for row in db.execute(
+                "SELECT case_no FROM cases WHERE case_no >= ? AND case_no < ?",
+                (day + "00", day + ":")) if re.fullmatch(r"[0-9]{2,4}", row["case_no"][8:])]
+            base = max(used, default=0)
+            db.execute("""INSERT INTO upload_batches(token,owner_id,case_type,note,status,created_at,expires_at,number_base)
+                           VALUES (?,?,?,?, 'uploading', ?, ?, ?)""",
+                       (batch_token, user["id"], case_type, note, iso_now(), time.time() + BATCH_TTL, base))
+            db.execute("""INSERT INTO upload_sheets(token,batch_token,original_name,size,status)
+                           VALUES (?,?,?,?,'uploading')""",
+                       (token(), batch_token, sheet_info["name"].strip(), sheet_info["size"]))
+            for folder_key, folder_name, files in prepared:
+                group_token = token()
+                db.execute("""INSERT INTO upload_groups(token,batch_token,folder_key,folder_name,status)
+                               VALUES (?,?,?,?, 'uploading')""", (group_token, batch_token, folder_key, folder_name))
+                db.executemany("""INSERT INTO upload_files(token,group_token,original_name,relative_path,size,status,error)
+                                  VALUES (?,?,?,?,?,?,?)""",
+                               [(file["token"], group_token, file["name"], file["path"], file["size"],
+                                 file["status"], file["error"]) for file in files])
+        return self.get(batch_token, user)
+
+    # ---- 分片接收 -------------------------------------------------------------
+
+    def _file(self, batch_token, file_token):
+        with self.cases.db() as db:
+            row = db.execute("""SELECT f.*, g.batch_token AS batch FROM upload_files f
+                                JOIN upload_groups g ON g.token=f.group_token WHERE f.token=?""",
+                             (file_token,)).fetchone()
+        if row is None or row["batch"] != batch_token:
+            raise ApiError(404, "上传文件不存在")
+        return row
+
+    @serialized
+    def file_state(self, batch_token, file_token, user):
+        self._read(batch_token, user)
+        return {"file": self.public_file(self._file(batch_token, file_token), detailed=True)}
+
+    @serialized
+    def put_chunk(self, batch_token, file_token, index, data, checksum, user):
+        # 统一走 _read：归属、权限与批次过期（含过期落盘与清理）只在一处判定。
+        # 过期批次不再接收分片；有效批次的正常续传与幂等重试保持不变。
+        batch = self._read(batch_token, user)
+        if batch["status"] not in ACTIVE_BATCH:
+            raise ApiError(409, "批次当前状态不允许继续上传")
+        with self.cases.db() as db:
+            file = db.execute("""SELECT f.*, g.batch_token AS batch FROM upload_files f
+                                JOIN upload_groups g ON g.token=f.group_token
+                                WHERE f.token=? AND g.batch_token=?""", (file_token, batch_token)).fetchone()
+        if file is None:
+            raise ApiError(404, "上传文件不存在")
+        if file["status"] == "uploaded":
+            # 分片齐全时就地合并后，同一分片的重复提交（网络重试）保持幂等；
+            # 幂等返回同样先验证序号、完整长度与 SHA256，再比对已接收内容，
+            # 非法请求不因文件已上传而绕过校验。已终结/跳过等其他终态不允许继续上传。
+            if type(index) is not int or index < 0 or index >= chunk_count(file["size"]):
+                raise ApiError(404, "分片序号无效")
+            expected = min(CHUNK_SIZE, file["size"] - index * CHUNK_SIZE)
+            if len(data) != expected:
+                raise ApiError(400, "分片大小不正确")
+            if sha256(data).hexdigest() != (checksum or "").lower():
+                raise ApiError(400, "分片 SHA256 校验失败")
+            received = (self.root / batch_token / file_token / "complete.data").read_bytes()
+            start = index * CHUNK_SIZE
+            if received[start:start + len(data)] == data:
+                with self.cases.db() as db:
+                    fresh = db.execute("""SELECT f.*, g.batch_token AS batch FROM upload_files f
+                                          JOIN upload_groups g ON g.token=f.group_token WHERE f.token=?""",
+                                        (file_token,)).fetchone()
+                return {"file": self.public_file(fresh, detailed=True)}
+            raise ApiError(409, "已接收分片与本次内容不符，请核对原目录")
+        if file["status"] in READY:
+            raise ApiError(409, "文件当前状态不允许继续上传")
+        if type(index) is not int or index < 0 or index >= chunk_count(file["size"]):
+            raise ApiError(404, "分片序号无效")
+        expected = min(CHUNK_SIZE, file["size"] - index * CHUNK_SIZE)
+        if len(data) != expected:
+            raise ApiError(400, "分片大小不正确")
+        if sha256(data).hexdigest() != (checksum or "").lower():
+            raise ApiError(400, "分片 SHA256 校验失败")
+        chunk = self.root / batch["token"] / file_token / f"{index:08d}.chunk"
+        if chunk.exists() and chunk.read_bytes() != data:
+            raise ApiError(409, "已接收分片与本次内容不符，请核对原目录")
+        if not chunk.exists():
+            storage_guard.ensure_capacity(self.cases.root, len(data))
+            chunk.parent.mkdir(parents=True, exist_ok=True)
+            atomic_bytes(chunk, data)
+            storage_guard.reserve(self.cases.root, len(data))
+        chunks = list(chunk.parent.glob("*.chunk"))
+        # 分片已齐全时就地合并为 complete.data：省去独立 complete 往返与二次哈希，
+        # 进度与状态在同一事务里提交。单分片直接改名并复用已验证哈希。
+        digest = None
+        if len(chunks) == chunk_count(file["size"]):
+            digest = self._merge_chunks(self.root / batch["token"] / file_token, chunks,
+                                         file["size"], verified=(checksum or "").lower())
+        with self.cases.db(write=True) as db:
+            if digest:
+                db.execute("""UPDATE upload_files SET status='uploaded', sha256=?, uploaded_bytes=?,
+                              uploaded_chunks=? WHERE token=?""",
+                           (digest, file["size"], chunk_count(file["size"]), file_token))
+            else:
+                db.execute("UPDATE upload_files SET uploaded_bytes=?, uploaded_chunks=? WHERE token=?",
+                           (sum(part.stat().st_size for part in chunks), len(chunks), file_token))
+        if digest:
+            for path in chunks:
+                with contextlib.suppress(OSError):
+                    path.unlink()
+        with self.cases.db() as db:
+            fresh = db.execute("""SELECT f.*, g.batch_token AS batch FROM upload_files f
+                                  JOIN upload_groups g ON g.token=f.group_token WHERE f.token=?""", (file_token,)).fetchone()
+        return {"file": self.public_file(fresh, detailed=True)}
+
+    def _merge_chunks(self, directory, chunks, size, verified=None):
+        """分片齐全后合并为 complete.data，返回整档哈希（单分片复用已验证哈希）。"""
+        indexes = sorted(int(path.name.split(".")[0]) for path in chunks)
+        target = directory / "complete.data"
+        if len(indexes) == 1 and verified:
+            os.replace(directory / f"{indexes[0]:08d}.chunk", target)
+            return verified
+        data = b"".join((directory / f"{index:08d}.chunk").read_bytes() for index in indexes)
+        if len(data) != size:
+            raise ApiError(409, "合并材料大小不一致，请重新核对原文件")
+        atomic_bytes(target, data)
+        return sha256(data).hexdigest()
+
+    @serialized
+    def complete(self, batch_token, file_token, user):
+        # 所有返回路径（含已上传的快速返回）都先做统一的批次归属与权限校验。
+        batch = self._read(batch_token, user)
+        with self.cases.db() as db:
+            file = db.execute("""SELECT f.*, g.batch_token AS batch FROM upload_files f
+                                JOIN upload_groups g ON g.token=f.group_token
+                                WHERE f.token=? AND g.batch_token=?""", (file_token, batch_token)).fetchone()
+        if file is None:
+            raise ApiError(404, "上传文件不存在")
+        if file["status"] == "uploaded":
+            return {"file": self.public_file(file, detailed=True)}
+        if file["status"] in READY:
+            return self.file_state(batch["token"], file_token, user)
+        if batch["status"] not in ACTIVE_BATCH:
+            raise ApiError(409, "批次当前状态不允许继续上传")
+        directory = self.root / batch["token"] / file_token
+        chunks = list(directory.glob("*.chunk"))
+        if len(chunks) != chunk_count(file["size"]):
+            raise ApiError(409, "文件分片尚未上传完整")
+        digest = self._merge_chunks(directory, chunks, file["size"])
+        with self.cases.db(write=True) as db:
+            db.execute("""UPDATE upload_files SET status='uploaded', sha256=?, uploaded_bytes=?, uploaded_chunks=?
+                          WHERE token=?""", (digest, file["size"], chunk_count(file["size"]), file_token))
+        for path in chunks:
+            with contextlib.suppress(OSError):
+                path.unlink()
+        with self.cases.db() as db:
+            fresh = db.execute("""SELECT f.*, g.batch_token AS batch FROM upload_files f
+                                  JOIN upload_groups g ON g.token=f.group_token WHERE f.token=?""", (file_token,)).fetchone()
+        return {"file": self.public_file(fresh, detailed=True)}
+
+    # ---- 公司地址表 -----------------------------------------------------------
+
+    def _sheet_directory(self, batch_token):
+        return self.root / batch_token / "sheet"
+
+    @serialized
+    def put_sheet_chunk(self, batch_token, index, data, checksum, user):
+        batch = self._read(batch_token, user)
+        if batch["status"] not in ACTIVE_BATCH:
+            raise ApiError(409, "批次当前状态不允许继续上传")
+        sheet = self._sheet_row(batch_token)
+        if sheet is None:
+            raise ApiError(404, "公司地址表不存在")
+        directory = self._sheet_directory(batch_token)
+        if sheet["status"] == "uploaded":
+            # 与材料分片一致：重复提交先完整校验，再比对已接收内容保持幂等。
+            if type(index) is not int or index < 0 or index >= chunk_count(sheet["size"]):
+                raise ApiError(404, "分片序号无效")
+            expected = min(CHUNK_SIZE, sheet["size"] - index * CHUNK_SIZE)
+            if len(data) != expected:
+                raise ApiError(400, "分片大小不正确")
+            if sha256(data).hexdigest() != (checksum or "").lower():
+                raise ApiError(400, "分片 SHA256 校验失败")
+            received = (directory / "complete.data").read_bytes()
+            start = index * CHUNK_SIZE
+            if received[start:start + len(data)] == data:
+                return {"sheet": self.public_sheet(sheet, detailed=True)}
+            raise ApiError(409, "已接收分片与本次内容不符，请核对原文件")
+        if sheet["status"] in ("parsed", "problem"):
+            raise ApiError(409, "公司地址表已处理完成，不能再继续上传")
+        if type(index) is not int or index < 0 or index >= chunk_count(sheet["size"]):
+            raise ApiError(404, "分片序号无效")
+        expected = min(CHUNK_SIZE, sheet["size"] - index * CHUNK_SIZE)
+        if len(data) != expected:
+            raise ApiError(400, "分片大小不正确")
+        if sha256(data).hexdigest() != (checksum or "").lower():
+            raise ApiError(400, "分片 SHA256 校验失败")
+        chunk = directory / f"{index:08d}.chunk"
+        if chunk.exists() and chunk.read_bytes() != data:
+            raise ApiError(409, "已接收分片与本次内容不符，请核对原文件")
+        if not chunk.exists():
+            storage_guard.ensure_capacity(self.cases.root, len(data))
+            directory.mkdir(parents=True, exist_ok=True)
+            atomic_bytes(chunk, data)
+            storage_guard.reserve(self.cases.root, len(data))
+        chunks = list(directory.glob("*.chunk"))
+        digest = None
+        if len(chunks) == chunk_count(sheet["size"]):
+            digest = self._merge_chunks(directory, chunks, sheet["size"], verified=(checksum or "").lower())
+        with self.cases.db(write=True) as db:
+            if digest:
+                db.execute("""UPDATE upload_sheets SET status='uploaded', sha256=?, uploaded_bytes=?,
+                              uploaded_chunks=? WHERE token=?""",
+                           (digest, sheet["size"], chunk_count(sheet["size"]), sheet["token"]))
+            else:
+                db.execute("UPDATE upload_sheets SET uploaded_bytes=?, uploaded_chunks=? WHERE token=?",
+                           (sum(part.stat().st_size for part in chunks), len(chunks), sheet["token"]))
+        if digest:
+            for path in chunks:
+                with contextlib.suppress(OSError):
+                    path.unlink()
+        # 用最新状态返回详细分片回执：合并完成时前端按全部分片完成处理。
+        return {"sheet": self.public_sheet(self._sheet_row(batch_token), detailed=True)}
+
+    def sheet_state(self, batch_token, user):
+        """断点续传查询：返回带 completed/missing_chunks 的地址表状态。"""
+        self._read(batch_token, user)
+        sheet = self._sheet_row(batch_token)
+        if sheet is None:
+            raise ApiError(404, "公司地址表不存在")
+        return self.public_sheet(sheet, detailed=True)
+
+    @serialized
+    def complete_sheet(self, batch_token, user):
+        """分片齐全后合并并解析地址表；解析在 complete 里完成，档案编号顺序依赖它。"""
+        batch = self._read(batch_token, user)
+        sheet = self._sheet_row(batch_token)
+        if sheet is None:
+            raise ApiError(404, "公司地址表不存在")
+        directory = self._sheet_directory(batch_token)
+        if sheet["status"] == "uploading":
+            if batch["status"] not in ACTIVE_BATCH:
+                raise ApiError(409, "批次当前状态不允许继续上传")
+            chunks = list(directory.glob("*.chunk"))
+            if len(chunks) != chunk_count(sheet["size"]):
+                raise ApiError(409, "公司地址表分片尚未上传完整")
+            digest = self._merge_chunks(directory, chunks, sheet["size"])
+            with self.cases.db(write=True) as db:
+                db.execute("""UPDATE upload_sheets SET status='uploaded', sha256=?, uploaded_bytes=?,
+                              uploaded_chunks=? WHERE token=?""",
+                           (digest, sheet["size"], chunk_count(sheet["size"]), sheet["token"]))
+            for path in chunks:
+                with contextlib.suppress(OSError):
+                    path.unlink()
+            sheet = self._sheet_row(batch_token)
+        if sheet["status"] in ("parsed", "problem"):
+            return {"sheet": self.public_sheet(sheet, detailed=True)}
+        if sheet["status"] != "uploaded":
+            raise ApiError(409, "公司地址表当前状态不允许解析")
+        try:
+            rows = company_sheet.parse((directory / "complete.data").read_bytes())
+        except company_sheet.SheetError as error:
+            with self.cases.db(write=True) as db:
+                db.execute("UPDATE upload_sheets SET status='problem', error=? WHERE token=?",
+                           (str(error), sheet["token"]))
+            raise ApiError(422, "公司地址表解析失败：" + str(error)) from None
+        except OSError:
+            with self.cases.db(write=True) as db:
+                db.execute("UPDATE upload_sheets SET status='problem', error=? WHERE token=?",
+                           ("已接收文件缺失，请重新上传", sheet["token"]))
+            raise ApiError(409, "公司地址表已接收文件缺失，请重新上传") from None
+        # 截图 OCR 交叉验证：与表头列位矛盾时在行告警里标注疑似错位。
+        # OCR 不可用时验证静默跳过，不阻塞解析。
+        cache_path = self.root / "sheet-classification.json"
+        cache = {}
+        if cache_path.exists():
+            with contextlib.suppress(OSError, ValueError):
+                cache = json.loads(cache_path.read_text(encoding="utf-8"))
+        sheet_image_classifier.verify_rows(self.cases.ocr, rows, cache)
+        with contextlib.suppress(OSError):
+            atomic_bytes(cache_path, json.dumps(cache, ensure_ascii=False).encode("utf-8"))
+        media = directory / "media"
+        media.mkdir(exist_ok=True)
+        manifest = []
+        for row in rows:
+            images = {}
+            for kind, (member, blob) in row.images.items():
+                filename = f"row{row.index:03d}-{kind}{PurePosixPath(member).suffix.lower()}"
+                atomic_bytes(media / filename, blob)
+                images[kind] = {"file": filename, "sha256": row.image_digests[kind]}
+            manifest.append({"index": row.index, "company": row.company,
+                             "officer": row.officer, "images": images,
+                             "credit_score": row.credit_score,
+                             "address": row.address, "phone": row.phone,
+                             "email": row.email, "password": row.password,
+                             "state_password": row.state_password,
+                             "price": row.price, "agent": row.agent,
+                             "warnings": row.warnings})
+        atomic_bytes(directory / "rows.json", json.dumps(manifest, ensure_ascii=False).encode("utf-8"))
+        with self.cases.db(write=True) as db:
+            db.execute("UPDATE upload_sheets SET status='parsed', error=NULL WHERE token=?", (sheet["token"],))
+        return {"sheet": self.public_sheet(self._sheet_row(batch_token), detailed=True), "rows": len(manifest)}
+
+    def _require_parsed_sheet(self, batch_token):
+        sheet = self._sheet_row(batch_token)
+        if sheet is None or sheet["status"] != "parsed":
+            raise ApiError(409, "请先上传「公司地址表」并完成解析：材料目录与地址表都传齐才能建档分析")
+        try:
+            return json.loads((self._sheet_directory(batch_token) / "rows.json").read_bytes())
+        except (OSError, ValueError):
+            raise ApiError(409, "公司地址表解析结果缺失，请重新上传地址表") from None
+
+    @staticmethod
+    def _match_sheet_row(rows, folder_name):
+        """目录名按法人名（其次公司名）对齐表格行；破折号前缀目录也能命中。"""
+        key = company_sheet.normalize_name(folder_name or "")
+        officers, companies = {}, {}
+        for row in rows:
+            if row.get("officer"):
+                officers.setdefault(company_sheet.normalize_name(row["officer"]), row)
+            if row.get("company"):
+                companies.setdefault(company_sheet.normalize_name(row["company"]), row)
+        return officers.get(key) or companies.get(key)
+
+    def _materialize_sheet_images(self, batch_token, group_token, case_no):
+        """把暂存的表格截图移交档案目录；终结回执丢失重试时也保持幂等。"""
+        stage = self._sheet_directory(batch_token) / ("stage-" + group_token)
+        if not stage.exists():
+            return
+        target = self.cases.sheet_image_dir(case_no)
+        target.mkdir(parents=True, exist_ok=True)
+        for path in stage.iterdir():
+            os.replace(path, target / path.name)
+        stage.rmdir()
+
+    @serialized
+    def skip(self, batch_token, file_token, reason, user):
+        batch = self._read(batch_token, user)
+        if batch["status"] not in ACTIVE_BATCH:
+            raise ApiError(409, "批次当前状态不允许继续上传")
+        file = self._file(batch["token"], file_token)
+        if file["status"] in ("uploaded", "finalized"):
+            raise ApiError(409, "已完成文件不能跳过")
+        error = (reason if isinstance(reason, str) else "")[:200] or "上传失败，已跳过"
+        with self.cases.db(write=True) as db:
+            db.execute("UPDATE upload_files SET status='skipped', error=? WHERE token=?", (error, file_token))
+        with contextlib.suppress(OSError):
+            self._discard_chunks(batch["token"], file_token)
+        return self.file_state(batch["token"], file_token, user)
+
+    def _discard_chunks(self, batch_token, file_token):
+        directory = self.root / batch_token / file_token
+        if directory.exists():
+            for path in directory.iterdir():
+                path.unlink()
+            directory.rmdir()
+
+    # ---- 终结与取消 -----------------------------------------------------------
+
+    @serialized
+    def finalize(self, batch_token, group_token, user):
+        batch = self._read(batch_token, user)
+        with self.cases.db() as db:
+            group = db.execute("SELECT * FROM upload_groups WHERE token=? AND batch_token=?",
+                               (group_token, batch["token"])).fetchone()
+            files = db.execute("SELECT * FROM upload_files WHERE group_token=? ORDER BY rowid",
+                               (group_token,)).fetchall()
+        if group is None:
+            raise ApiError(404, "批量上传文件夹不存在")
+        issues = [{"name": file["original_name"], "reason": file["error"]} for file in files if file["status"] in ISSUE]
+        if group["status"] == "queued":
+            self._clean_finalized(batch_token, files)
+            self._materialize_sheet_images(batch_token, group_token, group["case_no"])
+            return self._receipt(group["case_no"], issues)
+        if batch["status"] not in ACTIVE_BATCH:
+            raise ApiError(409, "批次当前状态不允许创建档案")
+        if not all(file["status"] in READY for file in files):
+            raise ApiError(409, "文件夹内仍有文件未上传完成")
+        good = [file for file in files if file["status"] == "uploaded"]
+        if not good:
+            raise ApiError(409, "该公司没有可入库的材料（全部为空或已跳过），请补充后重试")
+        # 建档前先定位「公司地址表」行：行序决定档案编号顺序，行内四张截图随档导出。
+        sheet_rows = self._require_parsed_sheet(batch["token"])
+        sheet_entry = self._match_sheet_row(sheet_rows, group["folder_name"])
+        if sheet_entry is None:
+            raise ApiError(409, "公司地址表中没有匹配「" + group["folder_name"] +
+                           "」的行（按法人名或公司名对齐），请核对目录名与地址表后重试")
+        sheet_images = []
+        stage = self._sheet_directory(batch["token"]) / ("stage-" + group_token)
+        stage.mkdir(parents=True, exist_ok=True)
+        for kind, image in sheet_entry["images"].items():
+            data = (self._sheet_directory(batch["token"]) / "media" / image["file"]).read_bytes()
+            if sha256(data).hexdigest() != image["sha256"]:
+                raise ApiError(409, "公司地址表截图「" + image["file"] + "」摘要不一致，请重新上传地址表")
+            name = SHEET_IMAGE_LABELS[kind] + PurePosixPath(image["file"]).suffix.lower()
+            atomic_bytes(stage / name, data)
+            sheet_images.append((kind, name, image["sha256"]))
+        # 列自适应解析的告警（列漂移回退、缺图等）写进档案备注，提醒人工核对截图。
+        sheet_warnings = "；".join(sheet_entry.get("warnings") or [])
+        note = "；".join(filter(None, [
+            batch["note"], "来源文件夹：" + group["folder_name"],
+            issues and "资料问题：" + "、".join(f"{item['name']}（{item['reason']}）" for item in issues),
+            sheet_warnings and "地址表告警：" + sheet_warnings]))[:3000]
+        materials = []
+        for file in good:
+            path = self.root / batch_token / file["token"] / "complete.data"
+            try:
+                data = path.read_bytes()
+            except FileNotFoundError:
+                raise ApiError(409, "已接收材料缺失，请重新核对该公司文件") from None
+            if sha256(data).hexdigest() != file["sha256"]:
+                raise ApiError(409, "已接收材料摘要变化，请重新核对该公司文件")
+            materials.append((file["original_name"], data))
+        def link(db, number):
+            self._link(db, batch_token, group_token, number)
+            self.cases.attach_company_sheet(db, number, sheet_images,
+                                            str(sheet_entry.get("credit_score") or ""),
+                                            contact=sheet_entry)
+
+        result = self.cases.store_upload(
+            {**user, "id": batch["owner_id"]}, materials, kind=batch["case_type"], note=note,
+            batch_group=group_token, link_batch=link,
+            number_hint=batch["number_base"] + sheet_entry["index"] + 1,
+            source_paths=[file["relative_path"] for file in good],
+            rejected=[(file["original_name"], file["relative_path"], file["error"]) for file in files if file["status"] in ISSUE])
+        # 截图先暂存在批次目录，建档成功后移交档案目录；失败重试走 queued 分支补移交。
+        self._materialize_sheet_images(batch_token, group_token, result["case"]["case_no"])
+        # 已提交的关联就是终结回执。清理失败或响应中断可以安全重试。
+        self._clean_finalized(batch_token, good)
+        # 地址表告警（列漂移回退、截图疑似错位）单独回执，前端在该公司行里展示。
+        sheet_alerts = [{"name": "地址表", "reason": warning}
+                        for warning in sheet_entry.get("warnings") or []]
+        return self._receipt(result["case"]["case_no"], issues + sheet_alerts, result["job"])
+
+    @staticmethod
+    def _link(db, batch_token, group_token, case_no):
+        changed = db.execute("""UPDATE upload_groups SET case_no=?, status='queued' WHERE token=? AND batch_token=?
+                             AND case_no IS NULL AND EXISTS (SELECT 1 FROM upload_batches
+                             WHERE token=? AND status='uploading')""", (case_no, group_token, batch_token, batch_token))
+        if not changed.rowcount:
+            raise ApiError(409, "批次已取消或该公司已终结")
+        db.execute("UPDATE upload_files SET status='finalized' WHERE group_token=? AND status='uploaded'", (group_token,))
+        if db.execute("SELECT 1 FROM upload_groups WHERE batch_token=? AND status!='queued'", (batch_token,)).fetchone() is None:
+            db.execute("UPDATE upload_batches SET status='completed' WHERE token=?", (batch_token,))
+
+    @staticmethod
+    def _receipt(case_no, issues, job=None):
+        return {"status": "queued", "case_no": case_no, "job": job, "file_issues": issues,
+                "skipped_files": [item["name"] for item in issues if item["name"] != "地址表"]}
+
+    def _clean_finalized(self, batch_token, files):
+        for file in files:
+            with contextlib.suppress(OSError):
+                self._discard_chunks(batch_token, file["token"])
+
+    @serialized
+    def cancel(self, batch_token, user):
+        batch = self._read(batch_token, user)
+        if batch["status"] == "completed":
+            raise ApiError(409, "已完成批次不能取消")
+        with self.cases.db(write=True) as db:
+            db.execute("UPDATE upload_batches SET status='cancelled' WHERE token=?", (batch["token"],))
+            db.execute("UPDATE upload_groups SET status='cancelled' WHERE batch_token=? AND status!='queued'",
+                       (batch["token"],))
+        with contextlib.suppress(OSError):
+            self._discard(batch["token"])
+        return self.get(batch["token"], user, include_files=False)
+
+    @serialized
+    def delete(self, batch_token, user):
+        """删除批次记录与未完成分片（级联清空组/文件/地址表行）；已创建的档案不受影响。"""
+        batch = self._read(batch_token, user)
+        with self.cases.db(write=True) as db:
+            db.execute("DELETE FROM upload_batches WHERE token=?", (batch["token"],))
+        with contextlib.suppress(OSError):
+            self._discard(batch["token"])
+        return {"deleted": True}
+
+    def delete_many(self, batch_tokens, user):
+        """批量删除批次记录：逐条走单条删除校验，跳过不存在/无权的批次并逐条返回结果。"""
+        tokens = list(dict.fromkeys(token for token in batch_tokens if isinstance(token, str)))
+        if not tokens:
+            raise ApiError(400, "请先选择要删除的批次")
+        deleted, missing = [], []
+        for token in tokens:
+            try:
+                self.delete(token, user)
+            except ApiError as failure:
+                missing.append({"token": token, "reason": failure.detail})
+            else:
+                deleted.append(token)
+        return {"deleted": deleted, "missing": missing}
+
+    def _discard(self, batch_token):
+        directory = self.root / batch_token
+        if not directory.exists():
+            return
+        # 公司地址表会带 media/ 嵌套目录，统一按任意深度递归清理。
+        for file in directory.iterdir():
+            if file.is_dir():
+                shutil.rmtree(file)
+            else:
+                file.unlink()
+        directory.rmdir()
+
+
+def _iso(epoch):
+    from datetime import datetime, timezone
+    return datetime.fromtimestamp(epoch, timezone.utc).isoformat()

@@ -1,0 +1,120 @@
+"""地址核验状态、人工结论、缺件联动、快照与权限。"""
+from pathlib import Path
+from unittest import TestCase
+import json
+
+from backend.app.storage import address_reviews
+from backend.app.storage.local_case_store import ApiError, Store
+from backend.tests.tempdir import temporary_directory
+
+
+def payload(company="ADDRESS SAMPLE LLC", tax="100 SAMPLE STREET", filing="100 SAMPLE ST"):
+    article = (f"CALIFORNIA SECRETARY OF STATE\nARTICLES OF ORGANIZATION\nENTITY NAME: {company}\n"
+               f"PRINCIPAL ADDRESS: {filing}\nSAMPLE CITY, CA 90000").encode()
+    ein = (f"INTERNAL REVENUE SERVICE\nEIN: 99-0012345\nTAXPAYER NAME: {company}\n"
+           f"{tax}\nSAMPLE CITY, CA 90000").encode()
+    return [("ein.txt", ein), ("articles.txt", article)]
+
+
+class AddressReviewTest(TestCase):
+    def store(self, directory):
+        store = Store(Path(directory))
+        store.add_account("owner", "address-owner")
+        store.add_account("other", "address-owner")
+        store.add_account("admin", "address-owner", "admin")
+        owner, _ = store.login("owner", "address-owner")
+        other, _ = store.login("other", "address-owner")
+        admin, _ = store.login("admin", "address-owner")
+        return store, owner, other, admin
+
+    def make(self, store, owner, **kwargs):
+        created = store.store_upload(owner, payload(**kwargs), kind="client")
+        store.recognize(store.claim())
+        return created["case"]["case_no"]
+
+    def test_usps_abbreviation_is_same_and_unit_or_street_is_different(self):
+        with temporary_directory() as directory:
+            store, owner, _, _ = self.store(directory)
+            same = self.make(store, owner)
+            self.assertEqual(address_reviews.detail(store, same, owner)["item"]["auto_status"], "same")
+            different = self.make(store, owner, filing="102 SAMPLE ST")
+            self.assertEqual(address_reviews.detail(store, different, owner)["item"]["auto_status"], "different")
+            unit = self.make(store, owner, filing="100 SAMPLE STREET APT 2")
+            self.assertEqual(address_reviews.detail(store, unit, owner)["item"]["auto_status"], "different")
+
+    def test_historical_fields_without_required_still_list(self):
+        with temporary_directory() as directory:
+            store, owner, _, _ = self.store(directory)
+            number = self.make(store, owner)
+            with store.db(write=True) as db:
+                result = json.loads(db.execute("SELECT result FROM cases WHERE case_no=?",
+                                               (number,)).fetchone()[0])
+                for field in result.get("fields", []):
+                    field.pop("required", None)
+                db.execute("UPDATE cases SET result=? WHERE case_no=?", (json.dumps(result), number))
+            listed = address_reviews.list_reviews(store, owner, {})
+            self.assertEqual(listed["total"], 1)
+            self.assertEqual(store.detail(number, owner)["case"]["required_total"], 0)
+
+    def test_missing_side_and_subject_conflict_are_review_with_reasons(self):
+        with temporary_directory() as directory:
+            store, owner, _, _ = self.store(directory)
+            number = self.make(store, owner)
+            with store.db(write=True) as db:
+                db.execute("DELETE FROM intake_entries WHERE document_id IN "
+                           "(SELECT id FROM documents WHERE role='primary' AND filename LIKE 'ein%')")
+                db.execute("DELETE FROM case_material_types WHERE document_id IN "
+                           "(SELECT id FROM documents WHERE role='primary' AND filename LIKE 'ein%')")
+                db.execute("DELETE FROM documents WHERE role='primary' AND filename LIKE 'ein%'")
+            detail = address_reviews.detail(store, number, owner)
+            self.assertEqual(detail["item"]["auto_status"], "review")
+            self.assertIn("缺少 EIN 税号信", detail["missing"])
+
+    def test_manual_different_links_statement_and_same_removes_it(self):
+        with temporary_directory() as directory:
+            store, owner, _, _ = self.store(directory)
+            number = self.make(store, owner)
+            address_reviews.save(store, number, owner, {"status": "different", "reason": "两侧门牌不同"})
+            self.assertIn("信息申报表", store.detail(number, owner)["case"]["materials"]["missing"])
+            address_reviews.save(store, number, owner, {"status": "same", "reason": "核对后确认同址"})
+            self.assertNotIn("信息申报表", store.detail(number, owner)["case"]["materials"]["missing"])
+
+    def test_manual_conclusion_references_latest_external_receipt(self):
+        with temporary_directory() as directory:
+            store, owner, _, _ = self.store(directory)
+            number = self.make(store, owner)
+            with store.db(write=True) as db:
+                cursor = db.execute("""INSERT INTO smarty_receipts(
+                    case_no,address_field,input_json,status,cache_key,rule_version,checked_at)
+                    VALUES (?,'company.principal_address','{}','invalid','key','rules',?)""",
+                    (number, 1.0))
+                receipt_id = cursor.lastrowid
+            detail = address_reviews.save(
+                store, number, owner, {"status": "same", "reason": "外部无效但业务确认同址"})
+            self.assertEqual(detail["item"]["manual_status"], "same")
+            self.assertEqual(detail["item"]["manual_external_receipt_id"], receipt_id)
+
+    def test_auto_change_keeps_manual_and_flags_snapshot(self):
+        with temporary_directory() as directory:
+            store, owner, _, _ = self.store(directory)
+            number = self.make(store, owner)
+            address_reviews.save(store, number, owner, {"status": "same", "reason": "人工确认同址"})
+            with store.db(write=True) as db:
+                db.execute("UPDATE documents SET cached=NULL WHERE case_no=?", (number,))
+                db.execute("UPDATE cases SET result=? WHERE case_no=?", ('{"fields":[],"checks":[],"documents":{}}', number))
+            item = address_reviews.detail(store, number, owner)["item"]
+            self.assertEqual(item["manual_status"], "same")
+            self.assertTrue(item["auto_changed"])
+
+    def test_other_user_404_and_filters_are_scoped(self):
+        with temporary_directory() as directory:
+            store, owner, other, admin = self.store(directory)
+            number = self.make(store, owner)
+            with self.assertRaises(ApiError) as denied:
+                address_reviews.detail(store, number, other)
+            self.assertEqual(denied.exception.status, 404)
+            self.assertEqual(address_reviews.list_reviews(store, other, {})["items"], [])
+            self.assertEqual([item["case_no"] for item in address_reviews.list_reviews(store, admin, {"status": "all"})["items"]],
+                             [number])
+            listed = address_reviews.list_reviews(store, owner, {"status": "same"})
+            self.assertEqual([item["case_no"] for item in listed["items"]], [number])

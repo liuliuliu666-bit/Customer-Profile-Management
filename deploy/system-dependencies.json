@@ -1,0 +1,39 @@
+{
+  "linux_packages": [
+    "ca-certificates",
+    "curl",
+    "fonts-liberation",
+    "libasound2",
+    "libatk-bridge2.0-0",
+    "libatk1.0-0",
+    "libatspi2.0-0",
+    "libcups2",
+    "libdbus-1-3",
+    "libdrm2",
+    "libgbm1",
+    "libnspr4",
+    "libnss3",
+    "libx11-xcb1",
+    "libxcomposite1",
+    "libxdamage1",
+    "libxfixes3",
+    "libxkbcommon0",
+    "libxrandr2",
+    "logrotate",
+    "nginx",
+    "sqlite3",
+    "xvfb"
+  ],
+  "runtime_binaries": [
+    "google-chrome",
+    "xvfb-run",
+    "python3.10",
+    "nginx",
+    "sqlite3",
+    "curl"
+  ],
+  "notes": [
+    "Node.js is needed to build the frontend but not to serve the immutable dist artifact.",
+    "Chrome must be installed on the production host and the Worker must run under Xvfb."
+  ]
+}

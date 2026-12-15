@@ -1,0 +1,16 @@
+.local/
+.idea/
+data/
+.venv/
+__pycache__/
+.pytest_cache/
+pip-build-tracker-*/
+pip-ephem-wheel-cache-*/
+pip-install-*/
+pip-unpack-*/
+node_modules/
+dist/
+.env
+.env.*
+!.env.example
+llm-mail.env

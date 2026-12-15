@@ -1,0 +1,53 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="description" content="BOND 档案受理工作台">
+  <title>BOND · 档案受理</title>
+  <link rel="stylesheet" href="./app.css">
+  <script src="./app.js" defer></script>
+</head>
+<body>
+  <aside class="rail">
+    <div class="brand"><span class="mark" aria-hidden="true">B</span><div><b>BOND</b><small>档案受理</small></div></div>
+    <div class="rail-section">
+      <div class="rail-heading"><span>批次记录</span><button id="refresh" class="icon" type="button" aria-label="刷新批次记录">↻</button></div>
+      <nav id="history" aria-label="批次记录"></nav>
+    </div>
+    <div class="rail-footer"><span class="live-dot"></span> 本机工作区</div>
+  </aside>
+  <main>
+    <header class="topbar">
+      <span>档案工作台</span>
+      <div class="top-actions">
+        <button id="mask" type="button" class="button subtle" disabled>隐藏敏感信息</button>
+        <button id="new" type="button" class="button primary">上传文件夹</button>
+      </div>
+    </header>
+    <div class="canvas">
+      <header class="page-head">
+        <div><h1>批次受理</h1><p id="batch-caption">上传公司与证件材料，按正文证据分流</p></div>
+        <span id="batch-status" class="pill" hidden></span>
+      </header>
+      <section id="stats" class="stats" aria-label="批次统计" hidden></section>
+      <nav id="tabs" class="tabs" aria-label="批次操作" hidden>
+        <button data-view="materials" aria-current="page">材料与证据</button>
+        <button data-view="archive">公司归档</button>
+        <button data-view="smarty">Smarty 核验</button>
+      </nav>
+      <div id="notification" role="status" hidden></div>
+      <section id="workspace" aria-label="当前批次"></section>
+    </div>
+  </main>
+  <dialog id="import-dialog">
+    <form method="dialog" class="dialog-head"><div><h2>上传文件夹</h2><p>同一个文件夹可以包含多个州及多家公司。</p></div><button class="icon close" value="cancel" aria-label="关闭">×</button></form>
+    <div class="import-options">
+      <button id="pick-folder" class="import-option" type="button"><strong>导入文件夹</strong><span>PDF、图片（JPG/JFIF/PNG/WebP/BMP/TIFF/HEIC）、TXT，最多 80 份或 64 MiB</span></button>
+      <button data-import="sample" class="import-option" type="button"><strong>业务验收样例</strong><span>桌面「上传示例」中选定的 12 份材料</span></button>
+      <button data-import="mixed" class="import-option" type="button"><strong>合成混装与异常批次</strong><span>跨州、EIN 冲突和证件有效期异常</span></button>
+    </div>
+    <input id="folder" type="file" webkitdirectory multiple hidden>
+  </dialog>
+</body>
+</html>

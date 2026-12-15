@@ -1,0 +1,455 @@
+<script setup lang="ts">
+import { computed, onBeforeUnmount, ref, watch, watchEffect } from "vue";
+import { useRoute } from "vue-router";
+import {
+  type BatchDeleteResult, type BatchPackageCase, type BatchPackageReport,
+  type CaseSummary, type CaseStats, type RegistryCounts,
+  emptyFilters, isAdmin, can, caseQuality, caseStatus, caseTypeLabel, formatDateTime, caseDetailPath,
+  parsePackageSummary, readArchiveList, saveArchiveList
+} from "./contract";
+import { api, session } from "./session";
+import { localRecognition } from "./recognition-mode";
+
+const route = useRoute();
+const admin = computed(() => isAdmin(session.state.user));
+const canCreate = computed(() => can(session.state.user, "case.create"));
+const canPackage = computed(() => can(session.state.user, "case.package"));
+const canDelete = computed(() => can(session.state.user, "case.delete"));
+const restored = readArchiveList(session.state.user);
+const form = ref({ ...emptyFilters(), ...restored?.form });
+const applied = ref(restored?.applied ?? emptyFilters());
+const extendedFilters = localRecognition || import.meta.env.VITE_BOND_DEMO === "1";
+const inTrash = computed(() => applied.value.deleted === true);
+const cases = ref<CaseSummary[]>([]);
+const stats = ref<CaseStats | null>(null);
+const registry = ref<RegistryCounts>({});
+const page = ref(restored?.page ?? 1);
+const pageSize = ref(restored?.pageSize ?? 20);
+const total = ref(0);
+const loading = ref(false);
+const error = ref("");
+const ownerInput = ref<{ focus(): void }>();
+const selected = ref<CaseSummary[]>([]);
+const exporting = ref(false);
+const deleting = ref(false);
+const restoring = ref("");
+const packageReport = ref<BatchPackageReport | null>(null);
+const packageReportOpen = ref(false);
+const deleteOpen = ref(false);
+const deleteResult = ref<BatchDeleteResult | null>(null);
+const deleteResultOpen = ref(false);
+const progressOpen = ref(false);
+const progressExporting = ref(false);
+const progressRange = ref<{ start: string; end: string }>({ start: "", end: "" });
+let active: AbortController | null = null;
+
+const STATUS_META: Record<BatchPackageCase["status"], { tag: "success" | "warning" | "danger"; label: string }> = {
+  exported: { tag: "success", label: "已导出" },
+  skipped: { tag: "warning", label: "跳过" },
+  failed: { tag: "danger", label: "失败" }
+};
+
+function downloadBlob(data: Blob, filename: string) {
+  const url = URL.createObjectURL(data);
+  const link = document.createElement("a");
+  link.href = url;
+  link.download = filename;
+  link.click();
+  setTimeout(() => URL.revokeObjectURL(url), 30_000);
+}
+
+async function exportSelected() {
+  if (!selected.value.length || exporting.value) return;
+  exporting.value = true;
+  error.value = "";
+  try {
+    const response = await api.casePackageBatch(selected.value.map(row => row.case_no));
+    packageReport.value = parsePackageSummary(response.headers.get("X-Package-Summary"));
+    const match = /filename\*=UTF-8''([^;]+)/.exec(response.headers.get("Content-Disposition") || "");
+    downloadBlob(await response.blob(), match ? decodeURIComponent(match[1]) : "bond-packages.zip");
+    packageReportOpen.value = true;
+  } catch (failure) {
+    error.value = failure instanceof Error ? failure.message : "批量导出失败";
+  } finally {
+    exporting.value = false;
+  }
+}
+
+async function exportProgress() {
+  if (progressExporting.value) return;
+  progressExporting.value = true;
+  error.value = "";
+  try {
+    const response = await api.progressSheet({
+      start: progressRange.value.start,
+      end: progressRange.value.end
+    });
+    const match = /filename\*=UTF-8''([^;]+)/.exec(response.headers.get("Content-Disposition") || "");
+    downloadBlob(await response.blob(), match ? decodeURIComponent(match[1]) : "progress.xlsx");
+    progressOpen.value = false;
+  } catch (failure) {
+    error.value = failure instanceof Error ? failure.message : "进度表导出失败";
+    progressOpen.value = false;
+  } finally {
+    progressExporting.value = false;
+  }
+}
+
+async function confirmDelete() {
+  if (!selected.value.length || deleting.value) return;
+  deleting.value = true;
+  try {
+    deleteResult.value = await api.deleteCases(selected.value.map(row => row.case_no));
+    deleteOpen.value = false;
+    selected.value = [];
+    deleteResultOpen.value = true;
+    await load();
+  } catch (failure) {
+    deleteOpen.value = false;
+    error.value = failure instanceof Error ? failure.message : "批量删除失败";
+  } finally {
+    deleting.value = false;
+  }
+}
+
+async function restore(row: CaseSummary) {
+  if (restoring.value) return;
+  restoring.value = row.case_no;
+  error.value = "";
+  try {
+    await api.restoreCase(row.case_no);
+    selected.value = [];
+    await load();
+  } catch (failure) {
+    error.value = failure instanceof Error ? failure.message : "恢复失败";
+  } finally {
+    restoring.value = "";
+  }
+}
+
+const totals = computed(() => [
+  { key: "total", label: "档案总数" },
+  { key: "archived", label: "已入档" },
+  { key: "review", label: "待复核" },
+  { key: "field_count", label: "识别字段" }
+] as const);
+const hasFilters = computed(() => Object.values(applied.value).some(Boolean));
+const emptyText = computed(() => hasFilters.value ? "没有符合筛选条件的档案"
+  : (admin.value ? "暂无档案" : "你还没有创建档案"));
+
+function completeness(row: CaseSummary) {
+  return row.required_total ? Math.min(100, Math.round(100 * (row.required_present || 0) / row.required_total)) : 0;
+}
+function addressStatus(row: CaseSummary) {
+  switch (row.address_check?.conclusion) {
+    case "independent": return "success";
+    case "residential": return "warning";
+    case "shared": case "invalid": case "failed": return "danger";
+    default: return "info";
+  }
+}
+
+async function load(background = false) {
+  active?.abort();
+  const request = new AbortController();
+  active = request;
+  const epoch = session.state.epoch;
+  const stillCurrent = () => active === request && !request.signal.aborted && epoch === session.state.epoch;
+  if (!background) {
+    loading.value = true;
+    error.value = "";
+  }
+  try {
+    const result = await api.listCases(applied.value, page.value, pageSize.value, admin.value, request.signal);
+    if (!stillCurrent()) return;
+    const lastPage = Math.max(1, Math.ceil(result.total / pageSize.value));
+    if (page.value > lastPage) {
+      page.value = lastPage;
+      return;
+    }
+    cases.value = result.items;
+    total.value = result.total;
+    stats.value = result.stats;
+    registry.value = {};
+    // The existing list obtains registry counts from a separate read-only endpoint.
+    void api.registryCounts(request.signal).then(({ counts }) => {
+      if (stillCurrent()) registry.value = counts || {};
+    }).catch(() => {});
+  } catch (failure) {
+    if (!stillCurrent() || background) return;
+    cases.value = [];
+    total.value = 0;
+    stats.value = null;
+    registry.value = {};
+    error.value = failure instanceof Error ? failure.message : "无法读取档案列表";
+  } finally {
+    if (active === request) loading.value = false;
+  }
+}
+
+function search() {
+  applied.value = { ...form.value };
+  if (page.value !== 1) page.value = 1;
+  else void load();
+}
+function reset() {
+  form.value = emptyFilters();
+  search();
+}
+function toggleErrors() {
+  applied.value = { ...applied.value, hasErrors: form.value.hasErrors };
+  if (page.value === 1) void load();
+  else page.value = 1;
+}
+function resize(size: number) {
+  pageSize.value = size;
+  page.value = 1;
+}
+
+watch([page, pageSize], () => load(), { immediate: true });
+watchEffect(onCleanup => {
+  if (!localRecognition || !cases.value.some(row => row.materials?.state === "processing") || loading.value) return;
+  const timer = window.setInterval(() => { if (!document.hidden) void load(true); }, 4000);
+  onCleanup(() => window.clearInterval(timer));
+});
+watch([form, applied, page, pageSize], () => {
+  const user = session.state.user;
+  if (user) saveArchiveList(user, { form: form.value, applied: applied.value, page: page.value, pageSize: pageSize.value });
+}, { deep: true });
+watchEffect(() => {
+  if (route.name === "owners") ownerInput.value?.focus();
+}, { flush: "post" });
+onBeforeUnmount(() => active?.abort());
+</script>
+
+<template>
+  <section class="archives-page" aria-labelledby="archives-heading">
+    <header class="page-heading">
+      <div>
+        <h1 id="archives-heading">{{ admin ? "全部档案" : "我的档案" }}</h1>
+        <p class="subtle">{{ admin ? "查看所有用户的档案" : "查看你有权访问的档案" }}</p>
+      </div>
+      <div class="bond-actions">
+        <el-button :loading="loading" @click="load()">刷新</el-button>
+        <el-button v-if="canPackage && !inTrash" @click="progressOpen = true; progressRange = { start: '', end: '' }">导出进度表</el-button>
+        <el-button v-if="canPackage && !inTrash" type="primary" plain :disabled="!selected.length"
+                   :loading="exporting" @click="exportSelected">批量导出</el-button>
+        <el-button v-if="canDelete && !inTrash" type="danger" plain :disabled="!selected.length"
+                   @click="deleteOpen = true">批量删除</el-button>
+        <router-link v-if="canCreate" class="el-button el-button--primary" :to="{ name: 'new-case' }">新建入档</router-link>
+      </div>
+    </header>
+    <div class="archive-stats" aria-label="档案统计">
+      <div v-for="item in totals" :key="item.key">
+        <span>{{ item.label }}</span>
+        <strong>{{ stats?.[item.key] ?? "—" }}</strong>
+      </div>
+    </div>
+    <section class="archive-card" aria-label="档案清单">
+      <header class="archive-card-head">
+        <h2>{{ inTrash ? "回收站" : "档案清单" }}</h2>
+        <div class="card-head-options">
+          <el-checkbox v-if="canDelete" v-model="form.deleted" @change="search">回收站</el-checkbox>
+          <el-checkbox v-model="form.hasErrors" :disabled="inTrash" @change="toggleErrors">只看有错误数据</el-checkbox>
+        </div>
+      </header>
+      <form class="archive-filters" @submit.prevent="search">
+        <label>档案编号<el-input v-model="form.caseNo" placeholder="输入编号" clearable maxlength="60" /></label>
+        <label>公司名称<el-input v-model="form.company" placeholder="输入名称" clearable maxlength="200" /></label>
+        <label>法人<el-input v-model="form.person" placeholder="输入姓名" clearable maxlength="120" /></label>
+        <label v-if="admin">创建用户<el-input ref="ownerInput" v-model="form.owner" placeholder="输入用户名" clearable maxlength="120" /></label>
+        <label>公司类型
+          <el-select v-model="form.type">
+            <el-option label="全部类型" value="" />
+            <el-option label="自有公司" value="own" />
+            <el-option label="客户公司" value="client" />
+          </el-select>
+        </label>
+        <label v-if="extendedFilters">注册州
+          <el-input v-model="form.state" placeholder="州缩写，如 CA" maxlength="2" clearable />
+        </label>
+        <label v-if="extendedFilters">档案状态
+          <el-select v-model="form.status">
+            <el-option label="全部状态" value="" />
+            <el-option label="草稿" value="draft" />
+            <el-option label="已识别" value="recognized" />
+            <el-option label="待复核" value="needs_review" />
+            <el-option v-if="!localRecognition" label="已入档" value="archived" />
+          </el-select>
+        </label>
+        <label v-if="extendedFilters">资料情况
+          <el-select v-model="form.quality">
+            <el-option label="全部质量" value="" />
+            <el-option label="完整" value="complete" />
+            <el-option label="信息不完整" value="incomplete" />
+            <el-option label="待复核" value="review" />
+            <el-option label="技术失败" value="technical_failure" />
+          </el-select>
+        </label>
+        <label v-if="extendedFilters">资料分类
+          <el-select v-model="form.completeness">
+            <el-option label="全部档案" value="" />
+            <el-option label="必填已齐" value="complete" />
+            <el-option label="必填缺项" value="incomplete" />
+            <el-option label="公司名未填写" value="missing_company" />
+          </el-select>
+        </label>
+        <div class="filter-actions">
+          <el-button type="primary" native-type="submit">搜索</el-button>
+          <el-button @click="reset">重置</el-button>
+        </div>
+      </form>
+      <div v-if="error" class="list-error">
+        <el-alert :title="error" type="error" show-icon :closable="false" />
+        <el-button @click="load()">重试</el-button>
+      </div>
+      <el-table v-else v-loading="loading" :data="cases" :empty-text="loading ? '正在读取档案' : emptyText" row-key="case_no"
+                @selection-change="rows => selected = rows">
+        <el-table-column v-if="!inTrash" type="selection" width="44" reserve-selection />
+        <el-table-column prop="case_no" label="档案编号" min-width="150">
+          <template #default="{ row }">
+            <router-link v-if="!inTrash" class="archive-detail-link" :to="caseDetailPath(row.case_no, route.name === 'owners')">{{ row.case_no }}</router-link>
+            <span v-else>{{ row.display_no || row.case_no }}</span>
+          </template>
+        </el-table-column>
+        <el-table-column prop="company_name" label="公司名称" min-width="186" show-overflow-tooltip>
+          <template #default="{ row }">{{ row.company_name || "未识别公司名称" }}</template>
+        </el-table-column>
+        <el-table-column prop="archive_date" label="档案日期" min-width="114">
+          <template #default="{ row }">{{ row.archive_date || "—" }}</template>
+        </el-table-column>
+        <el-table-column prop="batch_seq" label="批次序号" min-width="88">
+          <template #default="{ row }">{{ row.batch_seq || "—" }}</template>
+        </el-table-column>
+        <el-table-column v-if="admin" label="归属用户" min-width="113" show-overflow-tooltip>
+          <template #default="{ row }">{{ row.owner_display_name || row.owner_username || "未分配" }}</template>
+        </el-table-column>
+        <el-table-column v-if="admin" label="公司类型" min-width="96">
+          <template #default="{ row }">{{ caseTypeLabel(row.case_type) }}</template>
+        </el-table-column>
+        <el-table-column label="州" width="64">
+          <template #default="{ row }">{{ row.company_state || "—" }}</template>
+        </el-table-column>
+        <el-table-column label="状态" width="94">
+          <template #default="{ row }"><el-tag :type="(caseQuality(row.quality) || caseStatus(row.status)).type" effect="light">{{ (caseQuality(row.quality) || caseStatus(row.status)).label }}</el-tag></template>
+        </el-table-column>
+        <el-table-column label="邮箱状态" min-width="120" show-overflow-tooltip>
+          <template #default="{ row }">
+            <el-tag :type="['agent', 'field'].includes(row.mail_status) ? 'primary' : 'info'" effect="plain">
+              {{ ['agent', 'field'].includes(row.mail_status) ? "客户发" : "未设置" }}
+            </el-tag>
+            <small v-if="row.sender_mailbox" class="cell-secondary">{{ row.sender_mailbox }}</small>
+          </template>
+        </el-table-column>
+        <el-table-column label="地址核验" min-width="124" show-overflow-tooltip>
+          <template #default="{ row }"><el-tag :type="addressStatus(row)" effect="plain">{{ row.address_check?.conclusion_label || "未核验" }}</el-tag></template>
+        </el-table-column>
+        <el-table-column label="必填完整度" min-width="132">
+          <template #default="{ row }"><el-progress :percentage="completeness(row)" :stroke-width="5" /></template>
+        </el-table-column>
+        <el-table-column label="问题" min-width="96">
+          <template #default="{ row }">
+            <div class="quality-reasons">
+              <el-tag v-for="item in (row.materials?.missing || []).slice(0, 2)" :key="'m-' + item" type="danger" effect="plain">缺 {{ item }}</el-tag>
+              <el-tag v-for="item in (row.materials?.review || []).slice(0, 2)" :key="'r-' + item" type="warning" effect="plain">{{ item }}</el-tag>
+              <el-tag v-if="row.error_count" type="danger" effect="plain">{{ row.error_count }} 错误</el-tag>
+              <el-tag v-else-if="row.warn_count" type="warning" effect="plain">{{ row.warn_count }} 警告</el-tag>
+              <span v-if="!(row.materials?.missing?.length || row.materials?.review?.length || row.error_count || row.warn_count)">无</span>
+            </div>
+          </template>
+        </el-table-column>
+        <el-table-column label="文件" prop="doc_count" width="66" />
+        <el-table-column v-if="extendedFilters" label="材料核对" min-width="215">
+          <template #default="{ row }">
+            <template v-if="row.materials?.state === 'processing'"><el-tag>识别中</el-tag></template>
+            <template v-else-if="row.materials">
+              <div v-if="row.materials.missing.length"><el-tag type="danger">缺 {{ row.materials.missing.join('、') }}</el-tag></div>
+              <div v-for="item in row.materials.review" :key="item"><el-tag type="warning">{{ item }}</el-tag></div>
+              <div v-if="row.materials.unclassified">{{ row.materials.unclassified }} 份材料类型待确认</div>
+              <span v-if="row.materials.state === 'complete'">材料齐全</span>
+              <router-link v-else :to="{ path: caseDetailPath(row.case_no), query: { append: '1', ...(admin ? { from: 'owners' } : {}) } }">补传材料</router-link>
+            </template>
+          </template>
+        </el-table-column>
+        <el-table-column label="登记" min-width="138">
+          <template #default="{ row }">
+            <span v-if="registry[row.case_no]">地址 {{ registry[row.case_no].address || 0 }} · 法人 {{ registry[row.case_no].officer || 0 }}</span>
+            <span v-else>—</span>
+          </template>
+        </el-table-column>
+        <el-table-column label="更新时间" min-width="160">
+          <template #default="{ row }">{{ formatDateTime(row.updated_at) }}</template>
+        </el-table-column>
+        <el-table-column v-if="inTrash" label="操作" width="90">
+          <template #default="{ row }">
+            <el-button link type="primary" :loading="restoring === row.case_no" @click="restore(row)">恢复</el-button>
+          </template>
+        </el-table-column>
+      </el-table>
+      <footer v-if="!error && total" class="archive-pagination">
+        <el-pagination
+          v-model:current-page="page" :page-size="pageSize" :page-sizes="[10, 20, 50, 100, 200, 500, 1000]"
+          :total="total" layout="total, sizes, prev, pager, next" :pager-count="5" background @size-change="resize"
+        />
+      </footer>
+    </section>
+    <el-dialog v-model="packageReportOpen" title="批量导出结果">
+      <p v-if="packageReport">
+        {{ packageReport.counts.exported }} 档已导出 · {{ packageReport.counts.skipped }} 档跳过 ·
+        {{ packageReport.counts.failed }} 档失败。逐条目的原名、导出名与 SHA-256 见 ZIP 内 manifest.json。
+      </p>
+      <ul class="batch-report-list">
+        <li v-for="item in packageReport?.cases" :key="item.case_no">
+          <el-tag :type="STATUS_META[item.status].tag" effect="plain">{{ STATUS_META[item.status].label }}</el-tag>
+          <span>{{ item.case_no }}</span>
+          <span v-if="item.reason" class="cell-secondary">{{ item.reason }}</span>
+        </li>
+      </ul>
+    </el-dialog>
+    <el-dialog v-model="deleteOpen" title="批量删除档案" width="420">
+      <p>将选中的 {{ selected.length }} 个档案移入回收站：默认所有页面不再可见，原件保留，可由有删除权限的账号在回收站恢复。</p>
+      <template #footer>
+        <el-button @click="deleteOpen = false">取消</el-button>
+        <el-button type="danger" :loading="deleting" @click="confirmDelete">确认删除</el-button>
+      </template>
+    </el-dialog>
+    <el-dialog v-model="deleteResultOpen" title="批量删除结果">
+      <p v-if="deleteResult">
+        {{ deleteResult.deleted.length }} 档已删除 · {{ deleteResult.skipped.length }} 档因有任务在处理被跳过 ·
+        {{ deleteResult.denied.length }} 档不存在或无权访问。
+      </p>
+      <ul class="batch-report-list">
+        <li v-for="no in deleteResult?.deleted" :key="'d-' + no">
+          <el-tag type="success" effect="plain">已删除</el-tag><span>{{ no }}</span>
+        </li>
+        <li v-for="item in deleteResult?.skipped" :key="'s-' + item.case_no">
+          <el-tag type="warning" effect="plain">跳过</el-tag><span>{{ item.case_no }}</span>
+          <span class="cell-secondary">{{ item.reason }}</span>
+        </li>
+        <li v-for="no in deleteResult?.denied" :key="'x-' + no">
+          <el-tag type="danger" effect="plain">未删除</el-tag><span>{{ no }}</span>
+        </li>
+      </ul>
+    </el-dialog>
+    <el-dialog v-model="progressOpen" title="导出进度表" width="440">
+      <p class="subtle">按建档日期区间导出进度表 xlsx（与 11.24进度表 同款 34 列布局）。两端留空即导出全部档案。</p>
+      <form class="progress-range" @submit.prevent="exportProgress">
+        <label>开始日期<el-date-picker v-model="progressRange.start" type="date" value-format="YYYY-MM-DD"
+                                       placeholder="不限" clearable style="width: 100%" /></label>
+        <label>结束日期<el-date-picker v-model="progressRange.end" type="date" value-format="YYYY-MM-DD"
+                                       placeholder="不限" clearable style="width: 100%" /></label>
+      </form>
+      <template #footer>
+        <el-button @click="progressOpen = false">取消</el-button>
+        <el-button type="primary" :loading="progressExporting" @click="exportProgress">导出 xlsx</el-button>
+      </template>
+    </el-dialog>
+  </section>
+</template>
+
+<style scoped>
+.quality-reasons { display: flex; flex-wrap: wrap; gap: 4px; }
+.batch-report-list { display: flex; flex-direction: column; gap: 6px; max-height: 46vh; overflow: auto; margin: 0; padding: 0; list-style: none; }
+.batch-report-list li { display: flex; align-items: center; gap: 8px; }
+.card-head-options { display: flex; align-items: center; gap: 16px; }
+</style>

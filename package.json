@@ -1,0 +1,13 @@
+{
+  "name": "bond-workspace",
+  "private": true,
+  "scripts": {
+    "dev": "pnpm --dir frontend dev",
+    "demo": "node scripts/demo-login.mjs",
+    "local:recognition": "node scripts/local-recognition.mjs",
+    "build": "pnpm --dir frontend build",
+    "preview": "pnpm --dir frontend preview",
+    "typecheck": "pnpm --dir frontend typecheck",
+    "test": "pnpm --dir frontend test"
+  }
+}

@@ -1,0 +1,63 @@
+<script setup lang="ts">
+import { useRouter } from "vue-router";
+import CaseMaterialForm from "./CaseMaterialForm.vue";
+import BatchUpload from "./BatchUpload.vue";
+import { caseDetailPath, type CaseUploadResult } from "./contract";
+import { handOffUpload } from "./case-upload";
+import { session } from "./session";
+
+const router = useRouter();
+defineProps<{ mode: "single" | "batch" }>();
+
+function created(result: CaseUploadResult) {
+  const number = result.case.case_no;
+  handOffUpload(number, session.state.epoch, result);
+  void router.replace(caseDetailPath(number));
+}
+</script>
+
+<template>
+  <section class="bond-intake" aria-labelledby="new-case-heading">
+    <header class="page-heading bond-intake-heading">
+      <div>
+        <h1 id="new-case-heading">新建入档</h1>
+        <p class="subtle">上传公司材料，建档后可在档案详情查看识别进度。</p>
+      </div>
+      <router-link class="el-button" to="/">返回列表</router-link>
+    </header>
+    <nav class="bond-intake-modes" aria-label="入档模式">
+      <router-link :to="{ name: 'new-case' }" :aria-current="mode === 'single' ? 'page' : undefined">单档案上传</router-link>
+      <router-link :to="{ name: 'batch-upload' }" :aria-current="mode === 'batch' ? 'page' : undefined">批量文件夹上传</router-link>
+    </nav>
+    <div class="bond-intake-grid">
+      <div class="bond-intake-main">
+        <div v-if="mode === 'single'" class="archive-card case-panel bond-upload-card">
+          <h2>单档案上传</h2>
+          <CaseMaterialForm @completed="created" @cancel="router.push('/')" />
+        </div>
+        <BatchUpload v-else />
+      </div>
+      <aside class="bond-intake-aside" aria-label="上传帮助">
+        <section class="archive-card case-panel">
+          <h2>{{ mode === "single" ? "建议上传" : "整理公司文件夹" }}</h2>
+          <ol v-if="mode === 'single'">
+            <li>公司注册文件（Articles / Certificate）</li>
+            <li>EIN 税号信（CP575 / CP575G）</li>
+            <li>证件正面与反面</li>
+            <li>邮箱或电话说明</li>
+          </ol>
+          <ol v-else>
+            <li>每家公司使用一个文件夹，保留内部子目录。</li>
+            <li>可同时拖入多个公司目录，也可逐个添加。</li>
+            <li>如果选择上级文件夹，切换到「含多家公司的上级目录」。</li>
+          </ol>
+        </section>
+        <section class="archive-card case-panel">
+          <h2>{{ mode === "single" ? "识别与校验" : "上传和续传" }}</h2>
+          <p class="subtle">{{ mode === "single" ? "提交后在档案详情核对字段和来源。缺件或有冲突的材料可转人工复核。"
+            : "在后台切换页面可继续上传。刷新或关闭标签页后，重新选择原目录可续传。" }}</p>
+        </section>
+      </aside>
+    </div>
+  </section>
+</template>
