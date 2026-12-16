@@ -26,7 +26,8 @@ function xhrHarness() {
 test("upload transport preserves multipart fields and real byte progress with Cookie scope", async () => {
   const { api, sent } = xhrHarness();
   const progress = [];
-  const pending = api.createCase({ caseNo: " CASE_7 ", note: " Batch 7 ", caseType: "client", files: [material()] },
+  const pending = api.createCase({ caseNo: " CASE_7 ", note: " Batch 7 ", batchName: " Batch A ",
+    caseType: "client", files: [material()] },
     value => progress.push(value));
   await Promise.resolve();
   const [xhr] = sent;
@@ -37,6 +38,7 @@ test("upload transport preserves multipart fields and real byte progress with Co
   assert.equal(xhr.body.get("case_no"), "CASE_7");
   assert.equal(xhr.body.get("case_type"), "client");
   assert.equal(xhr.body.get("note"), "Batch 7");
+  assert.equal(xhr.body.get("batch_name"), "Batch A");
   assert.equal(xhr.body.getAll("files")[0].name, "formation.txt");
   xhr.upload.onprogress({ lengthComputable: true, loaded: 80, total: 200 });
   xhr.upload.onload();
@@ -99,13 +101,17 @@ async function withBackend(options, check) {
 test("synthetic create, queued recognition, append and previous-file deduplication", async () => {
   let clock = 0;
   await withBackend({ now: () => clock }, async (asStaff, asAdmin) => {
-    const response = await asStaff("/api/cases", { case_type: "client", note: "Synthetic batch" }, [material()]);
+    const response = await asStaff("/api/cases", { case_type: "client", note: "Synthetic batch", batch_name: "Synthetic batch A" }, [material()]);
     assert.equal(response.status, 201);
     const created = await response.json();
     assert.deepEqual(created.upload, { added: 1, skipped: [] });
     assert.equal(created.job.status, "queued");
     assert.equal(created.case.case_type, "client");
     assert.equal(created.case.note, "Synthetic batch");
+    assert.equal(created.case.batch_name, "Synthetic batch A");
+    assert.ok(created.case.batch_id);
+    const batchPage = await (await asStaff("/api/case-batches")).json();
+    assert.ok(batchPage.items.some(item => item.id === created.case.batch_id && item.total_cases === 1));
     const path = "/api/cases/" + created.case.case_no;
     const list = await (await asStaff("/api/cases")).json();
     assert.ok(list.items.some(item => item.case_no === created.case.case_no));
@@ -128,6 +134,11 @@ test("synthetic create, queued recognition, append and previous-file deduplicati
     assert.deepEqual(appended.upload, { added: 1, skipped: ["duplicate.txt"] });
     assert.equal(appended.documents[1].role, "witness");
     assert.notEqual(appended.job.id, created.job.id);
+    const joined = await (await asStaff("/api/cases", { case_type: "client", batch_id: String(created.case.batch_id) },
+      [material("second.txt", "Company legal name: SECOND SYNTHETIC LLC")])).json();
+    assert.equal(joined.case.batch_id, created.case.batch_id);
+    const batchDetail = await (await asStaff("/api/case-batches/" + created.case.batch_id)).json();
+    assert.equal(batchDetail.batch.total_cases, 2);
   });
 });
 

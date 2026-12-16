@@ -200,6 +200,7 @@ class UploadBatchTest(TestCase):
         self.store.put_sheet_chunk(batch["token"], 0, sheet, sha256(sheet).hexdigest(), self.user)
         self.store.complete_sheet(batch["token"], self.user)
         batch = self.store.get(batch["token"], self.user)
+        self.assertTrue(batch["archive_batch_id"])
         for group in batch["cases"]:
             expected = values_for(group["folder_name"])
             credit, address, phone, email, password, state = expected[1:]
@@ -208,6 +209,7 @@ class UploadBatchTest(TestCase):
             self.store.put_chunk(batch["token"], file["token"], 0, data, sha256(data).hexdigest(), self.user)
             receipt = self.store.finalize(batch["token"], group["token"], self.user)
             detail = self.cases.detail(receipt["case_no"], self.user)["case"]
+            self.assertEqual(detail["batch_id"], batch["archive_batch_id"])
             self.assertEqual(detail["credit_score"], credit)
             self.assertEqual(detail["address"], address)
             self.assertEqual(detail["phone"], phone)

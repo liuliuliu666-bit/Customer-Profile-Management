@@ -3,7 +3,7 @@ import { computed, nextTick, onBeforeUnmount, ref, watch, watchEffect } from "vu
 import { onBeforeRouteLeave, useRoute } from "vue-router";
 import {
   type BatchDeleteResult, type BatchPackageCase, type BatchPackageReport,
-  type CaseSummary, type CaseStats, type RegistryCounts,
+  type CaseBatchSummary, type CaseSummary, type CaseStats, type RegistryCounts,
   emptyFilters, isAdmin, can, caseQuality, caseStatus, caseTypeLabel, formatDateTime, caseDetailPath,
   parsePackageSummary, readArchiveList, saveArchiveList
 } from "./contract";
@@ -16,6 +16,10 @@ import { localRecognition } from "./recognition-mode";
 
 const route = useRoute();
 const listScope = computed(() => archiveListScope(route.name));
+const scopedBatchId = computed(() => route.name === "batch-archives" && typeof route.params.batchId === "string"
+  ? route.params.batchId : "");
+const batchInfo = ref<CaseBatchSummary | null>(null);
+const inBatchView = computed(() => Boolean(scopedBatchId.value));
 const pendingPosition = ref<ArchiveListPositionSnapshot | null>(
   readArchiveListPosition(session.state.user, listScope.value)
 );
@@ -53,6 +57,7 @@ let active: AbortController | null = null;
 let restoreFrame = 0;
 let restoreStarted = false;
 let mounted = true;
+let batchActive: AbortController | null = null;
 
 const STATUS_META: Record<BatchPackageCase["status"], { tag: "success" | "warning" | "danger"; label: string }> = {
   exported: { tag: "success", label: "已导出" },
@@ -147,6 +152,17 @@ const totals = computed(() => [
 const hasFilters = computed(() => Object.values(applied.value).some(Boolean));
 const emptyText = computed(() => hasFilters.value ? "没有符合筛选条件的档案"
   : (admin.value ? "暂无档案" : "你还没有创建档案"));
+const pageTitle = computed(() => scopedBatchId.value === "ungrouped" ? "历史未分组档案"
+  : scopedBatchId.value ? (batchInfo.value?.name || "批次档案") : (admin.value ? "全部档案" : "我的档案"));
+const pageDescription = computed(() => scopedBatchId.value === "ungrouped"
+  ? "升级前未记录上传批次的档案，可继续查看、核验和导出。"
+  : scopedBatchId.value ? "当前只显示该批次内的公司档案，搜索、统计和导出均限定在本批次。"
+    : (admin.value ? "查看所有用户的档案" : "查看你有权访问的档案"));
+
+function detailLink(caseNo: string, append = false) {
+  const path = caseDetailPath(caseNo, route.name === "owners", scopedBatchId.value);
+  return append ? path + (path.includes("?") ? "&" : "?") + "append=1" : path;
+}
 
 function completeness(row: CaseSummary) {
   return row.required_total ? Math.min(100, Math.round(100 * (row.required_present || 0) / row.required_total)) : 0;
@@ -195,7 +211,8 @@ async function load(background = false) {
     error.value = "";
   }
   try {
-    const result = await api.listCases(applied.value, page.value, pageSize.value, admin.value, request.signal);
+    const result = await api.listCases({ ...applied.value, batchId: scopedBatchId.value },
+      page.value, pageSize.value, admin.value, request.signal);
     if (!stillCurrent()) return;
     const lastPage = Math.max(1, Math.ceil(result.total / pageSize.value));
     if (page.value > lastPage) {
@@ -246,6 +263,12 @@ function resize(size: number) {
 }
 
 watch([page, pageSize], () => load(), { immediate: true });
+watch(scopedBatchId, () => {
+  batchInfo.value = null;
+  selected.value = [];
+  if (page.value !== 1) page.value = 1;
+  else void load();
+}, { flush: "post" });
 watchEffect(onCleanup => {
   if (!localRecognition || !cases.value.some(row => row.materials?.state === "processing") || loading.value) return;
   const timer = window.setInterval(() => { if (!document.hidden) void load(true); }, 4000);
@@ -258,6 +281,18 @@ watch([form, applied, page, pageSize], () => {
 watchEffect(() => {
   if (route.name === "owners") ownerInput.value?.focus();
 }, { flush: "post" });
+watch(scopedBatchId, async value => {
+  batchActive?.abort();
+  if (!/^\d+$/.test(value)) return;
+  const request = new AbortController();
+  batchActive = request;
+  try {
+    const result = await api.getCaseBatch(value, request.signal);
+    if (!request.signal.aborted) batchInfo.value = result.batch;
+  } catch {
+    // 标题回退为“批次档案”；档案请求仍会按批次范围校验和返回错误。
+  }
+}, { immediate: true });
 onBeforeRouteLeave(to => {
   if (to.name !== "case-detail" || !session.state.user) return;
   const caseNo = typeof to.params.caseNo === "string" ? to.params.caseNo : "";
@@ -272,6 +307,7 @@ onBeforeRouteLeave(to => {
 onBeforeUnmount(() => {
   mounted = false;
   if (restoreFrame) cancelAnimationFrame(restoreFrame);
+  batchActive?.abort();
   active?.abort();
 });
 </script>
@@ -280,10 +316,11 @@ onBeforeUnmount(() => {
   <section class="archives-page" aria-labelledby="archives-heading">
     <header class="page-heading">
       <div>
-        <h1 id="archives-heading">{{ admin ? "全部档案" : "我的档案" }}</h1>
-        <p class="subtle">{{ admin ? "查看所有用户的档案" : "查看你有权访问的档案" }}</p>
+        <h1 id="archives-heading">{{ pageTitle }}</h1>
+        <p class="subtle">{{ pageDescription }}</p>
       </div>
       <div class="bond-actions">
+        <router-link v-if="inBatchView" class="el-button" :to="{ name: 'case-batches' }">返回批次档案</router-link>
         <el-button :loading="loading" @click="load()">刷新</el-button>
         <el-button v-if="canPackage && !inTrash" @click="progressOpen = true; progressRange = { start: '', end: '' }">导出进度表</el-button>
         <el-button v-if="canPackage && !inTrash" type="primary" plain :disabled="!selected.length"
@@ -363,7 +400,7 @@ onBeforeUnmount(() => {
         <el-table-column prop="case_no" label="档案编号" min-width="150">
           <template #default="{ row }">
             <router-link v-if="!inTrash" class="archive-detail-link" :data-case-no="row.case_no"
-                         :to="caseDetailPath(row.case_no, route.name === 'owners')">{{ row.case_no }}</router-link>
+                         :to="detailLink(row.case_no)">{{ row.case_no }}</router-link>
             <span v-else>{{ row.display_no || row.case_no }}</span>
           </template>
         </el-table-column>
@@ -422,8 +459,7 @@ onBeforeUnmount(() => {
               <div v-for="item in row.materials.review" :key="item"><el-tag type="warning">{{ item }}</el-tag></div>
               <div v-if="row.materials.unclassified">{{ row.materials.unclassified }} 份材料类型待确认</div>
               <span v-if="row.materials.state === 'complete'">材料齐全</span>
-              <router-link v-else :data-case-no="row.case_no"
-                           :to="{ path: caseDetailPath(row.case_no), query: { append: '1', ...(admin ? { from: 'owners' } : {}) } }">补传材料</router-link>
+              <router-link v-else :data-case-no="row.case_no" :to="detailLink(row.case_no, true)">补传材料</router-link>
             </template>
           </template>
         </el-table-column>

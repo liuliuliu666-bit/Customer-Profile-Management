@@ -12,7 +12,7 @@ defineProps<{ mode: "single" | "batch" }>();
 function created(result: CaseUploadResult) {
   const number = result.case.case_no;
   handOffUpload(number, session.state.epoch, result);
-  void router.replace(caseDetailPath(number));
+  void router.replace(caseDetailPath(number, false, result.case.batch_id ? String(result.case.batch_id) : ""));
 }
 </script>
 

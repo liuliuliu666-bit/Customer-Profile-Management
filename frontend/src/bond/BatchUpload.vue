@@ -412,6 +412,10 @@ watch(() => remote.value?.token, token => {
         </div>
       </div>
       <div class="bond-actions">
+        <router-link v-if="remote?.archive_batch_id && remote.accounting?.built_cases" class="el-button"
+                     :to="{ name: 'batch-archives', params: { batchId: String(remote.archive_batch_id) } }">
+          查看本批次档案
+        </router-link>
         <p v-if="!remote && directory.length && (!sheetReady || !caseType)" class="subtle" role="note" style="margin-right: auto;">
           {{ !caseType
             ? "还差一步：请先在上方「公司类型」下拉框选择类型，才能创建批次。"

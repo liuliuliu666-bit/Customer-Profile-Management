@@ -55,6 +55,7 @@ test("filters and pagination match the backend and owner is admin only", () => {
   const trash = new URL(archivePath({ ...filters, deleted: true }, 1, 20, true), "http://127.0.0.1").searchParams;
   assert.equal(trash.get("deleted"), "1");
   assert.equal(new URL(archivePath({ ...filters, deleted: false }, 1, 20, true), "http://127.0.0.1").searchParams.get("deleted"), null);
+  assert.equal(new URL(archivePath({ ...filters, batchId: "7" }, 1, 20, true), "http://127.0.0.1").searchParams.get("batch_id"), "7");
 });
 
 test("batch export posts case numbers and decode summary from the response header", async () => {
@@ -101,9 +102,9 @@ test("session resume coalesces requests and the backend result determines role",
   assert.equal(count, 1);
   assert.equal(state.user, admin);
   assert.ok(isAdmin(state.user));
-  assert.deepEqual(menuFor(staff).map(item => item.path), ["/", "/new", "/address-reviews"]);
+  assert.deepEqual(menuFor(staff).map(item => item.path), ["/batches", "/", "/new", "/address-reviews"]);
   assert.deepEqual(menuFor(admin).map(item => item.path),
-    ["/", "/new", "/address-reviews", "/admin/owners", "/accounts", "/roles", "/audit"]);
+    ["/batches", "/", "/new", "/address-reviews", "/admin/owners", "/accounts", "/roles", "/audit"]);
   assert.equal(menuFor(superadmin).some(item => item.path === "/dashboard"), true);
   assert.deepEqual(menuFor(null), []);
   assert.equal(routeAfterLogin("/admin/owners", staff), "/");
@@ -180,9 +181,18 @@ test("details use an encoded read-only API path and can resume after login", asy
   assert.equal((await api.caseDetail("K+1")).case.case_no, "K+1");
   assert.deepEqual(calls, [["/api/cases/K%2B1", undefined]]);
   assert.equal(caseDetailPath("K+1", true), "/cases/K%2B1?from=owners");
+  assert.equal(caseDetailPath("K+1", false, "7"), "/cases/K%2B1?from=batch&batch_id=7");
   assert.equal(caseListReturnPath("owners", admin), "/admin/owners");
   assert.equal(caseListReturnPath("owners", staff), "/");
+  assert.equal(caseListReturnPath("batch", staff, "7"), "/batches/7");
+  assert.equal(caseListReturnPath("batch", staff, "ungrouped"), "/batches/ungrouped");
+  assert.equal(caseListReturnPath("batch", staff, "bad/path"), "/");
   assert.equal(routeAfterLogin("/cases/K%2B1?from=owners", staff), "/cases/K%2B1");
+  assert.equal(routeAfterLogin("/cases/K%2B1?from=batch&batch_id=7", staff), "/cases/K%2B1?from=batch&batch_id=7");
+  assert.equal(routeAfterLogin("/cases/K%2B1?from=batch&batch_id=7&append=1", staff),
+    "/cases/K%2B1?from=batch&batch_id=7&append=1");
+  assert.equal(routeAfterLogin("/batches/7", staff), "/batches/7");
+  assert.equal(routeAfterLogin("/batches/ungrouped", staff), "/batches/ungrouped");
 });
 
 test("archive list snapshot preserves drafts, filters and pagination only for the same account", () => {

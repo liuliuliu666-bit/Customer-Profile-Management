@@ -25,7 +25,7 @@ from backend.app.services import (
 
 # Increment only when a schema change requires a migration checkpoint. Store startup
 # applies every idempotent DDL migration before stamping this version.
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS accounts (
@@ -65,8 +65,14 @@ CREATE TABLE IF NOT EXISTS role_policy_entries (
 CREATE INDEX IF NOT EXISTS role_policy_entries_version
   ON role_policy_entries(version_id,active,state,company_type);
 CREATE TABLE IF NOT EXISTS sessions (token TEXT PRIMARY KEY, user_id INTEGER REFERENCES accounts, expiry REAL);
+CREATE TABLE IF NOT EXISTS case_batches (
+    id INTEGER PRIMARY KEY AUTOINCREMENT, owner_id INTEGER NOT NULL REFERENCES accounts,
+    name TEXT NOT NULL, note TEXT NOT NULL DEFAULT '', created_at TEXT NOT NULL,
+    created_by INTEGER REFERENCES accounts);
+CREATE INDEX IF NOT EXISTS case_batches_owner_created ON case_batches(owner_id,created_at DESC);
 CREATE TABLE IF NOT EXISTS cases (case_no TEXT PRIMARY KEY, owner_id INTEGER REFERENCES accounts,
-    case_type TEXT, note TEXT, created_at TEXT, result TEXT DEFAULT '{}', edits TEXT DEFAULT '{}',
+    case_type TEXT, note TEXT, created_at TEXT, batch_id INTEGER REFERENCES case_batches,
+    result TEXT DEFAULT '{}', edits TEXT DEFAULT '{}',
     credit_score TEXT DEFAULT '', address TEXT DEFAULT '', phone TEXT DEFAULT '',
     email TEXT DEFAULT '', password TEXT DEFAULT '', state_password TEXT DEFAULT '');
 CREATE TABLE IF NOT EXISTS daily_case_counters (day TEXT PRIMARY KEY, last_sequence INTEGER NOT NULL);
@@ -205,6 +211,9 @@ class Store:
             if "deleted_at" not in case_columns:
                 # 回收站式软删除：只标记时间，原件与识别结果全部保留。
                 db.execute("ALTER TABLE cases ADD COLUMN deleted_at REAL")
+            if "batch_id" not in case_columns:
+                db.execute("ALTER TABLE cases ADD COLUMN batch_id INTEGER REFERENCES case_batches")
+            db.execute("CREATE INDEX IF NOT EXISTS cases_batch ON cases(batch_id)")
             if "original_no" not in case_columns:
                 # 删除时档案改挂 -z{id} 归档编号，释放原编号供新档递补。
                 db.execute("ALTER TABLE cases ADD COLUMN original_no TEXT")
@@ -360,8 +369,9 @@ class Store:
     def require_case(db, number, user, include_deleted=False):
         scope, params = case_scope(user, "c", "owner")
         row = db.execute(f"""SELECT c.*, owner.username, owner.display_name AS owner_display_name,
-                                    owner.role AS owner_role
+                                    owner.role AS owner_role, cb.name AS batch_name
                              FROM cases c JOIN accounts owner ON owner.id=c.owner_id
+                             LEFT JOIN case_batches cb ON cb.id=c.batch_id
                              WHERE c.case_no=? AND ({scope})
                                AND (c.deleted_at IS NULL OR ?)""",
                          [number, *params, 1 if include_deleted else 0]).fetchone()
@@ -385,7 +395,7 @@ class Store:
             self.require_case(db, doc["case_no"], user)
             return dict(doc)
 
-    def create_number(self, db, number, kind, note, owner, sequence=0):
+    def create_number(self, db, number, kind, note, owner, sequence=0, batch_id=None):
         """在建档事务内分配档案编号，批量关联失败时一并回滚。
 
         sequence 是「公司地址表」给出的行序提示：该行公司优先占用当日对应
@@ -398,8 +408,8 @@ class Store:
         if number:
             if not re.fullmatch(CASE_NO, number):
                 raise ApiError(400, "档案编号只能包含字母、数字、- 和 _，长度 1–40")
-            row = db.execute("""INSERT OR IGNORE INTO cases(case_no,owner_id,case_type,note,created_at)
-                                VALUES (?,?,?,?,?)""", (number, owner, kind, note, opened.isoformat()))
+            row = db.execute("""INSERT OR IGNORE INTO cases(case_no,owner_id,case_type,note,created_at,batch_id)
+                                VALUES (?,?,?,?,?,?)""", (number, owner, kind, note, opened.isoformat(), batch_id))
             daily = re.fullmatch(r"([0-9]{8})([0-9]{2,9})", number)
             if row.rowcount and daily:
                 db.execute("""INSERT INTO daily_case_counters(day,last_sequence) VALUES (?,?)
@@ -420,8 +430,8 @@ class Store:
                 db.execute("""INSERT INTO daily_case_counters(day,last_sequence) VALUES (?,?)
                               ON CONFLICT(day) DO UPDATE SET last_sequence=max(last_sequence,excluded.last_sequence)""",
                            (day, pick))
-                db.execute("INSERT INTO cases(case_no,owner_id,case_type,note,created_at) VALUES (?,?,?,?,?)",
-                           (candidate, owner, kind, note, opened.isoformat()))
+                db.execute("""INSERT INTO cases(case_no,owner_id,case_type,note,created_at,batch_id)
+                              VALUES (?,?,?,?,?,?)""", (candidate, owner, kind, note, opened.isoformat(), batch_id))
                 return candidate
             # 当日 1000 个编号用尽：顺延到下一个日历日重新从 001 开始。
             day = (datetime.strptime(day, "%Y%m%d") + timedelta(days=1)).strftime("%Y%m%d")
@@ -429,13 +439,16 @@ class Store:
         raise ApiError(409, "未能分配档案编号，请稍后重试")
 
     def store_upload(self, user, files, *, number="", kind=None, note="", role="primary",
-                     batch_group=None, link_batch=None, rejected=(), source_paths=None, number_hint=0):
+                     batch_group=None, link_batch=None, rejected=(), source_paths=None, number_hint=0,
+                     batch_id=None, batch_name=""):
         """单档写入。批传可在同一事务内登记档案、附件、识别任务和终结回执。"""
         if (batch_group is not None or link_batch is not None) and (
                 not re.fullmatch(r"[a-f0-9]{32}", batch_group or "") or not callable(link_batch)):
             raise ValueError("invalid_batch_link")
         if kind is not None and kind not in ("own", "client"):
             raise ApiError(400, "请选择自有或客户公司")
+        if kind is None and batch_id is not None:
+            raise ApiError(400, "追加材料不能改变档案批次")
         if role not in ("primary", "witness") or len(note) > 3000:
             raise ApiError(400, "材料角色或备注不符合要求")
         if not 1 <= len(files) <= MAX_FILES:
@@ -463,7 +476,13 @@ class Store:
         try:
             with self.db(write=True) as db:
                 if kind is not None:
-                    number = self.create_number(db, number.strip(), kind, note, user["id"], sequence=number_hint)
+                    from backend.app.storage import case_batches
+                    if batch_id is None:
+                        batch_id = case_batches.create(db, user, batch_name)
+                    else:
+                        batch_id = case_batches.require(db, user, batch_id)["id"]
+                    number = self.create_number(db, number.strip(), kind, note, user["id"],
+                                                sequence=number_hint, batch_id=batch_id)
                 self.require_case(db, number, user)
                 self.ensure_idle(db, number)
                 for name, relative, contents, extension, digest in pending:
@@ -701,6 +720,8 @@ class Store:
         summary["sheet_officer"] = case["sheet_officer"] if "sheet_officer" in case.keys() else ""
         summary["price"] = case["price"] if "price" in case.keys() else ""
         summary["agent"] = case["agent"] if "agent" in case.keys() else ""
+        summary["batch_id"] = case["batch_id"] if "batch_id" in case.keys() else None
+        summary["batch_name"] = case["batch_name"] if "batch_name" in case.keys() else None
         if case["deleted_at"]:
             summary["deleted_at"] = case["deleted_at"]
         if case["original_no"]:
@@ -762,15 +783,24 @@ class Store:
             # 回收站视图仅对有删除权限的账号开放；其余入口永远看不到已删档案。
             trash = query.get("deleted") == "1" and has_permission(user, "case.delete")
             visibility = "c.deleted_at IS NOT NULL" if trash else "c.deleted_at IS NULL"
-            rows = db.execute(f"""SELECT c.*,owner.username,owner.display_name AS owner_display_name
+            rows = db.execute(f"""SELECT c.*,owner.username,owner.display_name AS owner_display_name,
+                                         cb.name AS batch_name
                                   FROM cases c JOIN accounts owner ON owner.id=c.owner_id
+                                  LEFT JOIN case_batches cb ON cb.id=c.batch_id
                                   WHERE {scope} AND {visibility} ORDER BY c.case_no ASC""", params)
             all_cases = [self.detail_from(db, row) for row in rows]
-        stats = {"total": len(all_cases), "archived": 0,
-                 "review": sum(x["case"]["status"] == "needs_review" for x in all_cases),
-                 "field_count": sum(x["summary"]["field_count"] for x in all_cases)}
+        batch_filter = (query.get("batch_id") or "").strip()
+        if batch_filter == "ungrouped":
+            scoped_cases = [item for item in all_cases if item["case"]["batch_id"] is None]
+        elif batch_filter:
+            scoped_cases = [item for item in all_cases if str(item["case"]["batch_id"]) == batch_filter]
+        else:
+            scoped_cases = all_cases
+        stats = {"total": len(scoped_cases), "archived": 0,
+                 "review": sum(x["case"]["status"] == "needs_review" for x in scoped_cases),
+                 "field_count": sum(x["summary"]["field_count"] for x in scoped_cases)}
         items = []
-        for detail in all_cases:
+        for detail in scoped_cases:
             case = detail["case"]
             person = next(f["value"] for f in detail["fields"] if f["key"] == "officer.name")
             search = {"case_no": case["case_no"], "company": case["company_name"], "person": person,

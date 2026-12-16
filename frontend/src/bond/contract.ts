@@ -123,15 +123,18 @@ export interface CaseFilters {
   quality?: string;
   completeness?: "" | "complete" | "incomplete" | "missing_company";
   deleted?: boolean;
+  batchId?: string;
 }
 
 export const emptyFilters = (): CaseFilters => ({
   caseNo: "", company: "", person: "", owner: "", type: "", hasErrors: false,
-  state: "", status: "", quality: "", completeness: "", deleted: false
+  state: "", status: "", quality: "", completeness: "", deleted: false, batchId: ""
 });
 
 export interface CaseSummary {
   case_no: string;
+  batch_id?: number | null;
+  batch_name?: string;
   archive_date?: string;
   batch_seq?: string;
   company_name?: string;
@@ -659,6 +662,26 @@ export interface CaseStats {
   field_count: number;
 }
 
+export interface CaseBatchSummary {
+  id: number;
+  name: string;
+  note?: string;
+  created_at?: string;
+  owner_username?: string;
+  total_cases: number;
+  needs_review: number;
+  recognized: number;
+  draft: number;
+  archived: number;
+  issue_cases: number;
+  last_updated?: string | null;
+}
+
+export interface CaseBatchList {
+  items: CaseBatchSummary[];
+  ungrouped: Omit<CaseBatchSummary, "id" | "name" | "note" | "created_at" | "owner_username">;
+}
+
 interface CasePage {
   items: CaseSummary[];
   total: number;
@@ -690,6 +713,7 @@ export const can = (user: BondUser | null, permission: string) => {
 
 export const menuFor = (user: BondUser | null, sorting = false) => !user ? [] : [
   ...(isSuperadmin(user) ? [{ path: "/dashboard", label: "仪表盘" }] : []),
+  ...(can(user, "address.view") ? [{ path: "/batches", label: "批次档案" }] : []),
   ...(can(user, "address.view") ? [{ path: "/", label: "档案列表" }] : []),
   ...(can(user, "case.create") ? [{ path: "/new", label: "新建入档" }] : []),
   ...(can(user, "address.view") ? [{ path: "/address-reviews", label: "地址核验" }] : []),
@@ -709,17 +733,25 @@ export function routeAfterLogin(next: unknown, user: BondUser | null) {
   if (typeof next === "string" && /^\/sorting(?:\?batch=[a-f0-9]{32})?$/.test(next)) return next;
   if (next === "/admin/owners" && can(user, "case.view_all")) return next;
   if (typeof next === "string" && /^\/address-reviews\?case=[A-Za-z0-9_-]{1,40}$/.test(next)) return next;
-  if (typeof next === "string" && /^\/cases\/[^/?#]+(?:\?from=owners)?$/.test(next)) {
-    return isAdmin(user) ? next : next.split("?")[0];
+  if (typeof next === "string" && /^\/cases\/[^/?#]+(?:\?(?:from=(?:owners|batch)(?:&batch_id=(?:\d+|ungrouped))?(?:&append=1)?|append=1))?$/.test(next)) {
+    return next.includes("from=owners") && !isAdmin(user) ? next.split("?")[0] : next;
   }
+  if (typeof next === "string" && /^\/batches(?:\/(?:\d+|ungrouped))?$/.test(next)) return next;
   return "/";
 }
 
-export function caseDetailPath(caseNo: string, fromOwners = false) {
-  return "/cases/" + encodeURIComponent(caseNo) + (fromOwners ? "?from=owners" : "");
+export function caseDetailPath(caseNo: string, fromOwners = false, batchId = "") {
+  const query = new URLSearchParams();
+  if (fromOwners) query.set("from", "owners");
+  else if (batchId) query.set("from", "batch");
+  if (batchId) query.set("batch_id", batchId);
+  const suffix = query.toString();
+  return "/cases/" + encodeURIComponent(caseNo) + (suffix ? "?" + suffix : "");
 }
 
-export function caseListReturnPath(from: unknown, user: BondUser | null) {
+export function caseListReturnPath(from: unknown, user: BondUser | null, batchId: unknown = "") {
+  if (from === "batch" && typeof batchId === "string" && /^(?:\d+|ungrouped)$/.test(batchId)
+    && can(user, "address.view")) return "/batches/" + encodeURIComponent(batchId);
   return from === "owners" && can(user, "case.view_all") ? "/admin/owners" : "/";
 }
 
@@ -749,7 +781,8 @@ function isFilters(value: unknown): value is CaseFilters {
     && [filters.state, filters.status].every(item => item === undefined || typeof item === "string")
     && ["", "complete", "incomplete", "missing_company"].includes(filters.completeness ?? "")
     && ["", "own", "client"].includes(filters.type ?? "invalid") && typeof filters.hasErrors === "boolean"
-    && (filters.deleted === undefined || typeof filters.deleted === "boolean");
+    && (filters.deleted === undefined || typeof filters.deleted === "boolean")
+    && (filters.batchId === undefined || typeof filters.batchId === "string");
 }
 
 export function readArchiveList(user: BondUser | null, storage = tabStorage()): ArchiveListSnapshot | null {
@@ -809,6 +842,7 @@ export function archivePath(filters: CaseFilters, page: number, pageSize: number
   if (filters.quality) params.set("quality", filters.quality);
   if (filters.completeness) params.set("completeness", filters.completeness);
   if (filters.deleted) params.set("deleted", "1");
+  if (filters.batchId) params.set("batch_id", filters.batchId);
   return "/api/cases?" + params;
 }
 
@@ -1079,6 +1113,9 @@ export function createBondApi(fetcher: typeof fetch = fetch, onUnauthorized = ()
       return request<{ items: AuditEntry[]; total: number; limit: number; offset: number }>("/api/audit?" + params, { signal });
     },
     dashboard: (signal?: AbortSignal) => request<DashboardSnapshot>("/api/dashboard", { signal }),
+    listCaseBatches: (signal?: AbortSignal) => request<CaseBatchList>("/api/case-batches", { signal }),
+    getCaseBatch: (id: number | string, signal?: AbortSignal) =>
+      request<{ batch: CaseBatchSummary }>("/api/case-batches/" + encodeURIComponent(String(id)), { signal }),
     listCases: (filters: CaseFilters, page: number, size: number, admin: boolean, signal?: AbortSignal) =>
       request<CasePage>(archivePath(filters, page, size, admin), { signal }),
     caseDetail: (caseNo: string, signal?: AbortSignal) =>
@@ -1087,12 +1124,14 @@ export function createBondApi(fetcher: typeof fetch = fetch, onUnauthorized = ()
       request<CaseDetail>("/api" + caseDetailPath(caseNo) + "/fields/" + encodeURIComponent(fieldKey),
         { ...post(signal, { value }), method: "PATCH" }),
     createCase: (input: { files: (File | { file: File; relativePath: string })[]; caseNo: string; note: string; caseType: CaseType;
-      excluded?: { path: string; reason: string }[] },
+      batchId?: number; batchName?: string; excluded?: { path: string; reason: string }[] },
       onProgress?: (percent: number) => void, signal?: AbortSignal) => {
       const form = materialForm(input.files);
       if (input.caseNo.trim()) form.append("case_no", input.caseNo.trim());
       form.append("note", input.note.trim());
       form.append("case_type", input.caseType);
+      if (input.batchId) form.append("batch_id", String(input.batchId));
+      if (input.batchName?.trim()) form.append("batch_name", input.batchName.trim());
       if (input.excluded?.length) form.append("excluded", JSON.stringify(input.excluded));
       return postUpload("/api/cases", form, onProgress, signal);
     },

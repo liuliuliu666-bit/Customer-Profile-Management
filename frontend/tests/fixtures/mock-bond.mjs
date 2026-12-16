@@ -12,12 +12,18 @@ export const password = "12345678";
 const cases = [
   { case_no: "K9001", company_name: "EXAMPLE WEST LLC", owner_id: 1, status: "needs_review", company_state: "CA",
     archive_date: "2026-11-25", batch_seq: "01", case_type: "client", owner_username: staff.username,
+    batch_id: 2, batch_name: "2026-11-25 客户批次",
     person: "SAMPLE PERSON", doc_count: 5, required_present: 5, required_total: 6, error_count: 1,
     updated_at: "2026-11-25T10:30:00+08:00" },
   { case_no: "Z9002", company_name: "EXAMPLE NORTH LLC", owner_id: 2, status: "archived", company_state: "NV",
     archive_date: "2026-11-24", batch_seq: "02", case_type: "own", owner_username: admin.username,
+    batch_id: 1, batch_name: "2026-11-24 自有公司批次",
     person: "DEMO PERSON", doc_count: 6, required_present: 6, required_total: 6,
     updated_at: "2026-11-24T14:20:00+08:00" }
+];
+const caseBatches = [
+  { id: 1, owner_id: 2, name: "2026-11-24 自有公司批次", note: "合成体验批次", created_at: "2026-11-24T09:00:00+08:00" },
+  { id: 2, owner_id: 1, name: "2026-11-25 客户批次", note: "客户公司材料", created_at: "2026-11-25T09:00:00+08:00" }
 ];
 const cookieName = "bond_preview_session";
 const csrfName = "bond_csrf_preview";
@@ -107,7 +113,8 @@ export function createMockBackend({ quickLogin = false, extraArchiveRows = 0, be
   const manualEdits = new Map();
   const addressChecks = new Map();
   const uploadedCases = new Set();
-  let nextArchive = 1, nextDocument = 1000, nextJob = 1;
+  let nextArchive = 1, nextDocument = 1000, nextJob = 1, nextBatch = 3;
+  const batches = caseBatches.map(row => ({ ...row }));
   const batchRoute = mockBatchRoute({ delay: batchDelay, now, allowedExtensions: extensions,
     createArchive: createBatchArchive, demoFailures: quickLogin });
   const sortingRoute = mockSortingRoutes();
@@ -283,12 +290,23 @@ export function createMockBackend({ quickLogin = false, extraArchiveRows = 0, be
     }));
   }
 
-  function createArchive(owner, caseType, note, number = "") {
+  function createCaseBatch(owner, name = "", note = "") {
+    const day = new Date(now()).toLocaleDateString("sv-SE", { timeZone: "Asia/Shanghai" });
+    const batch = { id: nextBatch++, owner_id: owner, note,
+      name: String(name || "").trim() || `${day} 批次 ${String(batches.filter(item => item.owner_id === owner).length + 1).padStart(3, "0")}`,
+      created_at: new Date(now()).toISOString() };
+    batches.push(batch);
+    return batch;
+  }
+
+  function createArchive(owner, caseType, note, number = "", batchId = null) {
     const timestamp = new Date(now()).toISOString();
     let caseNo = number;
     while (!caseNo || (!number && archives.some(item => item.case_no === caseNo))) caseNo = "BOND-DEMO-" + nextArchive++;
+    const batch = batches.find(item => item.id === batchId) ?? null;
     const row = { case_no: caseNo, owner_id: owner, owner_username: owner === staff.id ? staff.username : admin.username,
-      note, created_at: timestamp, updated_at: timestamp, case_type: caseType, status: "draft", company_name: "", person: "" };
+      note, created_at: timestamp, updated_at: timestamp, case_type: caseType, status: "draft", company_name: "", person: "",
+      batch_id: batch?.id ?? null, batch_name: batch?.name ?? null };
     archives.unshift(row);
     return row;
   }
@@ -315,9 +333,10 @@ export function createMockBackend({ quickLogin = false, extraArchiveRows = 0, be
   }
 
   function createBatchArchive(batch, group, files, issues) {
+    if (!batch.archive_batch_id) batch.archive_batch_id = createCaseBatch(batch.owner, batch.note).id;
     const note = [batch.note, "来源文件夹：" + group.folder_name,
       issues.length && "资料问题：" + issues.map(item => item.name + "（" + item.reason + "）").join("、")].filter(Boolean).join("；");
-    const row = createArchive(batch.owner, batch.case_type, note);
+    const row = createArchive(batch.owner, batch.case_type, note, "", batch.archive_batch_id);
     const prefix = /^(\d{4})(\d{2})(\d{2})(\d{2})(?:\D|$)/.exec(group.folder_name);
     if (prefix) {
       row.archive_date = prefix.slice(1, 4).join("-");
@@ -379,7 +398,15 @@ export function createMockBackend({ quickLogin = false, extraArchiveRows = 0, be
     // Recheck after parsing to preserve explicit-number reuse and ownership across concurrent requests.
     row = archives.find(item => item.case_no === number);
     if (row && !canView(row, user)) return respond(404, { detail: "档案不存在" });
-    if (!row) row = createArchive(user.id, requestedType, String(form.get("note") ?? ""), number);
+    if (!row) {
+      const note = String(form.get("note") ?? "");
+      const requestedBatch = Number(form.get("batch_id") || 0);
+      let batch = requestedBatch ? batches.find(item => item.id === requestedBatch
+        && (user.role === "admin" || item.owner_id === user.id)) : null;
+      if (requestedBatch && !batch) return respond(404, { detail: "批次档案不存在" });
+      if (!batch) batch = createCaseBatch(user.id, String(form.get("batch_name") ?? ""), note);
+      row = createArchive(user.id, requestedType, note, number, batch.id);
+    }
     refreshJobs(row);
     const outcome = storeMaterials(row, planned, role);
     const job = startRecognition(row);
@@ -518,10 +545,40 @@ export function createMockBackend({ quickLogin = false, extraArchiveRows = 0, be
       }
       return respond(200, { job });
     }
+    const batchRouteMatch = url.pathname.match(/^\/api\/case-batches(?:\/(\d+))?$/);
+    if (batchRouteMatch && request.method === "GET") {
+      if (jobs.size) for (const row of archives) if (jobs.has(row.case_no)) refreshJobs(row);
+      const visible = archives.filter(row => user.role === "admin" || row.owner_id === user.id);
+      const visibleBatches = batches.filter(batch => user.role === "admin" || batch.owner_id === user.id);
+      const summary = batch => {
+        const rows = visible.filter(row => row.batch_id === batch.id);
+        return { ...batch, owner_username: batch.owner_id === staff.id ? staff.username : admin.username,
+          total_cases: rows.length, needs_review: rows.filter(row => row.status === "needs_review").length,
+          recognized: rows.filter(row => row.status === "recognized").length,
+          draft: rows.filter(row => row.status === "draft").length,
+          archived: rows.filter(row => row.status === "archived").length,
+          issue_cases: rows.filter(row => row.error_count).length,
+          last_updated: rows.map(row => row.updated_at).sort().at(-1) ?? null };
+      };
+      if (batchRouteMatch[1]) {
+        const batch = visibleBatches.find(item => item.id === Number(batchRouteMatch[1]));
+        return batch ? respond(200, { batch: summary(batch) }) : respond(404, { detail: "批次档案不存在" });
+      }
+      const ungrouped = visible.filter(row => !row.batch_id);
+      return respond(200, { items: visibleBatches.reverse().map(summary), ungrouped: {
+        total_cases: ungrouped.length, needs_review: ungrouped.filter(row => row.status === "needs_review").length,
+        recognized: ungrouped.filter(row => row.status === "recognized").length,
+        draft: ungrouped.filter(row => row.status === "draft").length,
+        archived: ungrouped.filter(row => row.status === "archived").length,
+        issue_cases: ungrouped.filter(row => row.error_count).length,
+        last_updated: ungrouped.map(row => row.updated_at).sort().at(-1) ?? null
+      } });
+    }
     if (url.pathname === "/api/cases" && request.method === "GET") {
       for (const row of archives) if (jobs.has(row.case_no)) refreshJobs(row);
       const visible = archives.filter(row => user.role === "admin" || row.owner_id === user.id);
       const params = url.searchParams;
+      const batchFilter = params.get("batch_id");
       const matches = (field, value) => field.toLowerCase().includes((value || "").trim().toLowerCase());
       const scoped = visible.filter(row =>
         matches(row.case_no, params.get("case_no")) && matches(row.company_name, params.get("company")) &&
@@ -531,13 +588,14 @@ export function createMockBackend({ quickLogin = false, extraArchiveRows = 0, be
         (!params.get("status") || row.status === params.get("status")) &&
         (params.get("completeness") !== "missing_company" || !row.company_name) &&
         (params.get("completeness") !== "complete" || (row.required_total && row.required_present === row.required_total)) &&
-        (params.get("completeness") !== "incomplete" || (row.required_present ?? 0) < (row.required_total ?? 0))
+        (params.get("completeness") !== "incomplete" || (row.required_present ?? 0) < (row.required_total ?? 0)) &&
+        (!batchFilter || (batchFilter === "ungrouped" ? !row.batch_id : String(row.batch_id) === batchFilter))
       );
       const limit = Number(params.get("limit") || 20);
       const offset = Number(params.get("offset") || 0);
       return respond(200, { items: scoped.slice(offset, offset + limit), total: scoped.length, offset, limit,
-        stats: { total: visible.length, archived: visible.filter(row => row.status === "archived").length,
-          review: visible.filter(row => row.status === "needs_review").length, field_count: 0 } });
+        stats: { total: scoped.length, archived: scoped.filter(row => row.status === "archived").length,
+          review: scoped.filter(row => row.status === "needs_review").length, field_count: 0 } });
     }
     const detail = url.pathname.match(/^\/api\/cases\/([^/]+)$/);
     if (detail && request.method === "GET") {

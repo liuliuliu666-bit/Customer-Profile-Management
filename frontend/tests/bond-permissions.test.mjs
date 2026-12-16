@@ -9,7 +9,7 @@ const boss = { id: 3, username: "boss", role: "superadmin" };
 
 test("navigation and route guards follow server permissions, not role names alone", () => {
   const limited = { ...user, permissions: ["address.view"] };
-  assert.deepEqual(menuFor(limited).map(item => item.path), ["/", "/address-reviews"]);
+  assert.deepEqual(menuFor(limited).map(item => item.path), ["/batches", "/", "/address-reviews"]);
   assert.equal(can(limited, "case.create"), false);
   assert.deepEqual(routeAccess("/new", { permission: "case.create" }, null, limited), { name: "forbidden" });
   assert.equal(routeAccess("/", { permission: "address.view" }, null, limited), true);

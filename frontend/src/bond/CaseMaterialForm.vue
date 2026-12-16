@@ -1,6 +1,6 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, ref, watch } from "vue";
-import { type CaseType, type CaseUploadResult, type MaterialRole } from "./contract";
+import { computed, onBeforeUnmount, onMounted, ref, watch } from "vue";
+import { type CaseBatchSummary, type CaseType, type CaseUploadResult, type MaterialRole } from "./contract";
 import { sampleMaterial, validCaseNumber } from "./case-upload";
 import MaterialDropArea from "./MaterialDropArea.vue";
 import { materialAccept, pickerMaterials, singleMaterials, type MaterialSelection } from "./material-selection";
@@ -12,6 +12,10 @@ const props = defineProps<{ target?: string }>();
 const emit = defineEmits<{ completed: [result: CaseUploadResult]; cancel: [] }>();
 const caseNo = ref("");
 const note = ref("");
+const batches = ref<CaseBatchSummary[]>([]);
+const batchChoice = ref("new");
+const batchName = ref("");
+const batchError = ref("");
 const caseType = ref<CaseType | "">("");
 const role = ref<MaterialRole>("primary");
 const files = ref<ReturnType<typeof singleMaterials>["files"]>([]);
@@ -31,6 +35,20 @@ function localFileLimit(name: string) {
   return (/\.xlsx$/i.test(name) ? 96 : 40) * 1024 ** 2;
 }
 let request: AbortController | undefined;
+let batchRequest: AbortController | undefined;
+
+async function loadBatches() {
+  batchRequest?.abort();
+  const controller = new AbortController();
+  batchRequest = controller;
+  batchError.value = "";
+  try {
+    const result = await api.listCaseBatches(controller.signal);
+    if (!controller.signal.aborted) batches.value = result.items;
+  } catch (failure) {
+    if (!controller.signal.aborted) batchError.value = failure instanceof Error ? failure.message : "无法读取已有批次";
+  }
+}
 
 function addFiles(selection: MaterialSelection) {
   if (busy.value) return;
@@ -93,6 +111,11 @@ async function submit() {
     error.value = "请至少选择一份材料";
     return;
   }
+  const selectedBatch = batchChoice.value === "new" ? undefined : Number(batchChoice.value);
+  if (batchChoice.value !== "new" && (!Number.isInteger(selectedBatch) || !selectedBatch)) {
+    error.value = "请选择有效的档案批次";
+    return;
+  }
   const controller = new AbortController();
   request = controller;
   const epoch = session.state.epoch;
@@ -117,7 +140,9 @@ async function submit() {
     })) : undefined;
     const result = props.target
       ? await api.addDocuments(props.target, { files: selected, role: role.value, excluded: clientExcluded }, update, controller.signal)
-      : await api.createCase({ files: selected, caseNo: number, note: note.value, caseType: requestedType as CaseType, excluded: clientExcluded }, update, controller.signal);
+      : await api.createCase({ files: selected, caseNo: number, note: note.value, caseType: requestedType as CaseType,
+        batchId: selectedBatch, batchName: batchChoice.value === "new" ? batchName.value : undefined,
+        excluded: clientExcluded }, update, controller.signal);
     if (!current()) return;
     if (!result.case?.case_no || (props.target && result.case.case_no !== props.target)) {
       error.value = "后端未返回预期的档案编号。请先返回列表确认上传结果。";
@@ -139,7 +164,8 @@ async function submit() {
 
 function abortUpload() { request?.abort(); }
 watch(() => session.state.epoch, abortUpload, { flush: "sync" });
-onBeforeUnmount(abortUpload);
+onMounted(() => { if (!props.target) void loadBatches(); });
+onBeforeUnmount(() => { abortUpload(); batchRequest?.abort(); });
 </script>
 
 <template>
@@ -151,8 +177,20 @@ onBeforeUnmount(abortUpload);
         </label>
         <p v-else class="subtle">档案编号由系统按北京时间和当日顺序生成。</p>
         <label>备注
-          <input v-model="note" name="note" placeholder="批次或业务说明（选填）" />
+          <input v-model="note" name="note" placeholder="档案业务说明（选填）" />
         </label>
+        <label v-if="!target">档案批次
+          <select v-model="batchChoice" name="batch_id">
+            <option value="new">新建批次（本次上传单独隔离）</option>
+            <option v-for="batch in batches" :key="batch.id" :value="String(batch.id)">
+              加入：{{ batch.name }}（{{ batch.total_cases }} 档）
+            </option>
+          </select>
+        </label>
+        <label v-if="!target && batchChoice === 'new'">批次名称
+          <input v-model="batchName" name="batch_name" maxlength="120" placeholder="留空自动生成，例如：2026-12-16 批次 001" />
+        </label>
+        <p v-if="batchError" class="subtle">已有批次暂时无法读取：{{ batchError }}。仍可创建新批次上传。</p>
         <label><span>公司类型 <span class="bond-required" aria-hidden="true">*</span></span>
           <select v-model="caseType" name="case_type" required>
             <option disabled value="">请选择公司类型</option>

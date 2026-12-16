@@ -64,6 +64,7 @@ export interface BatchCase {
 
 export interface BatchSummary {
   token: string;
+  archive_batch_id?: number | null;
   status: string;
   case_type: CaseType;
   note?: string;

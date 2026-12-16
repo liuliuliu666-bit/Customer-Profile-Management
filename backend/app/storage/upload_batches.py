@@ -25,7 +25,7 @@ from backend.app import storage_guard
 from backend.app.permissions import batch_scope
 from backend.app.services import company_sheet, local_recognition as recognition
 from backend.app.services import sheet_image_classifier
-from backend.app.storage import local_case_store
+from backend.app.storage import case_batches, local_case_store
 from backend.app.storage.local_case_store import ApiError, MAX_FILES, MAX_TOTAL, iso_now, upload_file_limit
 
 CHUNK_SIZE = 8 * 1024**2          # 分片大小由服务端定义，前端按回执自适应。
@@ -74,7 +74,8 @@ class UploadBatchStore:
             db.executescript("""CREATE TABLE IF NOT EXISTS upload_batches (
                 token TEXT PRIMARY KEY, owner_id INTEGER NOT NULL REFERENCES accounts(id),
                 case_type TEXT NOT NULL, note TEXT NOT NULL DEFAULT '', status TEXT NOT NULL,
-                created_at TEXT NOT NULL, expires_at REAL NOT NULL);
+                created_at TEXT NOT NULL, expires_at REAL NOT NULL,
+                archive_batch_id INTEGER REFERENCES case_batches(id));
                 CREATE TABLE IF NOT EXISTS upload_groups (
                 token TEXT PRIMARY KEY,
                 batch_token TEXT NOT NULL REFERENCES upload_batches(token) ON DELETE CASCADE,
@@ -98,6 +99,8 @@ class UploadBatchStore:
             columns = {row["name"] for row in db.execute("PRAGMA table_info(upload_batches)")}
             if "number_base" not in columns:
                 db.execute("ALTER TABLE upload_batches ADD COLUMN number_base INTEGER NOT NULL DEFAULT 0")
+            if "archive_batch_id" not in columns:
+                db.execute("ALTER TABLE upload_batches ADD COLUMN archive_batch_id INTEGER REFERENCES case_batches(id)")
         with self.cases.db() as db:
             closed = [row["token"] for row in db.execute(
                 "SELECT token FROM upload_batches WHERE status IN ('completed','cancelled','expired')")]
@@ -204,7 +207,8 @@ class UploadBatchStore:
                                     COALESCE(SUM(f.uploaded_bytes), 0) AS uploaded
                                     FROM upload_files f JOIN upload_groups g ON g.token=f.group_token
                                     WHERE g.batch_token=?""", (batch["token"],batch["token"])).fetchone()
-        detail = {key: batch[key] for key in ("token", "status", "case_type", "note", "created_at")}
+        detail = {key: batch[key] for key in (
+            "token", "status", "case_type", "note", "created_at", "archive_batch_id")}
         detail["expires_at"] = _iso(batch["expires_at"])
         detail.update(total_cases=counts["groups"], total_files=counts["files"], total_bytes=counts["total"],
                       uploaded_bytes=counts["uploaded"])
@@ -361,6 +365,7 @@ class UploadBatchStore:
             raise ApiError(400, "请上传「公司地址表」（xlsx 或 xlsm 任选其一）：材料目录与地址表都上传后才能进入分析")
         batch_token = token()
         with self.cases.db(write=True) as db:
+            archive_batch_id = case_batches.create(db, user, note)
             # 排号基准 = 当日已占用序号的最大值：同一天上传多张原始表时，
             # 每张表从上一张的末尾接着排（基准+行序），公司名顺序与档案编号
             # 一一对应，不受文件夹完成上传先后影响。
@@ -369,9 +374,11 @@ class UploadBatchStore:
                 "SELECT case_no FROM cases WHERE case_no >= ? AND case_no < ?",
                 (day + "00", day + ":")) if re.fullmatch(r"[0-9]{2,4}", row["case_no"][8:])]
             base = max(used, default=0)
-            db.execute("""INSERT INTO upload_batches(token,owner_id,case_type,note,status,created_at,expires_at,number_base)
-                           VALUES (?,?,?,?, 'uploading', ?, ?, ?)""",
-                       (batch_token, user["id"], case_type, note, iso_now(), time.time() + BATCH_TTL, base))
+            db.execute("""INSERT INTO upload_batches(token,owner_id,case_type,note,status,created_at,expires_at,
+                                                     number_base,archive_batch_id)
+                           VALUES (?,?,?,?, 'uploading', ?, ?, ?, ?)""",
+                       (batch_token, user["id"], case_type, note, iso_now(), time.time() + BATCH_TTL,
+                        base, archive_batch_id))
             db.execute("""INSERT INTO upload_sheets(token,batch_token,original_name,size,status)
                            VALUES (?,?,?,?,'uploading')""",
                        (token(), batch_token, sheet_info["name"].strip(), sheet_info["size"]))
@@ -722,6 +729,12 @@ class UploadBatchStore:
     @serialized
     def finalize(self, batch_token, group_token, user):
         batch = self._read(batch_token, user)
+        if batch["archive_batch_id"] is None:
+            with self.cases.db(write=True) as db:
+                archive_batch_id = case_batches.create(db, {"id": batch["owner_id"]}, batch["note"])
+                db.execute("UPDATE upload_batches SET archive_batch_id=? WHERE token=?",
+                           (archive_batch_id, batch_token))
+            batch["archive_batch_id"] = archive_batch_id
         with self.cases.db() as db:
             group = db.execute("SELECT * FROM upload_groups WHERE token=? AND batch_token=?",
                                (group_token, batch["token"])).fetchone()
@@ -782,6 +795,7 @@ class UploadBatchStore:
         result = self.cases.store_upload(
             {**user, "id": batch["owner_id"]}, materials, kind=batch["case_type"], note=note,
             batch_group=group_token, link_batch=link,
+            batch_id=batch["archive_batch_id"],
             number_hint=batch["number_base"] + sheet_entry["index"] + 1,
             source_paths=[file["relative_path"] for file in good],
             rejected=[(file["original_name"], file["relative_path"], file["error"]) for file in files if file["status"] in ISSUE])

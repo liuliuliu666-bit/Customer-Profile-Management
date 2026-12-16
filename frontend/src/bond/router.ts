@@ -3,6 +3,7 @@ import { routeAccess } from "./contract";
 import { onSessionExpired, session } from "./session";
 import BondLayout from "../layout/index.vue";
 import ArchiveList from "./ArchiveList.vue";
+import CaseBatchList from "./CaseBatchList.vue";
 import CaseDetail from "./CaseDetail.vue";
 import NewCase from "./NewCase.vue";
 import LoginPage from "./LoginPage.vue";
@@ -21,6 +22,8 @@ const router = createRouter({
     { path: "/pending", name: "pending", component: PendingPage, meta: { public: true } },
     {
       path: "/", component: BondLayout, children: [
+        { path: "batches", name: "case-batches", component: CaseBatchList, meta: { permission: "address.view" } },
+        { path: "batches/:batchId", name: "batch-archives", component: ArchiveList, meta: { permission: "address.view" } },
         { path: "", name: "archives", component: ArchiveList, meta: { permission: "address.view" } },
         { path: "new", name: "new-case", component: NewCase, props: { mode: "single" }, meta: { permission: "case.create" } },
         { path: "batch-upload", name: "batch-upload", component: NewCase, props: { mode: "batch" }, meta: { permission: "case.create" } },

@@ -50,7 +50,8 @@ function downloadSheetImage(position: number, kind: string) {
   link.remove();
 }
 let active: AbortController | null = null;
-const listPath = computed(() => caseListReturnPath(route.query.from, session.state.user));
+const listPath = computed(() => caseListReturnPath(route.query.from, session.state.user, route.query.batch_id));
+const listLabel = computed(() => route.query.from === "batch" ? "返回批次档案" : "返回档案列表");
 const canEdit = computed(() => can(session.state.user, "case.edit"));
 const canPackage = computed(() => can(session.state.user, "case.package"));
 const canCreate = computed(() => can(session.state.user, "case.create"));
@@ -189,7 +190,7 @@ onBeforeUnmount(() => active?.abort());
 <template>
   <section class="case-detail-page" aria-labelledby="case-detail-heading">
     <nav class="case-detail-nav" aria-label="档案详情导航">
-      <router-link class="archive-detail-link" :to="listPath">返回档案列表</router-link>
+      <router-link class="archive-detail-link" :to="listPath">{{ listLabel }}</router-link>
       <a v-if="phase === 'ready'" class="archive-detail-link" href="#case-source-files">查看原件</a>
       <el-button v-if="phase === 'ready'" :loading="refreshing" @click="load()">刷新</el-button>
     </nav>
@@ -228,6 +229,13 @@ onBeforeUnmount(() => active?.abort());
           <div v-if="isAdmin(session.state.user)"><dt>归属用户</dt><dd>{{ data.case.owner_name || "未分配" }}</dd></div>
           <div><dt>档案日期</dt><dd>{{ data.case.archive_date || "—" }}</dd></div>
           <div><dt>批次序号</dt><dd>{{ data.case.batch_seq || "—" }}</dd></div>
+          <div><dt>所属批次</dt><dd>
+            <router-link v-if="data.case.batch_id" class="archive-detail-link"
+                         :to="{ name: 'batch-archives', params: { batchId: String(data.case.batch_id) } }">
+              {{ data.case.batch_name || `批次 #${data.case.batch_id}` }}
+            </router-link>
+            <span v-else>历史未分组档案</span>
+          </dd></div>
           <div><dt>创建时间</dt><dd>{{ formatDateTime(data.case.created_at) }}</dd></div>
           <div><dt>更新时间</dt><dd>{{ formatDateTime(data.case.updated_at) }}</dd></div>
           <div><dt>正式入档时间</dt><dd>{{ formatDateTime(data.case.archived_at) }}</dd></div>

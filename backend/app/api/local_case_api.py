@@ -39,7 +39,7 @@ from backend.app.permissions import has_permission, require_permission, require_
 from backend.app.services import address_evidence
 from backend.app.services import image_reading
 from backend.app.services import role_policy
-from backend.app.storage import address_reviews, local_case_store as cases, smarty_batches
+from backend.app.storage import address_reviews, case_batches, local_case_store as cases, smarty_batches
 from backend.app.storage import case_packages
 from backend.app.storage.sorting_store import SortingStore
 from backend.app.storage.upload_batches import UploadBatchStore
@@ -70,6 +70,7 @@ ADDRESS_EVIDENCE_TAKEOVER = "/api/address-evidence/takeover"
 ACCOUNT_PATH = re.compile(r"/api/accounts(?:/(\d+)(?:/(approve|enable|disable|reset-password|role|permissions|unlock))?)?")
 INVITE_PATH = re.compile(r"/api/invites(?:/(\d+)/(revoke))?")
 ROLE_POLICY_VERSION_PATH = re.compile(r"/api/role-policies/versions/(\d+)")
+CASE_BATCH_PATH = re.compile(r"/api/case-batches(?:/(\d+))?")
 
 
 class LocalServer(ThreadingHTTPServer):
@@ -523,6 +524,22 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/api/upload-batches" or path.startswith("/api/upload-batches/"):
             require_permission(user, "case.create")
             return upload_batch_routes.dispatch(self, self.server.batches, path, query, user)
+        batch_match = CASE_BATCH_PATH.fullmatch(path)
+        if batch_match:
+            require_permission(user, "address.view")
+            if batch_match[1] is None and self.command == "GET":
+                return self.json(case_batches.list_for_user(store, user))
+            if batch_match[1] is None and self.command == "POST":
+                require_permission(user, "case.create")
+                body = self.read_json()
+                with store.db(write=True) as db:
+                    batch_id = case_batches.create(db, user, body.get("name", ""), body.get("note", ""))
+                    audit.record(db, user, "case.batch_create", resource=f"case-batch:{batch_id}",
+                                 after={"name": body.get("name", "")}, ip=user.get("ip", ""))
+                return self.json({"batch": case_batches.get_for_user(store, user, batch_id)}, 201)
+            if batch_match[1] is not None and self.command == "GET":
+                return self.json({"batch": case_batches.get_for_user(store, user, int(batch_match[1]))})
+            raise cases.ApiError(404, "批次档案入口不存在")
         if path == "/api/cases":
             if self.command == "GET":
                 require_permission(user, "address.view")
@@ -533,7 +550,9 @@ class Handler(BaseHTTPRequestHandler):
                 if form.get("case_no", "").strip():
                     raise cases.ApiError(422, "新档案编号由系统按北京时间自动生成")
                 result = store.store_upload(user, files, kind=form.get("case_type", ""), note=form.get("note", ""),
-                                            role=form.get("role", "primary"), rejected=self.client_rejections(form))
+                                            role=form.get("role", "primary"), rejected=self.client_rejections(form),
+                                            batch_id=form.get("batch_id") or None,
+                                            batch_name=form.get("batch_name", ""))
                 with store.db(write=True) as db:
                     audit.record(db, user, "case.create", case_no=result["case"]["case_no"],
                                  resource=f"case:{result['case']['case_no']}",
