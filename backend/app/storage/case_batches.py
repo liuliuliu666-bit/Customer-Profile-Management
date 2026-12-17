@@ -1,10 +1,10 @@
 """日期批次的持久化与权限过滤。
 
-同一账号每个北京时间日期只有一个日期批次，作为对应日期大档案下的一级业务分组。
-日期大档案名称按日期保存，日期批次名称按归属账号隔离；同一日期首次建档可同时
-写入两个自定义名称，之后由列表显式重命名。批次独立于上传任务记录：删除或过期
-上传任务不会移除档案的批次归属。新档只能写入当前账号可见的日期批次；历史空批次
-档案保留为未分组。
+同一账号每个北京时间日期按公司类型保留客户公司、自有公司两个日期批次，作为对应
+日期大档案下互相隔离的子档案。日期大档案名称按日期保存，日期批次名称按归属账号和
+公司类型隔离；同一日期、同一公司类型首次建档可同时写入两个自定义名称，之后由列表
+显式重命名。批次独立于上传任务记录：删除或过期上传任务不会移除档案的批次归属。
+新档只能写入当前账号可见且公司类型一致的日期批次；历史空批次档案保留为未分组。
 """
 from datetime import datetime, timedelta, timezone
 import re
@@ -22,8 +22,23 @@ def _text(value, limit):
     return value.strip()[:limit] if isinstance(value, str) else ""
 
 
-def _auto_name(day):
-    return f"{day} 批次"
+CASE_TYPE_LABELS = {"own": "自有公司", "client": "客户公司"}
+
+
+def _clean_case_type(value):
+    if value is None:
+        return ""
+    if not isinstance(value, str):
+        raise ApiError(400, "公司类型应为自有公司(own)或客户公司(client)")
+    clean = value.strip().lower()
+    if clean and clean not in CASE_TYPE_LABELS:
+        raise ApiError(400, "公司类型应为自有公司(own)或客户公司(client)")
+    return clean
+
+
+def _auto_name(day, case_type=""):
+    label = CASE_TYPE_LABELS.get(case_type, "")
+    return f"{day} {label}批次" if label else f"{day} 批次"
 
 
 def _clean_day(value):
@@ -44,25 +59,29 @@ def _visible_day(db, user, day):
                       [day, *params]).fetchone() is not None
 
 
-def create(db, user, name="", note="", day=None, archive_name=""):
-    """取得或创建当日唯一批次；同账号同一天重复调用保留首次名称和 id。"""
+def create(db, user, name="", note="", day=None, archive_name="", case_type=""):
+    """取得或创建同一归属账号、日期和公司类型的批次，重复调用保留首次名称和 id。"""
     owner_id = int(user["id"])
     created = datetime.now(timezone(timedelta(hours=8)))
     raw_day = day.strip() if isinstance(day, str) else ""
     day = _clean_day(raw_day) if raw_day else created.strftime("%Y-%m-%d")
-    clean_name = _text(name, MAX_BATCH_NAME) or _auto_name(day)
+    clean_type = _clean_case_type(case_type)
+    clean_name = _text(name, MAX_BATCH_NAME) or _auto_name(day, clean_type)
     clean_note = _text(note, MAX_BATCH_NOTE)
     clean_archive_name = _text(archive_name, MAX_ARCHIVE_NAME)
-    db.execute("""INSERT OR IGNORE INTO case_batches(owner_id,name,note,created_at,created_by,batch_day)
-                  VALUES (?,?,?,?,?,?)""",
-               (owner_id, clean_name, clean_note, iso_now(), owner_id, day))
+    db.execute("""INSERT OR IGNORE INTO case_batches(
+                    owner_id,name,note,created_at,created_by,batch_day,case_type)
+                  VALUES (?,?,?,?,?,?,?)""",
+               (owner_id, clean_name, clean_note, iso_now(), owner_id, day, clean_type))
     # 大档案按日期聚合；同一天已有名称时，后建账号或后续上传不覆盖首次设置。
     if clean_archive_name and clean_archive_name != day:
         db.execute("""INSERT OR IGNORE INTO case_archive_days(archive_day,name,updated_at,updated_by)
                       VALUES (?,?,?,?)""",
                    (day, clean_archive_name, iso_now(), owner_id))
-    row = db.execute("SELECT id FROM case_batches WHERE owner_id=? AND batch_day=?",
-                     (owner_id, day)).fetchone()
+    row = db.execute(
+        "SELECT id FROM case_batches WHERE owner_id=? AND batch_day=? AND case_type=?",
+        (owner_id, day, clean_type),
+    ).fetchone()
     return row["id"]
 
 
@@ -83,10 +102,11 @@ def require(db, user, batch_id):
 
 
 def rename(db, user, batch_id, name):
-    """修改作用范围内日期批次名称；空白输入恢复按日期生成的默认名称。"""
+    """修改作用范围内日期批次名称；空白输入恢复按日期和公司类型生成的默认名称。"""
     row = require(db, user, batch_id)
     day = row["batch_day"] if "batch_day" in row.keys() and row["batch_day"] else _batch_day(row["created_at"])
-    clean = _text(name, MAX_BATCH_NAME) or (_auto_name(day) if day else "档案批次")
+    case_type = row["case_type"] if "case_type" in row.keys() else ""
+    clean = _text(name, MAX_BATCH_NAME) or (_auto_name(day, case_type) if day else "档案批次")
     db.execute("UPDATE case_batches SET name=? WHERE id=?", (clean, row["id"]))
     return row["name"], clean
 
@@ -185,7 +205,8 @@ def list_for_user(store, user, day=""):
             grouped.setdefault(batch_id, []).append(case)
     items = []
     for batch in batches:
-        item = {key: batch[key] for key in ("id", "name", "note", "created_at", "owner_username")}
+        item = {key: batch[key] for key in
+                ("id", "name", "note", "created_at", "owner_username", "case_type")}
         item["day"] = batch["batch_day"] if "batch_day" in batch.keys() and batch["batch_day"] else _batch_day(batch["created_at"])
         item.update(_case_stats(grouped.pop(batch["id"], [])))
         items.append(item)

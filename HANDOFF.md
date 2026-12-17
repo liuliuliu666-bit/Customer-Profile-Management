@@ -3,6 +3,15 @@
 > 负责人离职完整交接见 [`docs/PROJECT-HANDOFF-20261201.md`](docs/PROJECT-HANDOFF-20261201.md)。接手先阅读该文件和未提交 WIP 快照。
 > 新 GPT 会话直接按 [`docs/AI-SESSION-HANDOFF.md`](docs/AI-SESSION-HANDOFF.md) 开场。
 
+## 2026-12-17 客户公司与自有公司按子档案隔离
+
+- 每天仍保留一个日期大档案；同一账号同一天按公司类型拆为“客户公司”和“自有公司”两个日期批次（子档案），
+  单档与批量上传均按 `case_type` 写入对应子档案，不能混用公司类型。
+- `case_batches` 新增 `case_type`，唯一索引改为 `(owner_id, batch_day, case_type)`；schema 升到 5。
+  启动迁移按旧批次内唯一公司类型回填，混合类型历史批次保持空类型并显示为“历史未分类”。
+- 默认子档案名改为 `YYYY-MM-DD 客户公司批次` / `YYYY-MM-DD 自有公司批次`；档案列表、进度表导出和
+  子档案列表显示公司类型。契约与验收口径见 [`docs/case-batches.md`](docs/case-batches.md)。
+
 ## 2026-12-17 大档案与日期批次自定义名称
 
 - 日期大档案名称按北京日期保存到新表 `case_archive_days`，同一日期首次设置后可在

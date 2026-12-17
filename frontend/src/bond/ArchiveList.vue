@@ -5,7 +5,7 @@ import type { TableInstance } from "element-plus";
 import {
   type BatchDeleteResult, type BatchPackageCase, type BatchPackageReport,
   type CaseBatchSummary, type CaseSummary, type CaseStats, type RegistryCounts,
-  emptyFilters, isAdmin, can, caseQuality, caseStatus, caseTypeLabel, formatDateTime, caseDetailPath,
+  emptyFilters, isAdmin, can, caseBatchTypeLabel, caseQuality, caseStatus, caseTypeLabel, formatDateTime, caseDetailPath,
   parsePackageSummary, readArchiveList, saveArchiveList
 } from "./contract";
 import {
@@ -202,10 +202,18 @@ const emptyText = computed(() => hasFilters.value ? "没有符合筛选条件的
   : (admin.value ? "暂无档案" : "你还没有创建档案"));
 const pageTitle = computed(() => scopedBatchId.value === "ungrouped" ? "历史未分组档案"
   : scopedBatchId.value ? (batchInfo.value?.name || "子档案") : (admin.value ? "全部档案" : "我的档案"));
-const pageDescription = computed(() => scopedBatchId.value === "ungrouped"
-  ? "升级前未记录上传批次的档案，可继续查看、核验和导出。"
-  : scopedBatchId.value ? "当前只显示该子档案内的公司档案，搜索、统计和导出均限定在本次上传批次。"
-    : (admin.value ? "查看所有用户的档案" : "查看你有权访问的档案"));
+const pageDescription = computed(() => {
+  if (scopedBatchId.value === "ungrouped") return "升级前未记录上传批次的档案，可继续查看、核验和导出。";
+  if (scopedBatchId.value) {
+    const type = batchInfo.value?.case_type ? `「${caseBatchTypeLabel(batchInfo.value.case_type)}」` : "该";
+    return `当前只显示${type}子档案内的公司档案，搜索、统计和导出均限定在本次上传批次。`;
+  }
+  return admin.value ? "查看所有用户的档案" : "查看你有权访问的档案";
+});
+
+function batchChoiceLabel(batch: CaseBatchSummary) {
+  return `${batch.day} · ${caseBatchTypeLabel(batch.case_type)} · ${batch.name}（${batch.total_cases} 档）`;
+}
 
 function detailLink(caseNo: string, append = false) {
   const path = caseDetailPath(caseNo, route.name === "owners", scopedBatchId.value);
@@ -592,7 +600,7 @@ onBeforeUnmount(() => {
             <el-option label="全部日期批次" value="" />
             <el-option v-if="batchUngrouped" label="历史未分组档案" value="ungrouped" />
             <el-option v-for="batch in batchChoices" :key="batch.id"
-                       :label="`${batch.day} · ${batch.name}（${batch.total_cases} 档）`" :value="String(batch.id)" />
+                       :label="batchChoiceLabel(batch)" :value="String(batch.id)" />
           </el-select>
         </label>
         <label>档案编号<el-input v-model="form.caseNo" placeholder="输入编号" clearable maxlength="60" /></label>
@@ -780,13 +788,13 @@ onBeforeUnmount(() => {
       </ul>
     </el-dialog>
     <el-dialog v-model="progressOpen" title="导出进度表" width="520">
-      <p class="subtle">先选择一个或多个日期批次，再按可选建档日期区间导出。每天只有一个日期批次，不会默认导出全部日期。</p>
+      <p class="subtle">先选择一个或多个日期子档案（日期批次），再按可选建档日期区间导出。同一天客户公司和自有公司分别列出，不会默认导出全部。</p>
       <form class="progress-range" @submit.prevent="exportProgress">
         <label class="progress-batches">日期批次（可多选）
           <el-select v-model="progressBatchIds" multiple filterable collapse-tags collapse-tags-tooltip
                      :loading="batchChoicesLoading" placeholder="请选择至少一个日期批次" style="width: 100%">
             <el-option v-for="batch in batchChoices" :key="batch.id"
-                       :label="`${batch.day} · ${batch.name}（${batch.total_cases} 档）`" :value="String(batch.id)" />
+                       :label="batchChoiceLabel(batch)" :value="String(batch.id)" />
             <el-option v-if="batchUngrouped" label="历史未分组档案" value="ungrouped" />
           </el-select>
         </label>

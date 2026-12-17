@@ -1,9 +1,9 @@
 <script setup lang="ts">
-// 日期大档案内的日期批次入口：同一账号每天只有一个批次，批次内保存当天公司档案。
+// 日期大档案内的子档案入口：同账号同日按公司类型隔离，客户公司与自有公司各自保留独立批次。
 import { computed, onBeforeUnmount, ref, watch } from "vue";
 import { useRoute } from "vue-router";
 import { ElMessage } from "element-plus";
-import { can, type CaseBatchList, type CaseBatchSummary } from "./contract";
+import { can, caseBatchTypeLabel, type CaseBatchList, type CaseBatchSummary } from "./contract";
 import { api, session } from "./session";
 
 const route = useRoute();
@@ -29,7 +29,7 @@ let active: AbortController | null = null;
 const stats = computed(() => {
   const items = data.value?.items ?? [];
   return [
-    { label: "日期批次", value: items.length },
+    { label: "子档案", value: items.length },
     { label: "公司档案", value: items.reduce((sum, item) => sum + item.total_cases, 0) },
     { label: "待复核", value: items.reduce((sum, item) => sum + item.needs_review, 0) },
     { label: "有问题", value: items.reduce((sum, item) => sum + item.issue_cases, 0) }
@@ -53,6 +53,10 @@ async function load() {
 
 function batchPath(batch: CaseBatchSummary | number) {
   return { name: "batch-archives", params: { batchId: String(typeof batch === "number" ? batch : batch.id) } };
+}
+
+function batchTypeTag(value?: string): "success" | "warning" | "info" {
+  return value === "own" ? "success" : value === "client" ? "warning" : "info";
 }
 
 function openDayRename() {
@@ -110,7 +114,7 @@ onBeforeUnmount(() => active?.abort());
     <header class="page-heading">
       <div>
         <h1 id="case-batches-heading">{{ archiveName }}</h1>
-        <p class="subtle">{{ daySummary?.custom_name ? `日期：${day} · ` : "" }}同一账号在当天的新建入档统一归入一个日期批次，批次内保存当天创建的公司档案。</p>
+        <p class="subtle">{{ daySummary?.custom_name ? `日期：${day} · ` : "" }}同一账号在当天按公司类型分别归入客户公司、自有公司子档案，彼此隔离并保留独立名称。</p>
       </div>
       <div class="bond-actions">
         <router-link class="el-button" :to="{ name: 'case-batches' }">返回大档案列表</router-link>
@@ -136,16 +140,21 @@ onBeforeUnmount(() => active?.abort());
     <section class="archive-card case-batch-list" aria-label="日期批次清单">
       <header class="archive-card-head">
         <div>
-          <h2>日期批次</h2>
-          <p class="subtle">每天一个批次；点击后只显示该日期批次内的公司档案。</p>
+          <h2>子档案（日期批次）</h2>
+          <p class="subtle">客户公司和自有公司分别显示为独立子档案；点击后只显示该子档案内的公司档案。</p>
         </div>
       </header>
       <el-table v-loading="loading" :data="data?.items ?? []" row-key="id"
-                :empty-text="loading ? '正在读取日期批次' : '这一天还没有日期批次，请从新建入档开始上传'">
-        <el-table-column label="日期批次名称" min-width="280">
+                :empty-text="loading ? '正在读取子档案' : '这一天还没有子档案，请从新建入档开始上传'">
+        <el-table-column label="子档案名称" min-width="280">
           <template #default="{ row }">
             <router-link class="archive-detail-link" :to="batchPath(row)">{{ row.name }}</router-link>
             <small v-if="row.note" class="cell-secondary">{{ row.note }}</small>
+          </template>
+        </el-table-column>
+        <el-table-column label="公司类型" width="120">
+          <template #default="{ row }">
+            <el-tag :type="batchTypeTag(row.case_type)" effect="plain">{{ caseBatchTypeLabel(row.case_type) }}</el-tag>
           </template>
         </el-table-column>
         <el-table-column label="创建时间" min-width="170">
@@ -162,7 +171,7 @@ onBeforeUnmount(() => active?.abort());
           <template #default="{ row }">
             <div class="archive-row-actions">
               <el-button v-if="canEdit" link type="primary" @click="openBatchRename(row)">重命名</el-button>
-              <router-link class="archive-detail-link" :to="batchPath(row)">进入日期批次</router-link>
+              <router-link class="archive-detail-link" :to="batchPath(row)">进入子档案</router-link>
             </div>
           </template>
         </el-table-column>
@@ -185,10 +194,10 @@ onBeforeUnmount(() => active?.abort());
 
     <el-dialog v-model="batchRenameOpen" title="自定义日期批次名称" width="min(460px, 92vw)" @closed="batchRenameError = ''">
       <div class="bond-rename-field">
-        <label for="bond-date-batch-name">日期批次名称</label>
+        <label for="bond-date-batch-name">日期批次（子档案）名称</label>
         <el-input id="bond-date-batch-name" v-model="batchRenameName" maxlength="120" clearable show-word-limit
                   placeholder="留空恢复自动名称" @keyup.enter="saveBatchRename" />
-        <p class="subtle">留空则按日期自动生成「{{ day }} 批次」。</p>
+        <p class="subtle">留空则按日期和公司类型自动生成，例如「{{ day }} 客户公司批次」或「{{ day }} 自有公司批次」。</p>
       </div>
       <el-alert v-if="batchRenameError" :title="batchRenameError" type="error" :closable="false" show-icon />
       <template #footer>

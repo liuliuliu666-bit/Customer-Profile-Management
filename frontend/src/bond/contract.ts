@@ -666,6 +666,7 @@ export interface CaseBatchSummary {
   id: number;
   day: string;
   name: string;
+  case_type?: string;
   note?: string;
   created_at?: string;
   owner_username?: string;
@@ -696,7 +697,7 @@ export interface CaseBatchList {
   items: CaseBatchSummary[];
   days: CaseBatchDaySummary[];
   day?: string | null;
-  ungrouped: Omit<CaseBatchSummary, "id" | "name" | "note" | "created_at" | "owner_username">;
+  ungrouped: Omit<CaseBatchSummary, "id" | "name" | "note" | "created_at" | "owner_username" | "case_type">;
 }
 
 interface CasePage {
@@ -880,6 +881,8 @@ const qualities: Record<string, { label: string; type: "success" | "warning" | "
 export const caseQuality = (value?: string) => value ? qualities[value] || { label: value, type: "info" as const } : null;
 export const caseTypeLabel = (value?: string) =>
   value === "own" ? "自有公司" : value === "client" ? "客户公司" : "—";
+export const caseBatchTypeLabel = (value?: string) =>
+  value === "own" ? "自有公司" : value === "client" ? "客户公司" : "历史未分类";
 
 export function formatDateTime(value?: string) {
   if (!value) return "—";

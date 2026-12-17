@@ -3,7 +3,7 @@ import { computed, onBeforeUnmount, onMounted, ref, shallowRef, watch } from "vu
 import { maxBatchCases, syntheticBatchFiles, type DirectoryGroup } from "./batch-directory";
 import { describeRecognitionFailure } from "./batch-errors";
 import { fileIsReady } from "./batch-transfer";
-import { caseDetailPath, formatDateTime } from "./contract";
+import { caseDetailPath, caseTypeLabel, formatDateTime } from "./contract";
 import { useBatchUpload } from "./use-batch-upload";
 import MaterialDropArea from "./MaterialDropArea.vue";
 import BatchFolderPicker from "./BatchFolderPicker.vue";
@@ -237,7 +237,7 @@ watch(() => remote.value?.token, token => {
           <select :value="remote?.token ?? ''" :disabled="working" @change="restore(($event.target as HTMLSelectElement).value)">
             <option disabled value="">选择批次</option>
             <option v-for="batch in available" :key="batch.token" :value="batch.token">
-              {{ formatDateTime(batch.created_at) }} · {{ batch.total_cases }} 个档案 · {{ sizeLabel(batch.uploaded_bytes) }} 已接收 · {{ batch.note || "无备注" }} · 有效至 {{ formatDateTime(batch.expires_at) }}
+              {{ formatDateTime(batch.created_at) }} · {{ caseTypeLabel(batch.case_type) }} · {{ batch.total_cases }} 个档案 · {{ sizeLabel(batch.uploaded_bytes) }} 已接收 · {{ batch.note || "无备注" }} · 有效至 {{ formatDateTime(batch.expires_at) }}
             </option>
           </select>
         </label>
@@ -262,9 +262,10 @@ watch(() => remote.value?.token, token => {
           <input v-model="archiveName" name="archive_name" maxlength="120" placeholder="当天首次生效，留空使用日期" />
         </label>
         <label v-if="!remote">首次日期批次名称
-          <input v-model="batchName" name="batch_name" maxlength="120" placeholder="当天首次生效，留空自动生成" />
+          <input v-model="batchName" name="batch_name" maxlength="120" placeholder="当天该类型首次生效，留空自动生成" />
         </label>
       </div>
+      <p v-if="!remote" class="subtle">客户公司和自有公司会进入当天大档案下的不同子档案；批次名称只对当前公司类型生效。</p>
       <template v-if="!remote || active">
         <fieldset class="bond-folder-mode" :disabled="working || reading">
           <legend>按什么方式分组</legend>

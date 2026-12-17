@@ -26,8 +26,8 @@ const cases = [
     updated_at: "2026-11-24T14:20:00+08:00" }
 ];
 const caseBatches = [
-  { id: 1, owner_id: 2, name: "2026-11-24 自有公司批次", note: "合成体验批次", created_at: "2026-11-24T09:00:00+08:00" },
-  { id: 2, owner_id: 1, name: "2026-11-25 客户批次", note: "客户公司材料", created_at: "2026-11-25T09:00:00+08:00" }
+  { id: 1, owner_id: 2, name: "2026-11-24 自有公司批次", note: "合成体验批次", created_at: "2026-11-24T09:00:00+08:00", case_type: "own" },
+  { id: 2, owner_id: 1, name: "2026-11-25 客户批次", note: "客户公司材料", created_at: "2026-11-25T09:00:00+08:00", case_type: "client" }
 ];
 const dayNames = new Map();
 const cookieName = "bond_preview_session";
@@ -295,15 +295,22 @@ export function createMockBackend({ quickLogin = false, extraArchiveRows = 0, be
     }));
   }
 
-  function createCaseBatch(owner, name = "", note = "", archiveName = "") {
+  function batchAutoName(day, caseType = "") {
+    const label = caseType === "own" ? "自有公司" : caseType === "client" ? "客户公司" : "";
+    return label ? `${day} ${label}批次` : `${day} 批次`;
+  }
+
+  function createCaseBatch(owner, name = "", note = "", archiveName = "", caseType = "") {
     const day = new Date(now()).toLocaleDateString("sv-SE", { timeZone: "Asia/Shanghai" });
+    const cleanType = ["own", "client"].includes(caseType) ? caseType : "";
     const cleanArchiveName = String(archiveName || "").trim().slice(0, 120);
     if (cleanArchiveName && cleanArchiveName !== day && !dayNames.has(day)) dayNames.set(day, cleanArchiveName);
     const existing = batches.find(item => item.owner_id === owner
+      && (item.case_type ?? "") === cleanType
       && new Date(item.created_at).toLocaleDateString("sv-SE", { timeZone: "Asia/Shanghai" }) === day);
     if (existing) return existing;
-    const batch = { id: nextBatch++, owner_id: owner, note,
-      name: String(name || "").trim().slice(0, 120) || `${day} 批次`,
+    const batch = { id: nextBatch++, owner_id: owner, note, case_type: cleanType,
+      name: String(name || "").trim().slice(0, 120) || batchAutoName(day, cleanType),
       created_at: new Date(now()).toISOString() };
     batches.push(batch);
     return batch;
@@ -345,7 +352,7 @@ export function createMockBackend({ quickLogin = false, extraArchiveRows = 0, be
   function createBatchArchive(batch, group, files, issues) {
     if (!batch.archive_batch_id) {
       batch.archive_batch_id = createCaseBatch(batch.owner, batch.batch_name ?? "", batch.note,
-        batch.archive_name ?? "").id;
+        batch.archive_name ?? "", batch.case_type).id;
     }
     const note = [batch.note, "来源文件夹：" + group.folder_name,
       issues.length && "资料问题：" + issues.map(item => item.name + "（" + item.reason + "）").join("、")].filter(Boolean).join("；");
@@ -417,8 +424,11 @@ export function createMockBackend({ quickLogin = false, extraArchiveRows = 0, be
       let batch = requestedBatch ? batches.find(item => item.id === requestedBatch
         && (canViewAll(user) || item.owner_id === user.id)) : null;
       if (requestedBatch && !batch) return respond(404, { detail: "批次档案不存在" });
+      if (batch?.case_type && batch.case_type !== requestedType) {
+        return respond(400, { detail: "公司类型与所选子档案不一致" });
+      }
       if (!batch) batch = createCaseBatch(user.id, String(form.get("batch_name") ?? ""), note,
-        String(form.get("archive_name") ?? ""));
+        String(form.get("archive_name") ?? ""), requestedType);
       row = createArchive(user.id, requestedType, note, number, batch.id);
     }
     refreshJobs(row);
@@ -614,7 +624,7 @@ export function createMockBackend({ quickLogin = false, extraArchiveRows = 0, be
         if (request.method === "GET") return respond(200, { batch: summary(batch) });
         const clean = String(payload.name ?? "").trim().slice(0, 120);
         const batchDay = new Date(batch.created_at).toLocaleDateString("sv-SE", { timeZone: "Asia/Shanghai" });
-        batch.name = clean || `${batchDay} 批次`;
+        batch.name = clean || batchAutoName(batchDay, batch.case_type);
         return respond(200, { batch: summary(batch) });
       }
       if (request.method === "PATCH") return respond(404, { detail: "批次档案入口不存在" });

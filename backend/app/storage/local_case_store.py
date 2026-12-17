@@ -25,7 +25,7 @@ from backend.app.services import (
 
 # Increment only when a schema change requires a migration checkpoint. Store startup
 # applies every idempotent DDL migration before stamping this version.
-SCHEMA_VERSION = 4
+SCHEMA_VERSION = 5
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS accounts (
@@ -68,7 +68,8 @@ CREATE TABLE IF NOT EXISTS sessions (token TEXT PRIMARY KEY, user_id INTEGER REF
 CREATE TABLE IF NOT EXISTS case_batches (
     id INTEGER PRIMARY KEY AUTOINCREMENT, owner_id INTEGER NOT NULL REFERENCES accounts,
     name TEXT NOT NULL, note TEXT NOT NULL DEFAULT '', created_at TEXT NOT NULL,
-    created_by INTEGER REFERENCES accounts, batch_day TEXT);
+    created_by INTEGER REFERENCES accounts, batch_day TEXT,
+    case_type TEXT NOT NULL DEFAULT '');
 CREATE INDEX IF NOT EXISTS case_batches_owner_created ON case_batches(owner_id,created_at DESC);
 CREATE TABLE IF NOT EXISTS case_archive_days (
     archive_day TEXT PRIMARY KEY, name TEXT NOT NULL, updated_at TEXT NOT NULL,
@@ -231,25 +232,43 @@ class Store:
             batch_columns = {row["name"] for row in db.execute("PRAGMA table_info(case_batches)")}
             if "batch_day" not in batch_columns:
                 db.execute("ALTER TABLE case_batches ADD COLUMN batch_day TEXT")
-            rows = db.execute("SELECT id,owner_id,created_at,batch_day FROM case_batches ORDER BY id").fetchall()
-            by_day = {}
+            if "case_type" not in batch_columns:
+                db.execute("ALTER TABLE case_batches ADD COLUMN case_type TEXT NOT NULL DEFAULT ''")
+            # 旧库每天只有一个子档案；若关联档案的公司类型唯一，则回填类型。
+            # 同时含客户公司和自有公司的历史批次保留空类型，避免迁移时错误归并。
+            db.execute("""UPDATE case_batches
+                          SET case_type=(
+                            SELECT CASE WHEN COUNT(*)=COUNT(c.case_type)
+                                             AND COUNT(DISTINCT c.case_type)=1
+                                             AND MIN(c.case_type) IN ('own','client')
+                                        THEN MIN(c.case_type) ELSE '' END
+                            FROM cases c WHERE c.batch_id=case_batches.id)
+                          WHERE COALESCE(case_type,'')=''
+                            AND EXISTS (SELECT 1 FROM cases c WHERE c.batch_id=case_batches.id)""")
+            rows = db.execute(
+                "SELECT id,owner_id,created_at,batch_day,case_type FROM case_batches ORDER BY id"
+            ).fetchall()
+            by_key = {}
             for row in rows:
                 day = batch_day_value(row["created_at"]) or row["batch_day"] or ""
+                kind = row["case_type"] if row["case_type"] in ("own", "client") else ""
                 if day:
-                    by_day.setdefault((row["owner_id"], day), []).append(row["id"])
+                    by_key.setdefault((row["owner_id"], day, kind), []).append(row["id"])
             uploads_exist = db.execute(
                 "SELECT 1 FROM sqlite_master WHERE type='table' AND name='upload_batches'").fetchone() is not None
-            for (_, day), ids in by_day.items():
+            for (_, day, kind), ids in by_key.items():
                 canonical, duplicates = ids[0], ids[1:]
-                db.execute("UPDATE case_batches SET batch_day=? WHERE id=?", (day, canonical))
+                db.execute("UPDATE case_batches SET batch_day=?,case_type=? WHERE id=?",
+                           (day, kind, canonical))
                 for duplicate in duplicates:
                     db.execute("UPDATE cases SET batch_id=? WHERE batch_id=?", (canonical, duplicate))
                     if uploads_exist:
                         db.execute("UPDATE upload_batches SET archive_batch_id=? WHERE archive_batch_id=?",
                                    (canonical, duplicate))
                     db.execute("DELETE FROM case_batches WHERE id=?", (duplicate,))
-            db.execute("""CREATE UNIQUE INDEX IF NOT EXISTS case_batches_owner_day
-                          ON case_batches(owner_id,batch_day) WHERE batch_day IS NOT NULL""")
+            db.execute("DROP INDEX IF EXISTS case_batches_owner_day")
+            db.execute("""CREATE UNIQUE INDEX IF NOT EXISTS case_batches_owner_day_type
+                          ON case_batches(owner_id,batch_day,case_type) WHERE batch_day IS NOT NULL""")
             if "original_no" not in case_columns:
                 # 删除时档案改挂 -z{id} 归档编号，释放原编号供新档递补。
                 db.execute("ALTER TABLE cases ADD COLUMN original_no TEXT")
@@ -514,9 +533,13 @@ class Store:
                 if kind is not None:
                     from backend.app.storage import case_batches
                     if batch_id is None:
-                        batch_id = case_batches.create(db, user, batch_name, archive_name=archive_name)
+                        batch_id = case_batches.create(
+                            db, user, batch_name, archive_name=archive_name, case_type=kind)
                     else:
-                        batch_id = case_batches.require(db, user, batch_id)["id"]
+                        batch = case_batches.require(db, user, batch_id)
+                        if batch["case_type"] and batch["case_type"] != kind:
+                            raise ApiError(400, "公司类型与所选子档案不一致")
+                        batch_id = batch["id"]
                     number = self.create_number(db, number.strip(), kind, note, user["id"],
                                                 sequence=number_hint, batch_id=batch_id)
                 self.require_case(db, number, user)

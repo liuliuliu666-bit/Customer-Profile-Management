@@ -536,10 +536,12 @@ class Handler(BaseHTTPRequestHandler):
                 with store.db(write=True) as db:
                     batch_id = case_batches.create(
                         db, user, body.get("name", ""), body.get("note", ""),
-                        archive_name=body.get("archive_name", ""))
+                        archive_name=body.get("archive_name", ""),
+                        case_type=body.get("case_type", ""))
                     audit.record(db, user, "case.batch_create", resource=f"case-batch:{batch_id}",
                                  after={"name": body.get("name", ""),
-                                        "archive_name": body.get("archive_name", "")},
+                                        "archive_name": body.get("archive_name", ""),
+                                        "case_type": body.get("case_type", "")},
                                  ip=user.get("ip", ""))
                 return self.json({"batch": case_batches.get_for_user(store, user, batch_id)}, 201)
             if batch_day_value is not None and self.command == "GET":

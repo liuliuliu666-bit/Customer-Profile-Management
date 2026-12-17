@@ -17,11 +17,11 @@ class CaseBatchTest(TestCase):
         self.owner, _ = self.store.login("owner", "synthetic-pass")
         self.other, _ = self.store.login("other", "synthetic-pass")
 
-    def upload(self, user=None, **options):
+    def upload(self, user=None, *, kind="client", **options):
         return self.store.store_upload(
             user or self.owner,
             [("formation.txt", b"Company legal name: SYNTHETIC BATCH LLC\n")],
-            kind="client", **options)
+            kind=kind, **options)
 
     def test_single_uploads_create_or_join_batches_without_cross_account_leaks(self):
         first = self.upload(batch_name="客户批次 A", archive_name="客户大档案 A")
@@ -34,18 +34,45 @@ class CaseBatchTest(TestCase):
         third = self.upload(batch_id=batch_id)
         self.assertEqual(third["case"]["batch_id"], batch_id)
 
+        own_first = self.upload(kind="own", batch_name="自有批次 B")
+        own_batch_id = own_first["case"]["batch_id"]
+        self.assertTrue(own_batch_id)
+        self.assertNotEqual(own_batch_id, batch_id)
+        own_second = self.upload(kind="own", batch_name="自有同类型后续上传")
+        self.assertEqual(own_second["case"]["batch_id"], own_batch_id)
+        self.assertEqual(own_second["case"]["batch_name"], "自有批次 B")
+
         listed = case_batches.list_for_user(self.store, self.owner)
-        self.assertEqual(len(listed["items"]), 1)
-        self.assertEqual(listed["items"][0]["name"], "客户批次 A")
-        self.assertEqual(listed["items"][0]["total_cases"], 3)
+        by_type = {item["case_type"]: item for item in listed["items"]}
+        self.assertEqual(set(by_type), {"client", "own"})
+        self.assertEqual(by_type["client"]["name"], "客户批次 A")
+        self.assertEqual(by_type["client"]["total_cases"], 3)
+        self.assertEqual(by_type["own"]["name"], "自有批次 B")
+        self.assertEqual(by_type["own"]["total_cases"], 2)
+        self.assertEqual(len(listed["days"]), 1)
         self.assertEqual(listed["days"][0]["name"], "客户大档案 A")
         self.assertEqual(listed["days"][0]["custom_name"], "客户大档案 A")
-        self.assertEqual(listed["days"][0]["batch_count"], 1)
-        self.assertEqual(listed["days"][0]["total_cases"], 3)
+        self.assertEqual(listed["days"][0]["batch_count"], 2)
+        self.assertEqual(listed["days"][0]["total_cases"], 5)
         self.assertEqual(case_batches.list_for_user(self.store, self.other)["items"], [])
         with self.assertRaises(ApiError) as denied:
             self.upload(self.other, batch_id=batch_id)
         self.assertEqual(denied.exception.status, 404)
+        with self.assertRaises(ApiError) as mismatch:
+            self.upload(kind="client", batch_id=own_batch_id)
+        self.assertEqual(mismatch.exception.status, 400)
+
+    def test_auto_batch_names_distinguish_company_type_and_reject_unknown_type(self):
+        self.upload(kind="own")
+        self.upload(kind="client")
+        listed = case_batches.list_for_user(self.store, self.owner)
+        day = listed["days"][0]["day"]
+        names = {item["case_type"]: item["name"] for item in listed["items"]}
+        self.assertEqual(names, {"own": f"{day} 自有公司批次", "client": f"{day} 客户公司批次"})
+        with self.store.db(write=True) as db:
+            with self.assertRaises(ApiError) as invalid:
+                case_batches.create(db, self.owner, day=day, case_type="vendor")
+        self.assertEqual(invalid.exception.status, 400)
 
     def test_rename_batch_and_day_names_with_scope_and_defaults(self):
         first = self.upload(batch_name="旧小档案", archive_name="旧大档案")
@@ -70,12 +97,12 @@ class CaseBatchTest(TestCase):
         self.assertEqual(later["case"]["batch_name"], "客户自定义小档案")
         with self.store.db(write=True) as db:
             self.assertEqual(case_batches.rename(db, self.owner, batch_id, ""),
-                             ("客户自定义小档案", f"{day} 批次"))
+                             ("客户自定义小档案", f"{day} 客户公司批次"))
             self.assertEqual(case_batches.rename_day(db, self.owner, day, ""),
                              ("客户自定义大档案", day))
         reset = case_batches.list_for_user(self.store, self.owner)
         self.assertEqual((reset["items"][0]["name"], reset["days"][0]["name"], reset["days"][0]["custom_name"]),
-                         (f"{day} 批次", day, ""))
+                         (f"{day} 客户公司批次", day, ""))
 
         with self.store.db(write=True) as db:
             with self.assertRaises(ApiError) as denied_batch:
@@ -100,8 +127,8 @@ class CaseBatchTest(TestCase):
 
     def test_days_use_beijing_date_and_filter_child_batches(self):
         with self.store.db(write=True) as db:
-            batch_16 = case_batches.create(db, self.owner, "16 日批次", day="2026-12-16")
-            batch_17 = case_batches.create(db, self.owner, "17 日批次", day="2026-12-17")
+            batch_16 = case_batches.create(db, self.owner, "16 日批次", day="2026-12-16", case_type="client")
+            batch_17 = case_batches.create(db, self.owner, "17 日批次", day="2026-12-17", case_type="client")
         self.upload(batch_id=batch_16)
         self.upload(batch_id=batch_17)
 
@@ -136,11 +163,36 @@ class CaseBatchTest(TestCase):
 
         reopened = Store(self.store.root)
         with reopened.db() as db:
-            rows = db.execute("SELECT id,batch_day FROM case_batches WHERE owner_id=?",
+            rows = db.execute("SELECT id,batch_day,case_type FROM case_batches WHERE owner_id=?",
                               (self.owner["id"],)).fetchall()
-            self.assertEqual([(row["id"], row["batch_day"]) for row in rows], [(canonical, "2026-12-17")])
+            self.assertEqual([(row["id"], row["batch_day"], row["case_type"]) for row in rows],
+                             [(canonical, "2026-12-17", "client")])
             self.assertEqual({row["batch_id"] for row in db.execute(
                 "SELECT batch_id FROM cases WHERE case_no IN (?,?)", (first, second))}, {canonical})
             self.assertEqual(db.execute("SELECT archive_batch_id FROM upload_batches WHERE token=?",
                                         ("a" * 32,)).fetchone()[0], canonical)
-            self.assertIsNotNone(db.execute("SELECT 1 FROM sqlite_master WHERE type='index' AND name='case_batches_owner_day'").fetchone())
+            self.assertIsNotNone(db.execute("SELECT 1 FROM sqlite_master WHERE type='index' AND name='case_batches_owner_day_type'").fetchone())
+            self.assertIsNone(db.execute("SELECT 1 FROM sqlite_master WHERE type='index' AND name='case_batches_owner_day'").fetchone())
+
+    def test_legacy_mixed_batch_stays_unclassified_while_new_types_are_separate(self):
+        with self.store.db(write=True) as db:
+            legacy = db.execute("""INSERT INTO case_batches(
+                                     owner_id,name,note,created_at,created_by,batch_day,case_type)
+                                   VALUES (?,?,?,?,?,?,'')
+                                   """, (self.owner["id"], "历史混合批次", "",
+                                 "2026-12-15T08:00:00+00:00", self.owner["id"], "2026-12-15")).lastrowid
+            self.store.create_number(db, "", "own", "", self.owner["id"], batch_id=legacy)
+            self.store.create_number(db, "", "client", "", self.owner["id"], batch_id=legacy)
+            db.execute("PRAGMA user_version=4")
+
+        reopened = Store(self.store.root)
+        with reopened.db(write=True) as db:
+            own_id = case_batches.create(db, self.owner, "自有新子档案", day="2026-12-15", case_type="own")
+            client_id = case_batches.create(db, self.owner, "客户新子档案", day="2026-12-15", case_type="client")
+        self.assertEqual(len({legacy, own_id, client_id}), 3)
+        listed = case_batches.list_for_user(reopened, self.owner, "2026-12-15")
+        by_id = {item["id"]: item for item in listed["items"]}
+        self.assertEqual(by_id[legacy]["case_type"], "")
+        self.assertEqual(by_id[own_id]["case_type"], "own")
+        self.assertEqual(by_id[client_id]["case_type"], "client")
+        self.assertEqual(listed["days"][0]["batch_count"], 3)

@@ -724,7 +724,8 @@ class AccountHTTP(TestCase):
         self.account("name-other")
         with self.store.db(write=True) as db:
             batch_id = case_batches.create(
-                db, owner, "初始批次", day="2026-12-17", archive_name="初始大档案")
+                db, owner, "初始批次", day="2026-12-17", archive_name="初始大档案",
+                case_type="client")
 
         _, cookies, csrf = self.login("name-owner")
         status, body, _ = self.raw(
@@ -741,6 +742,16 @@ class AccountHTTP(TestCase):
         status, body, _ = self.raw(
             "GET", "/api/case-batches/day/2026-12-17", cookies=cookies)
         self.assertEqual((status, body["archive"]["name"]), (200, "客户新大档案"))
+        status, body, _ = self.raw(
+            "POST", "/api/case-batches", body={"name": "自有子档案", "case_type": "own"},
+            cookies=cookies, csrf=csrf)
+        self.assertEqual(status, 201, body)
+        self.assertNotEqual(body["batch"]["id"], batch_id)
+        self.assertEqual(body["batch"]["case_type"], "own")
+        status, _, _ = self.raw(
+            "POST", "/api/case-batches", body={"case_type": "vendor"},
+            cookies=cookies, csrf=csrf)
+        self.assertEqual(status, 400)
 
         _, other_cookies, other_csrf = self.login("name-other")
         self.assertEqual(self.raw(

@@ -78,6 +78,7 @@ test("archive list exposes a daily batch selector and keeps batch labels visible
   assert.match(archiveList, /历史未分组档案/);
   assert.match(archiveList, /applyBatchFilter/);
   assert.match(archiveList, /row\.batch_name/);
+  assert.match(archiveList, /caseBatchTypeLabel/);
 });
 
 test("daily archives and date batches expose custom name forms and rename controls", async () => {
@@ -88,15 +89,20 @@ test("daily archives and date batches expose custom name forms and rename contro
   const batchForm = await readFile(new URL("../src/bond/BatchUpload.vue", import.meta.url), "utf8");
   assert.match(contract, /renameCaseBatch:/);
   assert.match(contract, /renameCaseBatchDay:/);
+  assert.match(contract, /caseBatchTypeLabel/);
   assert.match(dayList, /api\.renameCaseBatchDay/);
   assert.match(dayList, /自定义大档案名称/);
   assert.match(batchList, /api\.renameCaseBatch\(/);
   assert.match(batchList, /api\.renameCaseBatchDay/);
   assert.match(batchList, /自定义日期批次名称/);
+  assert.match(batchList, /caseBatchTypeLabel/);
+  assert.match(batchList, /row\.case_type/);
   assert.match(singleForm, /首次日期大档案名称/);
   assert.match(singleForm, /首次日期批次名称/);
+  assert.match(singleForm, /客户公司与自有公司分别归入不同子档案/);
   assert.match(batchForm, /首次日期大档案名称/);
   assert.match(batchForm, /首次日期批次名称/);
+  assert.match(batchForm, /客户公司和自有公司会进入当天大档案下的不同子档案/);
 });
 
 test("archive list wires drag selection, blue marquee and row highlight", async () => {

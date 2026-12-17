@@ -371,7 +371,7 @@ class UploadBatchStore:
         batch_token = token()
         with self.cases.db(write=True) as db:
             archive_batch_id = case_batches.create(
-                db, user, batch_name, note, archive_name=archive_name)
+                db, user, batch_name, note, archive_name=archive_name, case_type=case_type)
             # 排号基准 = 当日已占用序号的最大值：同一天上传多张原始表时，
             # 每张表从上一张的末尾接着排（基准+行序），公司名顺序与档案编号
             # 一一对应，不受文件夹完成上传先后影响。
@@ -738,7 +738,8 @@ class UploadBatchStore:
         if batch["archive_batch_id"] is None:
             with self.cases.db(write=True) as db:
                 archive_batch_id = case_batches.create(
-                    db, {"id": batch["owner_id"]}, "", batch["note"])
+                    db, {"id": batch["owner_id"]}, "", batch["note"],
+                    case_type=batch["case_type"])
                 db.execute("UPDATE upload_batches SET archive_batch_id=? WHERE token=?",
                            (archive_batch_id, batch_token))
             batch["archive_batch_id"] = archive_batch_id

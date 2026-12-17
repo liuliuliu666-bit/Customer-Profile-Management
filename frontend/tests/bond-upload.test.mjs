@@ -173,6 +173,13 @@ test("synthetic create, queued recognition, append and previous-file deduplicati
     const namedPage = await (await asStaff("/api/case-batches")).json();
     assert.equal(namedPage.items.find(item => item.id === created.case.batch_id).name, "客户自定义小档案");
     assert.equal(namedPage.days.find(item => item.day === createdBatch.day).name, "客户自定义大档案");
+    const own = await (await asStaff("/api/cases", { case_type: "own", batch_name: "Synthetic own batch" },
+      [material("own.txt", "Company legal name: OWN SYNTHETIC LLC")])).json();
+    assert.notEqual(own.case.batch_id, created.case.batch_id);
+    const splitPage = await (await asStaff("/api/case-batches")).json();
+    const dayItems = splitPage.items.filter(item => item.day === createdBatch.day);
+    assert.deepEqual(new Set(dayItems.map(item => item.case_type)), new Set(["client", "own"]));
+    assert.equal(splitPage.days.find(item => item.day === createdBatch.day).batch_count, 2);
   });
 });
 
