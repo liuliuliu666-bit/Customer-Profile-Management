@@ -89,3 +89,11 @@ test("archive list wires drag selection, blue marquee and row highlight", async 
   assert.match(archiveList, /toggleRowSelection/);
   assert.match(archiveList, /requestAnimationFrame/);
 });
+
+test("progress export requires explicitly selected child batches", async () => {
+  const archiveList = await readFile(new URL("../src/bond/ArchiveList.vue", import.meta.url), "utf8");
+  assert.match(archiveList, /子档案批次（可多选）/);
+  assert.match(archiveList, /请至少选择一个子档案批次/);
+  assert.match(archiveList, /progressBatchIds/);
+  assert.match(archiveList, /batchIds: \[\.\.\.progressBatchIds\.value\]/);
+});

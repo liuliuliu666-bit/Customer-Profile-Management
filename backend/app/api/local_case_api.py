@@ -565,14 +565,34 @@ class Handler(BaseHTTPRequestHandler):
             body = self.read_json()
             start = str(body.get("start") or "").strip()
             end = str(body.get("end") or "").strip()
+            raw_batches = body.get("batch_ids") or []
+            if not isinstance(raw_batches, list) or len(raw_batches) > 1000:
+                raise cases.ApiError(422, "导出批次参数无效")
+            batch_ids: list[int | str] = []
+            for item in raw_batches:
+                if item == "ungrouped":
+                    normalized: int | str = "ungrouped"
+                elif isinstance(item, int) and not isinstance(item, bool) and item > 0:
+                    normalized = item
+                elif isinstance(item, str) and re.fullmatch(r"\d{1,18}", item.strip()) and int(item) > 0:
+                    normalized = int(item)
+                else:
+                    raise cases.ApiError(422, "导出批次参数无效")
+                if normalized not in batch_ids:
+                    batch_ids.append(normalized)
             for value in (start, end):
                 if value and not re.fullmatch(r"\d{4}-?\d{2}-?\d{2}", value):
                     raise cases.ApiError(422, "日期格式应为 YYYY-MM-DD")
             from backend.app.services import progress_sheet
-            store_cases, doc_rows = progress_sheet.load_cases_for_range(store, user, start, end)
+            store_cases, doc_rows = progress_sheet.load_cases_for_range(
+                store, user, start, end, batch_ids=batch_ids)
             xlsx_bytes = progress_sheet.build_progress_xlsx(store_cases, doc_rows)
             stamp = datetime.now(timezone(timedelta(hours=8))).strftime("%Y%m%d-%H%M")
-            label = f"{start.replace('-', '') or 'all'}-{end.replace('-', '') or 'all'}"
+            if batch_ids:
+                batch_label = str(batch_ids[0]) if len(batch_ids) == 1 else f"{len(batch_ids)}batches"
+                label = "batch-" + batch_label
+            else:
+                label = f"{start.replace('-', '') or 'all'}-{end.replace('-', '') or 'all'}"
             self.headers_for(200, "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
                              len(xlsx_bytes),
                              disposition="attachment; filename*=UTF-8''" +
@@ -580,7 +600,7 @@ class Handler(BaseHTTPRequestHandler):
             self.wfile.write(xlsx_bytes)
             with store.db(write=True) as db:
                 audit.record(db, user, "case.progress_sheet", resource=f"cases:{len(store_cases)}",
-                             after={"start": start, "end": end}, ip=user.get("ip", ""))
+                             after={"start": start, "end": end, "batch_ids": batch_ids}, ip=user.get("ip", ""))
             return
         if path == "/api/cases/package-batch" and self.command == "POST":
             require_permission(user, "case.package")

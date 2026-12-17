@@ -430,3 +430,29 @@ class LoadCasesForRange(TestCase):
             selected = [detail["case"]["case_no"] for detail in selected_cases]
             # second（08:00）最先；third/first 同批（09:00）按编号升序。
             self.assertEqual(selected, [second, first, third])
+
+    def test_filters_selected_child_batches_and_keeps_account_scope(self):
+        from backend.app.storage import case_batches, local_case_store as cases
+        with TemporaryDirectory() as directory:
+            store = cases.Store(Path(directory))
+            store.add_account("sheet-owner", "synth-local-sheet")
+            store.add_account("sheet-other", "synth-local-sheet")
+            owner, _ = store.login("sheet-owner", "synth-local-sheet")
+            other, _ = store.login("sheet-other", "synth-local-sheet")
+            with patch.object(cases, "beijing_day", return_value="20261217"):
+                with store.db(write=True) as db:
+                    first_batch = case_batches.create(db, owner, "上午批次")
+                    second_batch = case_batches.create(db, owner, "下午批次")
+                    first = store.create_number(db, "", "client", "", owner["id"], batch_id=first_batch)
+                    second = store.create_number(db, "", "client", "", owner["id"], batch_id=second_batch)
+                    ungrouped = store.create_number(db, "", "client", "", owner["id"])
+
+            def numbers(batch_ids, user=owner):
+                details, _ = sheet.load_cases_for_range(store, user, "", "", batch_ids=batch_ids)
+                return [detail["case"]["case_no"] for detail in details]
+
+            self.assertEqual(numbers([first_batch]), [first])
+            self.assertEqual(set(numbers([first_batch, second_batch])), {first, second})
+            self.assertEqual(numbers(["ungrouped"]), [ungrouped])
+            self.assertEqual(set(numbers(None)), {first, second, ungrouped})
+            self.assertEqual(numbers([first_batch], other), [])

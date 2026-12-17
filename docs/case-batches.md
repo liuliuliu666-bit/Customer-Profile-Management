@@ -32,6 +32,8 @@
 - `POST /api/case-batches`：显式创建子档案，需要 `case.create`。
 - `GET /api/cases?batch_id={id|ungrouped}`：按批次范围返回档案和批次内统计。
 - `POST /api/cases`：表单可带 `batch_id` 或 `batch_name`；都未提供时自动新建批次。
+- `POST /api/cases/progress-sheet`：`batch_ids` 必选一个或多个子档案 ID，也可含
+  `ungrouped`；可选 `start`、`end` 继续限制建档日期。导出查询同时叠加账号档案范围。
 
 所有入口先校验 `address.view` 或 `case.create`，再在 SQL 中按普通用户、管理员和
 超级管理员范围过滤。管理员不能通过猜测批次编号读取普通用户范围之外的档案。
@@ -46,3 +48,5 @@ pnpm --dir frontend typecheck
 
 合成入口应验证：上传后生成新批次；新增档案只出现在对应批次；加入已有批次时公司数
 增加；历史未分组仍可查看；详情返回进入原批次；其他账号不可使用或查看该批次。
+进度表导出必须显式选择批次，未选择时前端拦截；单选、多选、未分组和跨账号隔离均需
+验证。

@@ -1169,8 +1169,10 @@ export function createBondApi(fetcher: typeof fetch = fetch, onUnauthorized = ()
       request<CaseManifest>("/api" + caseDetailPath(caseNo) + "/package/manifest?version=" + encodeURIComponent(version), { signal }),
     casePackageBatch: (caseNos: string[], signal?: AbortSignal) =>
       receive("/api/cases/package-batch", post(signal, { case_nos: caseNos }), "application/zip"),
-    progressSheet: (range: { start?: string; end?: string }, signal?: AbortSignal) =>
-      receive("/api/cases/progress-sheet", post(signal, { start: range.start || "", end: range.end || "" }),
+    progressSheet: (range: { start?: string; end?: string; batchIds?: (string | number)[] }, signal?: AbortSignal) =>
+      receive("/api/cases/progress-sheet", post(signal, {
+        start: range.start || "", end: range.end || "", batch_ids: range.batchIds || []
+      }),
         "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"),
     deleteCases: (caseNos: string[], signal?: AbortSignal) =>
       request<BatchDeleteResult>("/api/cases/delete-batch", post(signal, { case_nos: caseNos, confirm: true })),

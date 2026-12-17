@@ -18,6 +18,8 @@ import zipfile
 from datetime import date, datetime
 from typing import Any
 
+from backend.app.permissions import case_scope
+
 CASE_NO_RE = re.compile(r"^(\d{8})(\d{2,4})$")
 
 # 35 列表头：真实 .et 进度表 34 列在第 5 列后插入系统附加列「法人（原始表）」
@@ -485,29 +487,49 @@ def build_progress_xlsx(cases: list[dict[str, Any]], doc_rows: dict[int, list] |
     return _minimal_xlsx(rows_for_cases(cases, doc_rows))
 
 
-def load_cases_for_range(store: Any, user: dict[str, Any], start: str, end: str) -> tuple[list[dict[str, Any]], dict[int, list]]:
-    """按档案编号前 8 位日期区间取已建档案（含详情与 OCR 行，走归属校验）。
+def load_cases_for_range(
+    store: Any,
+    user: dict[str, Any],
+    start: str,
+    end: str,
+    batch_ids: list[int | str] | None = None,
+) -> tuple[list[dict[str, Any]], dict[int, list]]:
+    """按可选日期区间和子档案批次取账号范围内已建档案（含详情与 OCR 行）。
 
     返回 (details, doc_rows)：doc_rows 以 document_id 索引缓存行，
     供冲突字段 bbox 反查候选原文。仅匹配 8 位纯数字日期前缀的编号；
     K 开头的占位编号不参与。回收站档案已改挂 -z 归档号（仍以日期开头），
     必须排除，否则详情查询会对已删档案抛 404 导致整次导出失败。
     """
-    clauses = ["length(case_no) >= 10",
-               "case_no GLOB '[0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9]*'",
-               "deleted_at IS NULL"]
+    scope, scope_params = case_scope(user, "c", "owner")
+    clauses = ["length(c.case_no) >= 10",
+               "c.case_no GLOB '[0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9]*'",
+               "c.deleted_at IS NULL"]
     params: list[Any] = []
     if start:
-        clauses.append("substr(case_no, 1, 8) >= ?")
+        clauses.append("substr(c.case_no, 1, 8) >= ?")
         params.append(start.replace("-", ""))
     if end:
-        clauses.append("substr(case_no, 1, 8) <= ?")
+        clauses.append("substr(c.case_no, 1, 8) <= ?")
         params.append(end.replace("-", ""))
+    clauses.append(scope)
+    params.extend(scope_params)
+    if batch_ids:
+        numbered = sorted({int(item) for item in batch_ids if item != "ungrouped"})
+        filters = []
+        if numbered:
+            filters.append("c.batch_id IN (" + ",".join("?" * len(numbered)) + ")")
+            params.extend(numbered)
+        if "ungrouped" in batch_ids:
+            filters.append("c.batch_id IS NULL")
+        if filters:
+            clauses.append("(" + " OR ".join(filters) + ")")
     where = "WHERE " + " AND ".join(clauses)
     with store.db() as db:
         # 排序与业务导入顺序一致：先按建档时间（created_at），同批再按编号升序。
         numbers = [row["case_no"] for row in db.execute(
-            "SELECT case_no FROM cases " + where + " ORDER BY created_at ASC, case_no ASC",
+            """SELECT c.case_no FROM cases c JOIN accounts owner ON owner.id=c.owner_id
+               """ + where + " ORDER BY c.created_at ASC, c.case_no ASC",
             params).fetchall()]
     details, doc_rows = store.progress_sheet_docs(numbers, user)
     return details, doc_rows

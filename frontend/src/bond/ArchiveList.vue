@@ -68,6 +68,8 @@ const deleteResultOpen = ref(false);
 const progressOpen = ref(false);
 const progressExporting = ref(false);
 const progressRange = ref<{ start: string; end: string }>({ start: "", end: "" });
+const progressBatchIds = ref<string[]>([]);
+const progressError = ref("");
 let active: AbortController | null = null;
 let restoreFrame = 0;
 let restoreStarted = false;
@@ -127,22 +129,34 @@ async function exportSelected() {
 
 async function exportProgress() {
   if (progressExporting.value) return;
+  progressError.value = "";
+  if (!progressBatchIds.value.length) {
+    progressError.value = "请至少选择一个子档案批次";
+    return;
+  }
   progressExporting.value = true;
-  error.value = "";
   try {
     const response = await api.progressSheet({
       start: progressRange.value.start,
-      end: progressRange.value.end
+      end: progressRange.value.end,
+      batchIds: [...progressBatchIds.value]
     });
     const match = /filename\*=UTF-8''([^;]+)/.exec(response.headers.get("Content-Disposition") || "");
     downloadBlob(await response.blob(), match ? decodeURIComponent(match[1]) : "progress.xlsx");
     progressOpen.value = false;
   } catch (failure) {
-    error.value = failure instanceof Error ? failure.message : "进度表导出失败";
-    progressOpen.value = false;
+    progressError.value = failure instanceof Error ? failure.message : "进度表导出失败";
   } finally {
     progressExporting.value = false;
   }
+}
+
+function openProgressExport() {
+  progressRange.value = { start: "", end: "" };
+  progressBatchIds.value = effectiveBatchId.value ? [effectiveBatchId.value] : [];
+  progressError.value = "";
+  progressOpen.value = true;
+  if (!batchChoices.value.length) void loadBatchChoices();
 }
 
 async function confirmDelete() {
@@ -278,7 +292,6 @@ async function load(background = false) {
 }
 
 async function loadBatchChoices() {
-  if (inBatchView.value) return;
   batchChoicesActive?.abort();
   const request = new AbortController();
   batchChoicesActive = request;
@@ -550,7 +563,7 @@ onBeforeUnmount(() => {
       <div class="bond-actions">
         <router-link v-if="inBatchView" class="el-button" :to="returnBatchPath">返回子档案列表</router-link>
         <el-button :loading="loading" @click="load()">刷新</el-button>
-        <el-button v-if="canPackage && !inTrash" @click="progressOpen = true; progressRange = { start: '', end: '' }">导出进度表</el-button>
+        <el-button v-if="canPackage && !inTrash" @click="openProgressExport">导出进度表</el-button>
         <el-button v-if="canPackage && !inTrash" type="primary" plain :disabled="!selected.length"
                    :loading="exporting" @click="exportSelected">批量导出</el-button>
         <el-button v-if="canDelete && !inTrash" type="danger" plain :disabled="!selected.length"
@@ -766,14 +779,23 @@ onBeforeUnmount(() => {
         </li>
       </ul>
     </el-dialog>
-    <el-dialog v-model="progressOpen" title="导出进度表" width="440">
-      <p class="subtle">按建档日期区间导出进度表 xlsx（与 11.24进度表 同款 34 列布局）。两端留空即导出全部档案。</p>
+    <el-dialog v-model="progressOpen" title="导出进度表" width="520">
+      <p class="subtle">先选择一个或多个子档案批次，再按可选建档日期区间导出。不会默认导出当天全部批次。</p>
       <form class="progress-range" @submit.prevent="exportProgress">
+        <label class="progress-batches">子档案批次（可多选）
+          <el-select v-model="progressBatchIds" multiple filterable collapse-tags collapse-tags-tooltip
+                     :loading="batchChoicesLoading" placeholder="请选择至少一个导出批次" style="width: 100%">
+            <el-option v-for="batch in batchChoices" :key="batch.id"
+                       :label="`${batch.day} · ${batch.name}（${batch.total_cases} 档）`" :value="String(batch.id)" />
+            <el-option v-if="batchUngrouped" label="历史未分组档案" value="ungrouped" />
+          </el-select>
+        </label>
         <label>开始日期<el-date-picker v-model="progressRange.start" type="date" value-format="YYYY-MM-DD"
                                        placeholder="不限" clearable style="width: 100%" /></label>
         <label>结束日期<el-date-picker v-model="progressRange.end" type="date" value-format="YYYY-MM-DD"
                                        placeholder="不限" clearable style="width: 100%" /></label>
       </form>
+      <el-alert v-if="progressError" :title="progressError" type="error" show-icon :closable="false" />
       <template #footer>
         <el-button @click="progressOpen = false">取消</el-button>
         <el-button type="primary" :loading="progressExporting" @click="exportProgress">导出 xlsx</el-button>
@@ -787,6 +809,7 @@ onBeforeUnmount(() => {
 .batch-report-list { display: flex; flex-direction: column; gap: 6px; max-height: 46vh; overflow: auto; margin: 0; padding: 0; list-style: none; }
 .batch-report-list li { display: flex; align-items: center; gap: 8px; }
 .card-head-options { display: flex; align-items: center; gap: 16px; }
+.progress-batches { grid-column: 1 / -1; }
 .batch-drag-box { position: fixed; z-index: 3000; pointer-events: none; border: 1px solid #409eff;
   border-radius: 2px; background: rgba(64, 158, 255, .14); box-shadow: inset 0 0 0 1px rgba(255, 255, 255, .45); }
 :deep(.el-table__row.batch-row-selected > td.el-table__cell) { background-color: #e8f2ff !important; }

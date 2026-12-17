@@ -207,6 +207,17 @@ test("case batch list supports a Beijing date child-batch filter", async () => {
   assert.deepEqual(calls, ["/api/case-batches?day=2026-12-17", "/api/case-batches"]);
 });
 
+test("progress sheet sends the explicitly selected child batches", async () => {
+  const calls = [];
+  const api = createBondApi(async (path, options) => {
+    calls.push([path, JSON.parse(options.body)]);
+    return new Response(new Uint8Array([1]), { status: 200, headers: { "Content-Type": "application/octet-stream" } });
+  });
+  await api.progressSheet({ start: "2026-12-17", end: "", batchIds: ["2", "ungrouped"] });
+  assert.deepEqual(calls, [["/api/cases/progress-sheet",
+    { start: "2026-12-17", end: "", batch_ids: ["2", "ungrouped"] }]]);
+});
+
 test("archive list snapshot preserves drafts, filters and pagination only for the same account", () => {
   const values = new Map();
   const storage = {
