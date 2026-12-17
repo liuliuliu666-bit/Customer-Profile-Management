@@ -25,7 +25,7 @@ from backend.app.services import (
 
 # Increment only when a schema change requires a migration checkpoint. Store startup
 # applies every idempotent DDL migration before stamping this version.
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 3
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS accounts (
@@ -68,7 +68,7 @@ CREATE TABLE IF NOT EXISTS sessions (token TEXT PRIMARY KEY, user_id INTEGER REF
 CREATE TABLE IF NOT EXISTS case_batches (
     id INTEGER PRIMARY KEY AUTOINCREMENT, owner_id INTEGER NOT NULL REFERENCES accounts,
     name TEXT NOT NULL, note TEXT NOT NULL DEFAULT '', created_at TEXT NOT NULL,
-    created_by INTEGER REFERENCES accounts);
+    created_by INTEGER REFERENCES accounts, batch_day TEXT);
 CREATE INDEX IF NOT EXISTS case_batches_owner_created ON case_batches(owner_id,created_at DESC);
 CREATE TABLE IF NOT EXISTS cases (case_no TEXT PRIMARY KEY, owner_id INTEGER REFERENCES accounts,
     case_type TEXT, note TEXT, created_at TEXT, batch_id INTEGER REFERENCES case_batches,
@@ -181,6 +181,17 @@ def beijing_day(now):
     return now.astimezone(timezone(timedelta(hours=8))).strftime("%Y%m%d")
 
 
+def batch_day_value(created_at):
+    """把批次 ISO 创建时间换算为北京时间日期；旧异常值返回空字符串。"""
+    try:
+        value = datetime.fromisoformat(str(created_at).replace("Z", "+00:00"))
+        if value.tzinfo is None:
+            value = value.replace(tzinfo=timezone.utc)
+        return value.astimezone(timezone(timedelta(hours=8))).strftime("%Y-%m-%d")
+    except (TypeError, ValueError):
+        return ""
+
+
 def password_hash(password, salt):
     return pbkdf2_hmac("sha256", password.encode(), bytes.fromhex(salt), 300_000).hex()
 
@@ -214,6 +225,28 @@ class Store:
             if "batch_id" not in case_columns:
                 db.execute("ALTER TABLE cases ADD COLUMN batch_id INTEGER REFERENCES case_batches")
             db.execute("CREATE INDEX IF NOT EXISTS cases_batch ON cases(batch_id)")
+            batch_columns = {row["name"] for row in db.execute("PRAGMA table_info(case_batches)")}
+            if "batch_day" not in batch_columns:
+                db.execute("ALTER TABLE case_batches ADD COLUMN batch_day TEXT")
+            rows = db.execute("SELECT id,owner_id,created_at,batch_day FROM case_batches ORDER BY id").fetchall()
+            by_day = {}
+            for row in rows:
+                day = batch_day_value(row["created_at"]) or row["batch_day"] or ""
+                if day:
+                    by_day.setdefault((row["owner_id"], day), []).append(row["id"])
+            uploads_exist = db.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='upload_batches'").fetchone() is not None
+            for (_, day), ids in by_day.items():
+                canonical, duplicates = ids[0], ids[1:]
+                db.execute("UPDATE case_batches SET batch_day=? WHERE id=?", (day, canonical))
+                for duplicate in duplicates:
+                    db.execute("UPDATE cases SET batch_id=? WHERE batch_id=?", (canonical, duplicate))
+                    if uploads_exist:
+                        db.execute("UPDATE upload_batches SET archive_batch_id=? WHERE archive_batch_id=?",
+                                   (canonical, duplicate))
+                    db.execute("DELETE FROM case_batches WHERE id=?", (duplicate,))
+            db.execute("""CREATE UNIQUE INDEX IF NOT EXISTS case_batches_owner_day
+                          ON case_batches(owner_id,batch_day) WHERE batch_day IS NOT NULL""")
             if "original_no" not in case_columns:
                 # 删除时档案改挂 -z{id} 归档编号，释放原编号供新档递补。
                 db.execute("ALTER TABLE cases ADD COLUMN original_no TEXT")

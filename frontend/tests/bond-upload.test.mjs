@@ -139,7 +139,7 @@ test("synthetic create, queued recognition, append and previous-file deduplicati
     assert.deepEqual(appended.upload, { added: 1, skipped: ["duplicate.txt"] });
     assert.equal(appended.documents[1].role, "witness");
     assert.notEqual(appended.job.id, created.job.id);
-    const joined = await (await asStaff("/api/cases", { case_type: "client", batch_id: String(created.case.batch_id) },
+    const joined = await (await asStaff("/api/cases", { case_type: "client", batch_name: "同日第二次上传" },
       [material("second.txt", "Company legal name: SECOND SYNTHETIC LLC")])).json();
     assert.equal(joined.case.batch_id, created.case.batch_id);
     const batchDetail = await (await asStaff("/api/case-batches/" + created.case.batch_id)).json();

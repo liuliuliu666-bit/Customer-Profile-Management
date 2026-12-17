@@ -1,5 +1,5 @@
 <script setup lang="ts">
-// 日期大档案内的子档案入口：每次新建入档的上传批次作为一个子档案。
+// 日期大档案内的日期批次入口：同一账号每天只有一个批次，批次内保存当天公司档案。
 import { computed, onBeforeUnmount, ref, watch } from "vue";
 import { useRoute } from "vue-router";
 import { can, type CaseBatchList, type CaseBatchSummary } from "./contract";
@@ -16,7 +16,7 @@ let active: AbortController | null = null;
 const stats = computed(() => {
   const items = data.value?.items ?? [];
   return [
-    { label: "子档案（批次）", value: items.length },
+    { label: "日期批次", value: items.length },
     { label: "公司档案", value: items.reduce((sum, item) => sum + item.total_cases, 0) },
     { label: "待复核", value: items.reduce((sum, item) => sum + item.needs_review, 0) },
     { label: "有问题", value: items.reduce((sum, item) => sum + item.issue_cases, 0) }
@@ -51,7 +51,7 @@ onBeforeUnmount(() => active?.abort());
     <header class="page-heading">
       <div>
         <h1 id="case-batches-heading">{{ day }} 大档案</h1>
-        <p class="subtle">本日期内每次新建入档会生成一个子档案，子档案内保存本次批次的公司档案。</p>
+        <p class="subtle">同一账号在当天的新建入档统一归入一个日期批次，批次内保存当天创建的公司档案。</p>
       </div>
       <div class="bond-actions">
         <router-link class="el-button" :to="{ name: 'case-batches' }">返回大档案列表</router-link>
@@ -73,16 +73,16 @@ onBeforeUnmount(() => active?.abort());
       <el-button @click="load">重试</el-button>
     </div>
 
-    <section class="archive-card case-batch-list" aria-label="子档案清单">
+    <section class="archive-card case-batch-list" aria-label="日期批次清单">
       <header class="archive-card-head">
         <div>
-          <h2>子档案（上传批次）</h2>
-          <p class="subtle">点击子档案进入后，只显示该次上传创建的公司档案。</p>
+          <h2>日期批次</h2>
+          <p class="subtle">每天一个批次；点击后只显示该日期批次内的公司档案。</p>
         </div>
       </header>
       <el-table v-loading="loading" :data="data?.items ?? []" row-key="id"
-                :empty-text="loading ? '正在读取子档案' : '这一天还没有上传批次，请从新建入档开始上传'">
-        <el-table-column label="子档案名称" min-width="280">
+                :empty-text="loading ? '正在读取日期批次' : '这一天还没有日期批次，请从新建入档开始上传'">
+        <el-table-column label="日期批次名称" min-width="280">
           <template #default="{ row }">
             <router-link class="archive-detail-link" :to="batchPath(row)">{{ row.name }}</router-link>
             <small v-if="row.note" class="cell-secondary">{{ row.note }}</small>
@@ -100,7 +100,7 @@ onBeforeUnmount(() => active?.abort());
         <el-table-column prop="issue_cases" label="有问题" width="92" />
         <el-table-column label="操作" width="110" fixed="right">
           <template #default="{ row }">
-            <router-link class="archive-detail-link" :to="batchPath(row)">进入子档案</router-link>
+            <router-link class="archive-detail-link" :to="batchPath(row)">进入日期批次</router-link>
           </template>
         </el-table-column>
       </el-table>

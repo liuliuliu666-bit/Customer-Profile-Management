@@ -441,8 +441,8 @@ class LoadCasesForRange(TestCase):
             other, _ = store.login("sheet-other", "synth-local-sheet")
             with patch.object(cases, "beijing_day", return_value="20261217"):
                 with store.db(write=True) as db:
-                    first_batch = case_batches.create(db, owner, "上午批次")
-                    second_batch = case_batches.create(db, owner, "下午批次")
+                    first_batch = case_batches.create(db, owner, "17 日批次", day="2026-12-17")
+                    second_batch = case_batches.create(db, owner, "18 日批次", day="2026-12-18")
                     first = store.create_number(db, "", "client", "", owner["id"], batch_id=first_batch)
                     second = store.create_number(db, "", "client", "", owner["id"], batch_id=second_batch)
                     ungrouped = store.create_number(db, "", "client", "", owner["id"])

@@ -28,15 +28,17 @@ class CaseBatchTest(TestCase):
         batch_id = first["case"]["batch_id"]
         self.assertTrue(batch_id)
         self.assertEqual(first["case"]["batch_name"], "客户批次 A")
-        second = self.upload(batch_id=batch_id)
+        second = self.upload(batch_name="同一天第二次上传")
         self.assertEqual(second["case"]["batch_id"], batch_id)
+        third = self.upload(batch_id=batch_id)
+        self.assertEqual(third["case"]["batch_id"], batch_id)
 
         listed = case_batches.list_for_user(self.store, self.owner)
         self.assertEqual(len(listed["items"]), 1)
         self.assertEqual(listed["items"][0]["name"], "客户批次 A")
-        self.assertEqual(listed["items"][0]["total_cases"], 2)
+        self.assertEqual(listed["items"][0]["total_cases"], 3)
         self.assertEqual(listed["days"][0]["batch_count"], 1)
-        self.assertEqual(listed["days"][0]["total_cases"], 2)
+        self.assertEqual(listed["days"][0]["total_cases"], 3)
         self.assertEqual(case_batches.list_for_user(self.store, self.other)["items"], [])
         with self.assertRaises(ApiError) as denied:
             self.upload(self.other, batch_id=batch_id)
@@ -56,13 +58,11 @@ class CaseBatchTest(TestCase):
         self.assertEqual(ungrouped["stats"]["total"], 1)
 
     def test_days_use_beijing_date_and_filter_child_batches(self):
-        first = self.upload(batch_name="16 日批次")
-        second = self.upload(batch_name="17 日批次")
         with self.store.db(write=True) as db:
-            db.execute("UPDATE case_batches SET created_at=? WHERE id=?",
-                       ("2026-12-16T15:30:00+00:00", first["case"]["batch_id"]))
-            db.execute("UPDATE case_batches SET created_at=? WHERE id=?",
-                       ("2026-12-16T16:30:00+00:00", second["case"]["batch_id"]))
+            batch_16 = case_batches.create(db, self.owner, "16 日批次", day="2026-12-16")
+            batch_17 = case_batches.create(db, self.owner, "17 日批次", day="2026-12-17")
+        self.upload(batch_id=batch_16)
+        self.upload(batch_id=batch_17)
 
         listed = case_batches.list_for_user(self.store, self.owner)
         self.assertEqual([item["day"] for item in listed["days"]], ["2026-12-17", "2026-12-16"])
@@ -74,3 +74,32 @@ class CaseBatchTest(TestCase):
         with self.assertRaises(ApiError) as invalid:
             case_batches.list_for_user(self.store, self.owner, "../bad")
         self.assertEqual(invalid.exception.status, 400)
+
+    def test_migration_merges_same_day_duplicate_batches_and_relinks_references(self):
+        from backend.app.storage.upload_batches import UploadBatchStore
+        UploadBatchStore(self.store)
+        with self.store.db(write=True) as db:
+            db.execute("DROP INDEX IF EXISTS case_batches_owner_day")
+            canonical = case_batches.create(db, self.owner, "每日批次", day="2026-12-17")
+            duplicate = db.execute("""INSERT INTO case_batches(owner_id,name,note,created_at,created_by,batch_day)
+                                      VALUES (?,?,?,?,?,NULL)""",
+                                   (self.owner["id"], "重复批次", "", "2026-12-17T08:00:00+00:00",
+                                    self.owner["id"])).lastrowid
+            first = self.store.create_number(db, "", "client", "", self.owner["id"], batch_id=canonical)
+            second = self.store.create_number(db, "", "client", "", self.owner["id"], batch_id=duplicate)
+            db.execute("""INSERT INTO upload_batches(token,owner_id,case_type,note,status,created_at,expires_at,
+                                                     number_base,archive_batch_id)
+                          VALUES (?,?,?,?, 'completed', ?, ?, 0, ?)""",
+                       ("a" * 32, self.owner["id"], "client", "", "2026-12-17T08:00:00+00:00", 1.0, duplicate))
+            db.execute("PRAGMA user_version=2")
+
+        reopened = Store(self.store.root)
+        with reopened.db() as db:
+            rows = db.execute("SELECT id,batch_day FROM case_batches WHERE owner_id=?",
+                              (self.owner["id"],)).fetchall()
+            self.assertEqual([(row["id"], row["batch_day"]) for row in rows], [(canonical, "2026-12-17")])
+            self.assertEqual({row["batch_id"] for row in db.execute(
+                "SELECT batch_id FROM cases WHERE case_no IN (?,?)", (first, second))}, {canonical})
+            self.assertEqual(db.execute("SELECT archive_batch_id FROM upload_batches WHERE token=?",
+                                        ("a" * 32,)).fetchone()[0], canonical)
+            self.assertIsNotNone(db.execute("SELECT 1 FROM sqlite_master WHERE type='index' AND name='case_batches_owner_day'").fetchone())

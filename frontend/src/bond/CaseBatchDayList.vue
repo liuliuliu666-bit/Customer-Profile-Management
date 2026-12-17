@@ -1,5 +1,5 @@
 <script setup lang="ts">
-// 日期大档案入口：按北京时间把上传批次归入每日大档案，批次日作为子档案。
+// 日期大档案入口：同一账号每天只有一个日期批次，批次内保存当天公司档案。
 import { computed, onBeforeUnmount, onMounted, ref } from "vue";
 import { can, type CaseBatchDaySummary, type CaseBatchList } from "./contract";
 import { api, session } from "./session";
@@ -15,7 +15,7 @@ const stats = computed(() => {
   const batches = data.value?.items ?? [];
   return [
     { label: "日期大档案", value: days.length },
-    { label: "子档案（批次）", value: batches.length },
+    { label: "日期批次", value: batches.length },
     { label: "公司档案", value: days.reduce((sum, item) => sum + item.total_cases, 0) },
     { label: "历史未分组", value: data.value?.ungrouped.total_cases ?? 0 }
   ];
@@ -49,7 +49,7 @@ onBeforeUnmount(() => active?.abort());
     <header class="page-heading">
       <div>
         <h1 id="case-batch-days-heading">大档案</h1>
-        <p class="subtle">每天一个日期大档案；大档案内按每次上传批次建立子档案，子档案内保存公司档案。</p>
+        <p class="subtle">每天一个日期大档案；同一账号当天的新建入档统一归入一个日期批次，批次内保存公司档案。</p>
       </div>
       <div class="bond-actions">
         <el-button :loading="loading" @click="load">刷新</el-button>
@@ -74,7 +74,7 @@ onBeforeUnmount(() => active?.abort());
       <header class="archive-card-head">
         <div>
           <h2>日期大档案</h2>
-          <p class="subtle">点击日期进入当天大档案，再选择本次上传形成的子档案。</p>
+          <p class="subtle">点击日期进入当天大档案，再进入该日期唯一的日期批次。</p>
         </div>
         <router-link v-if="data?.ungrouped.total_cases" class="archive-detail-link"
                      :to="{ name: 'batch-archives', params: { batchId: 'ungrouped' } }">
@@ -89,7 +89,7 @@ onBeforeUnmount(() => active?.abort());
             <small class="cell-secondary">每天一个大档案</small>
           </template>
         </el-table-column>
-        <el-table-column prop="batch_count" label="子档案（批次）" width="130" />
+        <el-table-column prop="batch_count" label="日期批次" width="130" />
         <el-table-column prop="total_cases" label="公司档案" width="100" />
         <el-table-column prop="needs_review" label="待复核" width="92" />
         <el-table-column prop="recognized" label="已识别" width="92" />

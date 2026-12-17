@@ -71,10 +71,10 @@ test("registration and dashboard routes are present and dashboard refreshes ever
   assert.match(dashboard, /v-if="!data"/);
 });
 
-test("archive list exposes a child-batch selector and keeps batch labels visible", async () => {
+test("archive list exposes a daily batch selector and keeps batch labels visible", async () => {
   const archiveList = await readFile(new URL("../src/bond/ArchiveList.vue", import.meta.url), "utf8");
-  assert.match(archiveList, /子档案批次/);
-  assert.match(archiveList, /全部批次（一起看）/);
+  assert.match(archiveList, /日期批次/);
+  assert.match(archiveList, /全部日期批次/);
   assert.match(archiveList, /历史未分组档案/);
   assert.match(archiveList, /applyBatchFilter/);
   assert.match(archiveList, /row\.batch_name/);
@@ -90,10 +90,10 @@ test("archive list wires drag selection, blue marquee and row highlight", async 
   assert.match(archiveList, /requestAnimationFrame/);
 });
 
-test("progress export requires explicitly selected child batches", async () => {
+test("progress export requires explicitly selected daily batches", async () => {
   const archiveList = await readFile(new URL("../src/bond/ArchiveList.vue", import.meta.url), "utf8");
-  assert.match(archiveList, /子档案批次（可多选）/);
-  assert.match(archiveList, /请至少选择一个子档案批次/);
+  assert.match(archiveList, /日期批次（可多选）/);
+  assert.match(archiveList, /请至少选择一个日期批次/);
   assert.match(archiveList, /progressBatchIds/);
   assert.match(archiveList, /batchIds: \[\.\.\.progressBatchIds\.value\]/);
 });

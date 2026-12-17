@@ -494,7 +494,7 @@ def load_cases_for_range(
     end: str,
     batch_ids: list[int | str] | None = None,
 ) -> tuple[list[dict[str, Any]], dict[int, list]]:
-    """按可选日期区间和子档案批次取账号范围内已建档案（含详情与 OCR 行）。
+    """按可选日期区间和日期批次取账号范围内已建档案（含详情与 OCR 行）。
 
     返回 (details, doc_rows)：doc_rows 以 document_id 索引缓存行，
     供冲突字段 bbox 反查候选原文。仅匹配 8 位纯数字日期前缀的编号；

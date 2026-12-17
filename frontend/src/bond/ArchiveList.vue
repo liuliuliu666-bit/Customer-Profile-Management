@@ -131,7 +131,7 @@ async function exportProgress() {
   if (progressExporting.value) return;
   progressError.value = "";
   if (!progressBatchIds.value.length) {
-    progressError.value = "请至少选择一个子档案批次";
+    progressError.value = "请至少选择一个日期批次";
     return;
   }
   progressExporting.value = true;
@@ -586,10 +586,10 @@ onBeforeUnmount(() => {
         </div>
       </header>
       <form class="archive-filters" @submit.prevent="search">
-        <label v-if="!inBatchView">子档案批次
+        <label v-if="!inBatchView">日期批次
           <el-select v-model="form.batchId" :loading="batchChoicesLoading" filterable clearable
-                     placeholder="全部批次（一起看）" @change="applyBatchFilter">
-            <el-option label="全部批次（一起看）" value="" />
+                     placeholder="全部日期批次" @change="applyBatchFilter">
+            <el-option label="全部日期批次" value="" />
             <el-option v-if="batchUngrouped" label="历史未分组档案" value="ungrouped" />
             <el-option v-for="batch in batchChoices" :key="batch.id"
                        :label="`${batch.day} · ${batch.name}（${batch.total_cases} 档）`" :value="String(batch.id)" />
@@ -658,7 +658,7 @@ onBeforeUnmount(() => {
         <el-table-column prop="company_name" label="公司名称" min-width="186" show-overflow-tooltip>
           <template #default="{ row }">{{ row.company_name || "未识别公司名称" }}</template>
         </el-table-column>
-        <el-table-column label="子档案批次" min-width="190" show-overflow-tooltip>
+        <el-table-column label="日期批次" min-width="190" show-overflow-tooltip>
           <template #default="{ row }">{{ row.batch_name || "历史未分组档案" }}</template>
         </el-table-column>
         <el-table-column prop="archive_date" label="档案日期" min-width="114">
@@ -780,11 +780,11 @@ onBeforeUnmount(() => {
       </ul>
     </el-dialog>
     <el-dialog v-model="progressOpen" title="导出进度表" width="520">
-      <p class="subtle">先选择一个或多个子档案批次，再按可选建档日期区间导出。不会默认导出当天全部批次。</p>
+      <p class="subtle">先选择一个或多个日期批次，再按可选建档日期区间导出。每天只有一个日期批次，不会默认导出全部日期。</p>
       <form class="progress-range" @submit.prevent="exportProgress">
-        <label class="progress-batches">子档案批次（可多选）
+        <label class="progress-batches">日期批次（可多选）
           <el-select v-model="progressBatchIds" multiple filterable collapse-tags collapse-tags-tooltip
-                     :loading="batchChoicesLoading" placeholder="请选择至少一个导出批次" style="width: 100%">
+                     :loading="batchChoicesLoading" placeholder="请选择至少一个日期批次" style="width: 100%">
             <el-option v-for="batch in batchChoices" :key="batch.id"
                        :label="`${batch.day} · ${batch.name}（${batch.total_cases} 档）`" :value="String(batch.id)" />
             <el-option v-if="batchUngrouped" label="历史未分组档案" value="ungrouped" />

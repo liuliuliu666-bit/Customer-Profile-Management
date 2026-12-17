@@ -292,8 +292,11 @@ export function createMockBackend({ quickLogin = false, extraArchiveRows = 0, be
 
   function createCaseBatch(owner, name = "", note = "") {
     const day = new Date(now()).toLocaleDateString("sv-SE", { timeZone: "Asia/Shanghai" });
+    const existing = batches.find(item => item.owner_id === owner
+      && new Date(item.created_at).toLocaleDateString("sv-SE", { timeZone: "Asia/Shanghai" }) === day);
+    if (existing) return existing;
     const batch = { id: nextBatch++, owner_id: owner, note,
-      name: String(name || "").trim() || `${day} 批次 ${String(batches.filter(item => item.owner_id === owner).length + 1).padStart(3, "0")}`,
+      name: String(name || "").trim() || `${day} 批次`,
       created_at: new Date(now()).toISOString() };
     batches.push(batch);
     return batch;
