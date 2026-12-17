@@ -28,6 +28,19 @@ export function selectionRect(startX: number, startY: number, currentX: number, 
   return { left, top, right, bottom, width: right - left, height: bottom - top };
 }
 
+export function scrollAnchoredSelectionRects(
+  startX: number,
+  startDocumentY: number,
+  currentX: number,
+  currentY: number,
+  scrollY: number
+) {
+  return {
+    visual: selectionRect(startX, startDocumentY - scrollY, currentX, currentY),
+    document: selectionRect(startX, startDocumentY, currentX, currentY + scrollY)
+  };
+}
+
 export function rowsInSelectionRect(rows: DragRowBand[], rect: SelectionRect, scrollY: number) {
   return new Set(rows.filter(row => row.key
     && rect.bottom > row.documentTop - scrollY

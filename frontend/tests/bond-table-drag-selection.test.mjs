@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import {
   autoScrollSpeed, mergeDraggedSelection, rowsInSelectionRect,
-  selectionRect, isInteractiveDragTarget
+  scrollAnchoredSelectionRects, selectionRect, isInteractiveDragTarget
 } from "../src/bond/table-drag-selection.ts";
 
 test("框选矩形支持正向和反向拖动并归一化坐标", () => {
@@ -35,6 +35,23 @@ test("自动滚动只在边缘触发并随距离增加速度", () => {
   assert.ok(autoScrollSpeed(20, 0, 800, 64, 24) < 0);
   assert.ok(autoScrollSpeed(790, 0, 800, 64, 24) > 0);
   assert.ok(Math.abs(autoScrollSpeed(-50, 0, 800, 64, 24)) >= Math.abs(autoScrollSpeed(40, 0, 800, 64, 24)));
+});
+
+test("页面自动下滚后文档起点随滚动上移，已选行不会从框选范围丢失", () => {
+  const rows = [
+    { key: "A", documentTop: 100, documentBottom: 140 },
+    { key: "B", documentTop: 140, documentBottom: 180 },
+    { key: "C", documentTop: 180, documentBottom: 220 },
+    { key: "D", documentTop: 220, documentBottom: 260 }
+  ];
+  const rects = scrollAnchoredSelectionRects(40, 120, 120, 140, 100);
+  assert.deepEqual(rects.document, {
+    left: 40, top: 120, right: 120, bottom: 240, width: 80, height: 120
+  });
+  assert.deepEqual(rects.visual, {
+    left: 40, top: 20, right: 120, bottom: 140, width: 80, height: 120
+  });
+  assert.deepEqual([...rowsInSelectionRect(rows, rects.document, 0)], ["A", "B", "C", "D"]);
 });
 
 test("交互控件不启动框选，普通单元格可以启动", () => {

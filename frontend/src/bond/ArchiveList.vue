@@ -14,7 +14,7 @@ import {
 } from "./archive-list-position";
 import {
   DRAG_THRESHOLD_PX, autoScrollSpeed, isInteractiveDragTarget, mergeDraggedSelection,
-  rowsInSelectionRect, selectionRect, type DragRowBand, type SelectionRect
+  rowsInSelectionRect, scrollAnchoredSelectionRects, type DragRowBand, type SelectionRect
 } from "./table-drag-selection";
 import { api, session } from "./session";
 import { localRecognition } from "./recognition-mode";
@@ -79,6 +79,7 @@ interface TableDragState {
   pointerId: number;
   startX: number;
   startY: number;
+  startDocumentY: number;
   lastX: number;
   lastY: number;
   additive: boolean;
@@ -357,9 +358,11 @@ function restoreInitialSelection(state: TableDragState) {
 function applyDraggedSelection(state: TableDragState) {
   const table = caseTable.value;
   if (!table) return;
-  const rect = selectionRect(state.startX, state.startY, state.lastX, state.lastY);
-  dragBox.value = rect;
-  const hits = rowsInSelectionRect(state.rows, rect, window.scrollY);
+  const scrollY = window.scrollY;
+  const rects = scrollAnchoredSelectionRects(
+    state.startX, state.startDocumentY, state.lastX, state.lastY, scrollY);
+  dragBox.value = rects.visual;
+  const hits = rowsInSelectionRect(state.rows, rects.document, 0);
   const desired = mergeDraggedSelection(state.initialKeys, hits, state.additive);
   for (const row of cases.value) {
     const want = desired.has(row.case_no);
@@ -417,6 +420,7 @@ function onTablePointerDown(event: PointerEvent) {
   tableDrag = {
     pointerId: event.pointerId,
     startX: event.clientX, startY: event.clientY,
+    startDocumentY: event.clientY + window.scrollY,
     lastX: event.clientX, lastY: event.clientY,
     additive: event.ctrlKey || event.metaKey,
     active: false,
