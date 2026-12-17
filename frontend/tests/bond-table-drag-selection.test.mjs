@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import {
   autoScrollSpeed, mergeDraggedSelection, rowsInSelectionRect,
-  scrollAnchoredSelectionRects, selectionRect, isInteractiveDragTarget
+  scrollAnchoredSelectionRects, selectionRect, isInteractiveDragTarget, isBlockedDragRegion
 } from "../src/bond/table-drag-selection.ts";
 
 test("框选矩形支持正向和反向拖动并归一化坐标", () => {
@@ -59,4 +59,12 @@ test("交互控件不启动框选，普通单元格可以启动", () => {
   const checkbox = { closest: () => ({}) };
   assert.equal(isInteractiveDragTarget(cell), false);
   assert.equal(isInteractiveDragTarget(checkbox), true);
+});
+
+test("页面空白边距可以框选，筛选区和表头等控制区域不启动框选", () => {
+  const margin = { closest: () => null };
+  const filter = { closest: selector => selector.includes(".archive-filters") ? {} : null };
+  assert.equal(isInteractiveDragTarget(margin), false);
+  assert.equal(isBlockedDragRegion(margin), false);
+  assert.equal(isBlockedDragRegion(filter), true);
 });

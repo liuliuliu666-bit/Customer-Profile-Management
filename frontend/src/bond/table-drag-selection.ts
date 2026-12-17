@@ -76,7 +76,19 @@ const interactiveSelector = [
   ".el-checkbox", ".el-button", ".el-pagination", ".batch-drag-ignore",
 ].join(",");
 
+const blockedDragRegionSelector = [
+  ".page-heading", ".archive-stats", ".archive-card-head", ".archive-filters",
+  ".el-pagination", ".list-error", ".el-dialog", ".el-overlay", ".el-popper",
+  ".el-table__header-wrapper", ".el-table__footer-wrapper", ".bond-sidebar",
+  ".bond-navbar", ".bond-global-batch"
+].join(",");
+
 export function isInteractiveDragTarget(target: EventTarget | null) {
   const element = target as { closest?: (selectors: string) => unknown } | null;
   return Boolean(element?.closest?.(interactiveSelector));
+}
+
+export function isBlockedDragRegion(target: EventTarget | null) {
+  const element = target as { closest?: (selectors: string) => unknown } | null;
+  return Boolean(element?.closest?.(blockedDragRegionSelector));
 }

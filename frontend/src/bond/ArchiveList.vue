@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, nextTick, onBeforeUnmount, ref, watch, watchEffect } from "vue";
+import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch, watchEffect } from "vue";
 import { onBeforeRouteLeave, useRoute } from "vue-router";
 import type { TableInstance } from "element-plus";
 import {
@@ -13,7 +13,7 @@ import {
   readArchiveListPosition, saveArchiveListPosition, type ArchiveListPositionSnapshot
 } from "./archive-list-position";
 import {
-  DRAG_THRESHOLD_PX, autoScrollSpeed, isInteractiveDragTarget, mergeDraggedSelection,
+  DRAG_THRESHOLD_PX, autoScrollSpeed, isBlockedDragRegion, isInteractiveDragTarget, mergeDraggedSelection,
   rowsInSelectionRect, scrollAnchoredSelectionRects, type DragRowBand, type SelectionRect
 } from "./table-drag-selection";
 import { api, session } from "./session";
@@ -414,8 +414,9 @@ function suppressFollowingClick() {
 function onTablePointerDown(event: PointerEvent) {
   if (event.button !== 0 || inTrash.value || !cases.value.length || !caseTable.value) return;
   if (isInteractiveDragTarget(event.target)) return;
+  if (isBlockedDragRegion(event.target)) return;
   const target = event.target as Element | null;
-  if (!target?.closest?.(".el-table__body-wrapper")) return;
+  if (!target?.closest?.(".bond-content")) return;
   const initialRows = selected.value.slice();
   tableDrag = {
     pointerId: event.pointerId,
@@ -485,6 +486,7 @@ function onDragWindowBlur() {
 }
 
 watch([page, pageSize], () => load(), { immediate: true });
+onMounted(() => document.addEventListener("pointerdown", onTablePointerDown));
 watch(scopedBatchId, () => {
   batchInfo.value = null;
   selected.value = [];
@@ -528,6 +530,7 @@ onBeforeRouteLeave(to => {
   });
 });
 onBeforeUnmount(() => {
+  document.removeEventListener("pointerdown", onTablePointerDown);
   endDragTracking(false);
   mounted = false;
   if (restoreFrame) cancelAnimationFrame(restoreFrame);
@@ -630,7 +633,7 @@ onBeforeUnmount(() => {
       </div>
       <el-table v-else ref="caseTable" v-loading="loading" :data="cases" :empty-text="loading ? '正在读取档案' : emptyText"
                 row-key="case_no" :row-class-name="tableRowClassName" @selection-change="rows => selected = rows"
-                @pointerdown="onTablePointerDown">
+                >
         <el-table-column v-if="!inTrash" type="selection" width="44" reserve-selection />
         <el-table-column prop="case_no" label="档案编号" min-width="150">
           <template #default="{ row }">
