@@ -79,3 +79,12 @@ test("archive list exposes a child-batch selector and keeps batch labels visible
   assert.match(archiveList, /applyBatchFilter/);
   assert.match(archiveList, /row\.batch_name/);
 });
+
+test("archive list wires drag selection, blue marquee and row highlight", async () => {
+  const archiveList = await readFile(new URL("../src/bond/ArchiveList.vue", import.meta.url), "utf8");
+  assert.match(archiveList, /@pointerdown="onTablePointerDown"/);
+  assert.match(archiveList, /batch-drag-box/);
+  assert.match(archiveList, /batch-row-selected/);
+  assert.match(archiveList, /toggleRowSelection/);
+  assert.match(archiveList, /requestAnimationFrame/);
+});

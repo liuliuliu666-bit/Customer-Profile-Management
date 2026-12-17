@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, ref, watch, watchEffect } from "vue";
 import { onBeforeRouteLeave, useRoute } from "vue-router";
+import type { TableInstance } from "element-plus";
 import {
   type BatchDeleteResult, type BatchPackageCase, type BatchPackageReport,
   type CaseBatchSummary, type CaseSummary, type CaseStats, type RegistryCounts,
@@ -11,6 +12,10 @@ import {
   archiveListScope, archiveListScrollTarget, clearArchiveListPosition,
   readArchiveListPosition, saveArchiveListPosition, type ArchiveListPositionSnapshot
 } from "./archive-list-position";
+import {
+  DRAG_THRESHOLD_PX, autoScrollSpeed, isInteractiveDragTarget, mergeDraggedSelection,
+  rowsInSelectionRect, selectionRect, type DragRowBand, type SelectionRect
+} from "./table-drag-selection";
 import { api, session } from "./session";
 import { localRecognition } from "./recognition-mode";
 
@@ -49,6 +54,9 @@ const loading = ref(false);
 const error = ref("");
 const ownerInput = ref<{ focus(): void }>();
 const selected = ref<CaseSummary[]>([]);
+const caseTable = ref<TableInstance | null>(null);
+const dragBox = ref<SelectionRect | null>(null);
+const selectedKeys = computed(() => new Set(selected.value.map(row => row.case_no)));
 const exporting = ref(false);
 const deleting = ref(false);
 const restoring = ref("");
@@ -66,6 +74,23 @@ let restoreStarted = false;
 let mounted = true;
 let batchActive: AbortController | null = null;
 let batchChoicesActive: AbortController | null = null;
+
+interface TableDragState {
+  pointerId: number;
+  startX: number;
+  startY: number;
+  lastX: number;
+  lastY: number;
+  additive: boolean;
+  active: boolean;
+  initialRows: CaseSummary[];
+  initialKeys: Set<string>;
+  rows: DragRowBand[];
+  appliedKeys: Set<string>;
+  scrollFrame: number;
+  lastScrollY: number;
+}
+let tableDrag: TableDragState | null = null;
 
 const STATUS_META: Record<BatchPackageCase["status"], { tag: "success" | "warning" | "danger"; label: string }> = {
   exported: { tag: "success", label: "已导出" },
@@ -298,6 +323,163 @@ function resize(size: number) {
   page.value = 1;
 }
 
+function tableRowClassName({ row }: { row: CaseSummary }) {
+  return selectedKeys.value.has(row.case_no) ? "batch-row-selected" : "";
+}
+
+function tableBodyRows() {
+  const root = caseTable.value?.$el as HTMLElement | undefined;
+  const wrapper = root?.querySelector<HTMLElement>(".el-table__body-wrapper");
+  return wrapper ? Array.from(wrapper.querySelectorAll<HTMLElement>("tbody > tr.el-table__row")) : [];
+}
+
+function captureDragRows(): DragRowBand[] {
+  const elements = tableBodyRows();
+  if (elements.length !== cases.value.length) return [];
+  const scrollY = window.scrollY;
+  return elements.map((element, index) => {
+    const rect = element.getBoundingClientRect();
+    return {
+      key: cases.value[index]?.case_no ?? "",
+      documentTop: rect.top + scrollY,
+      documentBottom: rect.bottom + scrollY
+    };
+  });
+}
+
+function restoreInitialSelection(state: TableDragState) {
+  const table = caseTable.value;
+  if (!table) return;
+  table.clearSelection();
+  for (const row of state.initialRows) table.toggleRowSelection(row, true);
+}
+
+function applyDraggedSelection(state: TableDragState) {
+  const table = caseTable.value;
+  if (!table) return;
+  const rect = selectionRect(state.startX, state.startY, state.lastX, state.lastY);
+  dragBox.value = rect;
+  const hits = rowsInSelectionRect(state.rows, rect, window.scrollY);
+  const desired = mergeDraggedSelection(state.initialKeys, hits, state.additive);
+  for (const row of cases.value) {
+    const want = desired.has(row.case_no);
+    const had = state.appliedKeys.has(row.case_no);
+    if (want === had) continue;
+    table.toggleRowSelection(row, want);
+    if (want) state.appliedKeys.add(row.case_no);
+    else state.appliedKeys.delete(row.case_no);
+  }
+  state.lastScrollY = window.scrollY;
+}
+
+function startAutoScroll(state: TableDragState) {
+  const step = () => {
+    if (tableDrag !== state || !state.active) return;
+    const speed = autoScrollSpeed(state.lastY);
+    if (speed) window.scrollBy(0, speed);
+    if (window.scrollY !== state.lastScrollY) applyDraggedSelection(state);
+    state.scrollFrame = requestAnimationFrame(step);
+  };
+  state.scrollFrame = requestAnimationFrame(step);
+}
+
+function endDragTracking(restore: boolean) {
+  const state = tableDrag;
+  if (!state) return;
+  cancelAnimationFrame(state.scrollFrame);
+  window.removeEventListener("pointermove", onDragPointerMove);
+  window.removeEventListener("pointerup", onDragPointerUp);
+  window.removeEventListener("pointercancel", onDragPointerCancel);
+  window.removeEventListener("keydown", onDragKeydown);
+  window.removeEventListener("blur", onDragWindowBlur);
+  document.body.classList.remove("batch-dragging");
+  dragBox.value = null;
+  tableDrag = null;
+  if (restore) restoreInitialSelection(state);
+}
+
+function suppressFollowingClick() {
+  const block = (event: MouseEvent) => {
+    event.preventDefault();
+    event.stopImmediatePropagation();
+    window.removeEventListener("click", block, true);
+  };
+  window.addEventListener("click", block, true);
+  window.setTimeout(() => window.removeEventListener("click", block, true), 0);
+}
+
+function onTablePointerDown(event: PointerEvent) {
+  if (event.button !== 0 || inTrash.value || !cases.value.length || !caseTable.value) return;
+  if (isInteractiveDragTarget(event.target)) return;
+  const target = event.target as Element | null;
+  if (!target?.closest?.(".el-table__body-wrapper")) return;
+  const initialRows = selected.value.slice();
+  tableDrag = {
+    pointerId: event.pointerId,
+    startX: event.clientX, startY: event.clientY,
+    lastX: event.clientX, lastY: event.clientY,
+    additive: event.ctrlKey || event.metaKey,
+    active: false,
+    initialRows,
+    initialKeys: new Set(initialRows.map(row => row.case_no)),
+    rows: [],
+    appliedKeys: new Set(initialRows.map(row => row.case_no)),
+    scrollFrame: 0,
+    lastScrollY: window.scrollY
+  };
+  window.addEventListener("pointermove", onDragPointerMove, { passive: false });
+  window.addEventListener("pointerup", onDragPointerUp);
+  window.addEventListener("pointercancel", onDragPointerCancel);
+  window.addEventListener("keydown", onDragKeydown);
+  window.addEventListener("blur", onDragWindowBlur);
+}
+
+function onDragPointerMove(event: PointerEvent) {
+  const state = tableDrag;
+  if (!state || event.pointerId !== state.pointerId) return;
+  state.lastX = event.clientX;
+  state.lastY = event.clientY;
+  if (!state.active) {
+    if (Math.hypot(state.lastX - state.startX, state.lastY - state.startY) < DRAG_THRESHOLD_PX) return;
+    state.rows = captureDragRows();
+    if (!state.rows.length) {
+      endDragTracking(false);
+      return;
+    }
+    state.active = true;
+    state.appliedKeys = new Set(state.additive ? state.initialKeys : []);
+    if (!state.additive) caseTable.value?.clearSelection();
+    document.body.classList.add("batch-dragging");
+    window.getSelection()?.removeAllRanges();
+    state.lastScrollY = window.scrollY;
+    startAutoScroll(state);
+  }
+  event.preventDefault();
+  applyDraggedSelection(state);
+}
+
+function onDragPointerUp(event: PointerEvent) {
+  const state = tableDrag;
+  if (!state || event.pointerId !== state.pointerId) return;
+  const changed = state.active;
+  endDragTracking(false);
+  if (changed) suppressFollowingClick();
+}
+
+function onDragPointerCancel(event: PointerEvent) {
+  if (tableDrag?.pointerId === event.pointerId) endDragTracking(Boolean(tableDrag.active));
+}
+
+function onDragKeydown(event: KeyboardEvent) {
+  if (event.key !== "Escape" || !tableDrag) return;
+  event.preventDefault();
+  endDragTracking(tableDrag.active);
+}
+
+function onDragWindowBlur() {
+  if (tableDrag) endDragTracking(tableDrag.active);
+}
+
 watch([page, pageSize], () => load(), { immediate: true });
 watch(scopedBatchId, () => {
   batchInfo.value = null;
@@ -342,6 +524,7 @@ onBeforeRouteLeave(to => {
   });
 });
 onBeforeUnmount(() => {
+  endDragTracking(false);
   mounted = false;
   if (restoreFrame) cancelAnimationFrame(restoreFrame);
   batchActive?.abort();
@@ -441,8 +624,9 @@ onBeforeUnmount(() => {
         <el-alert :title="error" type="error" show-icon :closable="false" />
         <el-button @click="load()">重试</el-button>
       </div>
-      <el-table v-else v-loading="loading" :data="cases" :empty-text="loading ? '正在读取档案' : emptyText" row-key="case_no"
-                @selection-change="rows => selected = rows">
+      <el-table v-else ref="caseTable" v-loading="loading" :data="cases" :empty-text="loading ? '正在读取档案' : emptyText"
+                row-key="case_no" :row-class-name="tableRowClassName" @selection-change="rows => selected = rows"
+                @pointerdown="onTablePointerDown">
         <el-table-column v-if="!inTrash" type="selection" width="44" reserve-selection />
         <el-table-column prop="case_no" label="档案编号" min-width="150">
           <template #default="{ row }">
@@ -528,6 +712,8 @@ onBeforeUnmount(() => {
           </template>
         </el-table-column>
       </el-table>
+      <div v-if="dragBox" class="batch-drag-box" aria-hidden="true"
+           :style="{ left: dragBox.left + 'px', top: dragBox.top + 'px', width: dragBox.width + 'px', height: dragBox.height + 'px' }" />
       <footer v-if="!error && total" class="archive-pagination">
         <el-pagination
           v-model:current-page="page" :page-size="pageSize" :page-sizes="[10, 20, 50, 100, 200, 500, 1000]"
@@ -594,4 +780,9 @@ onBeforeUnmount(() => {
 .batch-report-list { display: flex; flex-direction: column; gap: 6px; max-height: 46vh; overflow: auto; margin: 0; padding: 0; list-style: none; }
 .batch-report-list li { display: flex; align-items: center; gap: 8px; }
 .card-head-options { display: flex; align-items: center; gap: 16px; }
+.batch-drag-box { position: fixed; z-index: 3000; pointer-events: none; border: 1px solid #409eff;
+  border-radius: 2px; background: rgba(64, 158, 255, .14); box-shadow: inset 0 0 0 1px rgba(255, 255, 255, .45); }
+:deep(.el-table__row.batch-row-selected > td.el-table__cell) { background-color: #e8f2ff !important; }
+:global(body.batch-dragging) { user-select: none !important; }
+:global(body.batch-dragging .el-table__row) { cursor: crosshair; }
 </style>
