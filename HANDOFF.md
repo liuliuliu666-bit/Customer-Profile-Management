@@ -3,6 +3,17 @@
 > 负责人离职完整交接见 [`docs/PROJECT-HANDOFF-20261201.md`](docs/PROJECT-HANDOFF-20261201.md)。接手先阅读该文件和未提交 WIP 快照。
 > 新 GPT 会话直接按 [`docs/AI-SESSION-HANDOFF.md`](docs/AI-SESSION-HANDOFF.md) 开场。
 
+## 2026-12-17 大档案与日期批次自定义名称
+
+- 日期大档案名称按北京日期保存到新表 `case_archive_days`，同一日期首次设置后可在
+  大档案列表或日期批次页重命名；留空恢复显示日期。日期批次继续使用 `case_batches.name`，
+  可在大档案列表、日期批次列表重命名，留空恢复 `YYYY-MM-DD 批次`。
+- 单档新建和批量文件夹上传都支持首次填写两类名称，已有当天记录时保留首次值，不覆盖。
+  修改接口为 `PATCH /api/case-batches/{id}` 与 `PATCH /api/case-batches/day/{day}`，
+  受 `case.edit` 和批次归属范围约束；大档案按日期共享，名称对该日期可见范围生效。
+- schema 升到 4；新表随启动幂等创建，旧库无需重写档案。契约和验收口径见
+  [`docs/case-batches.md`](docs/case-batches.md)。
+
 ## 2026-11-30 地址证据自动可见性收口
 
 - `needs_login` 改为真实挑战兜底，匿名打开 Smarty、OpenCorporates 或 Google

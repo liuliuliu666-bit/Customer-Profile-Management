@@ -26,7 +26,7 @@ function xhrHarness() {
 test("upload transport preserves multipart fields and real byte progress with Cookie scope", async () => {
   const { api, sent } = xhrHarness();
   const progress = [];
-  const pending = api.createCase({ caseNo: " CASE_7 ", note: " Batch 7 ", batchName: " Batch A ",
+  const pending = api.createCase({ caseNo: " CASE_7 ", note: " Batch 7 ", batchName: " Batch A ", archiveName: " Day A ",
     caseType: "client", files: [material()] },
     value => progress.push(value));
   await Promise.resolve();
@@ -39,6 +39,7 @@ test("upload transport preserves multipart fields and real byte progress with Co
   assert.equal(xhr.body.get("case_type"), "client");
   assert.equal(xhr.body.get("note"), "Batch 7");
   assert.equal(xhr.body.get("batch_name"), "Batch A");
+  assert.equal(xhr.body.get("archive_name"), "Day A");
   assert.equal(xhr.body.getAll("files")[0].name, "formation.txt");
   xhr.upload.onprogress({ lengthComputable: true, loaded: 80, total: 200 });
   xhr.upload.onload();
@@ -83,13 +84,17 @@ async function withBackend(options, check) {
       body: JSON.stringify({ username: user.username, password }) });
     assert.equal(response.status, 200);
     const headers = { Cookie: response.headers.get("set-cookie").split(";", 1)[0] };
-    return (path, values, files = []) => {
+    const send = (path, values, files = []) => {
       if (!values) return fetch(base + path, { headers });
       const body = new FormData();
       for (const [key, value] of Object.entries(values)) body.set(key, value);
       for (const file of files) body.append("files", file);
       return fetch(base + path, { headers, method: "POST", body });
     };
+    send.json = (method, path, values) => fetch(base + path, {
+      method, headers: { ...headers, "Content-Type": "application/json" }, body: JSON.stringify(values)
+    });
+    return send;
   }
   try {
     await check(await signIn(staff), await signIn(admin));
@@ -101,7 +106,8 @@ async function withBackend(options, check) {
 test("synthetic create, queued recognition, append and previous-file deduplication", async () => {
   let clock = 0;
   await withBackend({ now: () => clock }, async (asStaff, asAdmin) => {
-    const response = await asStaff("/api/cases", { case_type: "client", note: "Synthetic batch", batch_name: "Synthetic batch A" }, [material()]);
+    const response = await asStaff("/api/cases", { case_type: "client", note: "Synthetic batch",
+      batch_name: "Synthetic batch A", archive_name: "Synthetic day archive" }, [material()]);
     assert.equal(response.status, 201);
     const created = await response.json();
     assert.deepEqual(created.upload, { added: 1, skipped: [] });
@@ -114,6 +120,7 @@ test("synthetic create, queued recognition, append and previous-file deduplicati
     const createdBatch = batchPage.items.find(item => item.id === created.case.batch_id && item.total_cases === 1);
     assert.ok(createdBatch);
     assert.ok(batchPage.days.some(item => item.day === createdBatch.day && item.batch_count === 1));
+    assert.equal(batchPage.days.find(item => item.day === createdBatch.day).name, "Synthetic day archive");
     const dayPage = await (await asStaff("/api/case-batches?day=" + createdBatch.day)).json();
     assert.ok(dayPage.items.some(item => item.id === created.case.batch_id));
     assert.equal(dayPage.day, createdBatch.day);
@@ -144,6 +151,15 @@ test("synthetic create, queued recognition, append and previous-file deduplicati
     assert.equal(joined.case.batch_id, created.case.batch_id);
     const batchDetail = await (await asStaff("/api/case-batches/" + created.case.batch_id)).json();
     assert.equal(batchDetail.batch.total_cases, 2);
+    const renamedBatch = await (await asStaff.json("PATCH", "/api/case-batches/" + created.case.batch_id,
+      { name: "客户自定义小档案" })).json();
+    assert.equal(renamedBatch.batch.name, "客户自定义小档案");
+    const renamedDay = await (await asStaff.json("PATCH", "/api/case-batches/day/" + createdBatch.day,
+      { name: "客户自定义大档案" })).json();
+    assert.equal(renamedDay.archive.name, "客户自定义大档案");
+    const namedPage = await (await asStaff("/api/case-batches")).json();
+    assert.equal(namedPage.items.find(item => item.id === created.case.batch_id).name, "客户自定义小档案");
+    assert.equal(namedPage.days.find(item => item.day === createdBatch.day).name, "客户自定义大档案");
   });
 });
 

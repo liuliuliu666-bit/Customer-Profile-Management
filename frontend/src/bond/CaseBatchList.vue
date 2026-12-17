@@ -2,6 +2,7 @@
 // 日期大档案内的日期批次入口：同一账号每天只有一个批次，批次内保存当天公司档案。
 import { computed, onBeforeUnmount, ref, watch } from "vue";
 import { useRoute } from "vue-router";
+import { ElMessage } from "element-plus";
 import { can, type CaseBatchList, type CaseBatchSummary } from "./contract";
 import { api, session } from "./session";
 
@@ -11,6 +12,18 @@ const data = ref<CaseBatchList | null>(null);
 const loading = ref(false);
 const error = ref("");
 const canCreate = computed(() => can(session.state.user, "case.create"));
+const canEdit = computed(() => can(session.state.user, "case.edit"));
+const daySummary = computed(() => data.value?.days.find(item => item.day === day.value) ?? null);
+const archiveName = computed(() => daySummary.value?.name || day.value);
+const dayRenameOpen = ref(false);
+const dayRenameName = ref("");
+const dayRenameSaving = ref(false);
+const dayRenameError = ref("");
+const batchRenameOpen = ref(false);
+const batchRenameTarget = ref<CaseBatchSummary | null>(null);
+const batchRenameName = ref("");
+const batchRenameSaving = ref(false);
+const batchRenameError = ref("");
 let active: AbortController | null = null;
 
 const stats = computed(() => {
@@ -42,6 +55,52 @@ function batchPath(batch: CaseBatchSummary | number) {
   return { name: "batch-archives", params: { batchId: String(typeof batch === "number" ? batch : batch.id) } };
 }
 
+function openDayRename() {
+  if (!daySummary.value) return;
+  dayRenameName.value = daySummary.value.custom_name || "";
+  dayRenameError.value = "";
+  dayRenameOpen.value = true;
+}
+
+async function saveDayRename() {
+  if (dayRenameSaving.value) return;
+  dayRenameSaving.value = true;
+  dayRenameError.value = "";
+  try {
+    await api.renameCaseBatchDay(day.value, dayRenameName.value);
+    dayRenameOpen.value = false;
+    ElMessage.success("大档案名称已保存");
+    await load();
+  } catch (failure) {
+    dayRenameError.value = failure instanceof Error ? failure.message : "无法保存大档案名称";
+  } finally {
+    dayRenameSaving.value = false;
+  }
+}
+
+function openBatchRename(row: CaseBatchSummary) {
+  batchRenameTarget.value = row;
+  batchRenameName.value = row.name;
+  batchRenameError.value = "";
+  batchRenameOpen.value = true;
+}
+
+async function saveBatchRename() {
+  if (!batchRenameTarget.value || batchRenameSaving.value) return;
+  batchRenameSaving.value = true;
+  batchRenameError.value = "";
+  try {
+    await api.renameCaseBatch(batchRenameTarget.value.id, batchRenameName.value);
+    batchRenameOpen.value = false;
+    ElMessage.success("日期批次名称已保存");
+    await load();
+  } catch (failure) {
+    batchRenameError.value = failure instanceof Error ? failure.message : "无法保存日期批次名称";
+  } finally {
+    batchRenameSaving.value = false;
+  }
+}
+
 watch(day, load, { immediate: true });
 onBeforeUnmount(() => active?.abort());
 </script>
@@ -50,11 +109,12 @@ onBeforeUnmount(() => active?.abort());
   <section class="archives-page" aria-labelledby="case-batches-heading">
     <header class="page-heading">
       <div>
-        <h1 id="case-batches-heading">{{ day }} 大档案</h1>
-        <p class="subtle">同一账号在当天的新建入档统一归入一个日期批次，批次内保存当天创建的公司档案。</p>
+        <h1 id="case-batches-heading">{{ archiveName }}</h1>
+        <p class="subtle">{{ daySummary?.custom_name ? `日期：${day} · ` : "" }}同一账号在当天的新建入档统一归入一个日期批次，批次内保存当天创建的公司档案。</p>
       </div>
       <div class="bond-actions">
         <router-link class="el-button" :to="{ name: 'case-batches' }">返回大档案列表</router-link>
+        <el-button v-if="canEdit && daySummary" @click="openDayRename">重命名大档案</el-button>
         <el-button :loading="loading" @click="load">刷新</el-button>
         <router-link class="el-button" to="/">全部档案</router-link>
         <router-link v-if="canCreate" class="el-button el-button--primary" :to="{ name: 'new-case' }">新建入档</router-link>
@@ -98,17 +158,51 @@ onBeforeUnmount(() => active?.abort());
         <el-table-column prop="needs_review" label="待复核" width="92" />
         <el-table-column prop="recognized" label="已识别" width="92" />
         <el-table-column prop="issue_cases" label="有问题" width="92" />
-        <el-table-column label="操作" width="110" fixed="right">
+        <el-table-column label="操作" width="190" fixed="right">
           <template #default="{ row }">
-            <router-link class="archive-detail-link" :to="batchPath(row)">进入日期批次</router-link>
+            <div class="archive-row-actions">
+              <el-button v-if="canEdit" link type="primary" @click="openBatchRename(row)">重命名</el-button>
+              <router-link class="archive-detail-link" :to="batchPath(row)">进入日期批次</router-link>
+            </div>
           </template>
         </el-table-column>
       </el-table>
     </section>
+
+    <el-dialog v-model="dayRenameOpen" title="自定义大档案名称" width="min(460px, 92vw)" @closed="dayRenameError = ''">
+      <div class="bond-rename-field">
+        <label for="bond-day-archive-name">大档案名称</label>
+        <el-input id="bond-day-archive-name" v-model="dayRenameName" maxlength="120" clearable show-word-limit
+                  placeholder="留空恢复使用日期" @keyup.enter="saveDayRename" />
+        <p class="subtle">{{ day }} · 留空则恢复显示日期。</p>
+      </div>
+      <el-alert v-if="dayRenameError" :title="dayRenameError" type="error" :closable="false" show-icon />
+      <template #footer>
+        <el-button :disabled="dayRenameSaving" @click="dayRenameOpen = false">取消</el-button>
+        <el-button type="primary" :loading="dayRenameSaving" @click="saveDayRename">保存名称</el-button>
+      </template>
+    </el-dialog>
+
+    <el-dialog v-model="batchRenameOpen" title="自定义日期批次名称" width="min(460px, 92vw)" @closed="batchRenameError = ''">
+      <div class="bond-rename-field">
+        <label for="bond-date-batch-name">日期批次名称</label>
+        <el-input id="bond-date-batch-name" v-model="batchRenameName" maxlength="120" clearable show-word-limit
+                  placeholder="留空恢复自动名称" @keyup.enter="saveBatchRename" />
+        <p class="subtle">留空则按日期自动生成「{{ day }} 批次」。</p>
+      </div>
+      <el-alert v-if="batchRenameError" :title="batchRenameError" type="error" :closable="false" show-icon />
+      <template #footer>
+        <el-button :disabled="batchRenameSaving" @click="batchRenameOpen = false">取消</el-button>
+        <el-button type="primary" :loading="batchRenameSaving" @click="saveBatchRename">保存名称</el-button>
+      </template>
+    </el-dialog>
   </section>
 </template>
 
 <style scoped>
 .case-batch-list :deep(.archive-card-head) { align-items: flex-start; }
 .case-batch-list :deep(.archive-card-head h2) { margin-bottom: 4px; }
+.archive-row-actions { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; }
+.bond-rename-field { display: grid; gap: 8px; }
+.bond-rename-field > label { font-weight: 600; }
 </style>

@@ -25,7 +25,7 @@ from backend.app.services import (
 
 # Increment only when a schema change requires a migration checkpoint. Store startup
 # applies every idempotent DDL migration before stamping this version.
-SCHEMA_VERSION = 3
+SCHEMA_VERSION = 4
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS accounts (
@@ -70,6 +70,9 @@ CREATE TABLE IF NOT EXISTS case_batches (
     name TEXT NOT NULL, note TEXT NOT NULL DEFAULT '', created_at TEXT NOT NULL,
     created_by INTEGER REFERENCES accounts, batch_day TEXT);
 CREATE INDEX IF NOT EXISTS case_batches_owner_created ON case_batches(owner_id,created_at DESC);
+CREATE TABLE IF NOT EXISTS case_archive_days (
+    archive_day TEXT PRIMARY KEY, name TEXT NOT NULL, updated_at TEXT NOT NULL,
+    updated_by INTEGER REFERENCES accounts);
 CREATE TABLE IF NOT EXISTS cases (case_no TEXT PRIMARY KEY, owner_id INTEGER REFERENCES accounts,
     case_type TEXT, note TEXT, created_at TEXT, batch_id INTEGER REFERENCES case_batches,
     result TEXT DEFAULT '{}', edits TEXT DEFAULT '{}',
@@ -473,7 +476,7 @@ class Store:
 
     def store_upload(self, user, files, *, number="", kind=None, note="", role="primary",
                      batch_group=None, link_batch=None, rejected=(), source_paths=None, number_hint=0,
-                     batch_id=None, batch_name=""):
+                     batch_id=None, batch_name="", archive_name=""):
         """单档写入。批传可在同一事务内登记档案、附件、识别任务和终结回执。"""
         if (batch_group is not None or link_batch is not None) and (
                 not re.fullmatch(r"[a-f0-9]{32}", batch_group or "") or not callable(link_batch)):
@@ -511,7 +514,7 @@ class Store:
                 if kind is not None:
                     from backend.app.storage import case_batches
                     if batch_id is None:
-                        batch_id = case_batches.create(db, user, batch_name)
+                        batch_id = case_batches.create(db, user, batch_name, archive_name=archive_name)
                     else:
                         batch_id = case_batches.require(db, user, batch_id)["id"]
                     number = self.create_number(db, number.strip(), kind, note, user["id"],

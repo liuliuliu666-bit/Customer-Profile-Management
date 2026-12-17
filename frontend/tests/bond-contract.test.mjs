@@ -207,6 +207,21 @@ test("case batch list supports a Beijing date child-batch filter", async () => {
   assert.deepEqual(calls, ["/api/case-batches?day=2026-12-17", "/api/case-batches"]);
 });
 
+test("archive names are renamed with scoped PATCH requests", async () => {
+  const calls = [];
+  const api = createBondApi(async (path, options) => {
+    calls.push([path, options.method, options.headers.get("Content-Type"), options.headers.get("X-CSRF-Token"),
+      JSON.parse(options.body)]);
+    return json({ batch: {}, archive: {} });
+  });
+  await api.renameCaseBatch(7, "客户自定义批次");
+  await api.renameCaseBatchDay("2026-12-17", "客户自定义大档案");
+  assert.deepEqual(calls, [
+    ["/api/case-batches/7", "PATCH", "application/json", "node-test-csrf", { name: "客户自定义批次" }],
+    ["/api/case-batches/day/2026-12-17", "PATCH", "application/json", "node-test-csrf", { name: "客户自定义大档案" }]
+  ]);
+});
+
 test("progress sheet sends the explicitly selected child batches", async () => {
   const calls = [];
   const api = createBondApi(async (path, options) => {

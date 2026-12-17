@@ -24,12 +24,13 @@ class CaseBatchTest(TestCase):
             kind="client", **options)
 
     def test_single_uploads_create_or_join_batches_without_cross_account_leaks(self):
-        first = self.upload(batch_name="客户批次 A")
+        first = self.upload(batch_name="客户批次 A", archive_name="客户大档案 A")
         batch_id = first["case"]["batch_id"]
         self.assertTrue(batch_id)
         self.assertEqual(first["case"]["batch_name"], "客户批次 A")
         second = self.upload(batch_name="同一天第二次上传")
         self.assertEqual(second["case"]["batch_id"], batch_id)
+        self.assertEqual(second["case"]["batch_name"], "客户批次 A")
         third = self.upload(batch_id=batch_id)
         self.assertEqual(third["case"]["batch_id"], batch_id)
 
@@ -37,12 +38,52 @@ class CaseBatchTest(TestCase):
         self.assertEqual(len(listed["items"]), 1)
         self.assertEqual(listed["items"][0]["name"], "客户批次 A")
         self.assertEqual(listed["items"][0]["total_cases"], 3)
+        self.assertEqual(listed["days"][0]["name"], "客户大档案 A")
+        self.assertEqual(listed["days"][0]["custom_name"], "客户大档案 A")
         self.assertEqual(listed["days"][0]["batch_count"], 1)
         self.assertEqual(listed["days"][0]["total_cases"], 3)
         self.assertEqual(case_batches.list_for_user(self.store, self.other)["items"], [])
         with self.assertRaises(ApiError) as denied:
             self.upload(self.other, batch_id=batch_id)
         self.assertEqual(denied.exception.status, 404)
+
+    def test_rename_batch_and_day_names_with_scope_and_defaults(self):
+        first = self.upload(batch_name="旧小档案", archive_name="旧大档案")
+        batch_id = first["case"]["batch_id"]
+        day = case_batches.list_for_user(self.store, self.owner)["days"][0]["day"]
+        with self.store.db(write=True) as db:
+            before, after = case_batches.rename(db, self.owner, batch_id, "客户自定义小档案")
+        self.assertEqual((before, after), ("旧小档案", "客户自定义小档案"))
+        self.assertEqual(self.store.detail(first["case"]["case_no"], self.owner)["case"]["batch_name"],
+                         "客户自定义小档案")
+
+        with self.store.db(write=True) as db:
+            before, after = case_batches.rename_day(db, self.owner, day, "客户自定义大档案")
+        self.assertEqual((before, after), ("旧大档案", "客户自定义大档案"))
+        listed = case_batches.list_for_user(self.store, self.owner)
+        self.assertEqual((listed["days"][0]["name"], listed["days"][0]["custom_name"]),
+                         ("客户自定义大档案", "客户自定义大档案"))
+        self.assertEqual(case_batches.get_day_for_user(self.store, self.owner, day)["name"], "客户自定义大档案")
+
+        # 同一日期后续上传保留已设置的名称；空白输入恢复日期和批次自动名称。
+        later = self.upload(batch_name="后续名称", archive_name="后续大档案")
+        self.assertEqual(later["case"]["batch_name"], "客户自定义小档案")
+        with self.store.db(write=True) as db:
+            self.assertEqual(case_batches.rename(db, self.owner, batch_id, ""),
+                             ("客户自定义小档案", f"{day} 批次"))
+            self.assertEqual(case_batches.rename_day(db, self.owner, day, ""),
+                             ("客户自定义大档案", day))
+        reset = case_batches.list_for_user(self.store, self.owner)
+        self.assertEqual((reset["items"][0]["name"], reset["days"][0]["name"], reset["days"][0]["custom_name"]),
+                         (f"{day} 批次", day, ""))
+
+        with self.store.db(write=True) as db:
+            with self.assertRaises(ApiError) as denied_batch:
+                case_batches.rename(db, self.other, batch_id, "越权名称")
+            with self.assertRaises(ApiError) as denied_day:
+                case_batches.rename_day(db, self.other, day, "越权大档案")
+        self.assertEqual(denied_batch.exception.status, 404)
+        self.assertEqual(denied_day.exception.status, 404)
 
     def test_batch_filter_and_ungrouped_view_scope_case_stats(self):
         first = self.upload(batch_name="过滤批次")

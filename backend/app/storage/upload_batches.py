@@ -318,6 +318,11 @@ class UploadBatchStore:
         note = body.get("note") or ""
         if not isinstance(note, str) or len(note) > 500:
             raise ApiError(400, "批次备注需为 500 字以内")
+        batch_name = body.get("batch_name") or ""
+        archive_name = body.get("archive_name") or ""
+        if (not isinstance(batch_name, str) or len(batch_name) > 120
+                or not isinstance(archive_name, str) or len(archive_name) > 120):
+            raise ApiError(400, "大档案名称和日期批次名称需为 120 字以内")
         if not isinstance(groups, list) or not groups:
             raise ApiError(400, "至少选择 1 个公司目录")
         if len(groups) > MAX_BATCH_CASES:
@@ -365,7 +370,8 @@ class UploadBatchStore:
             raise ApiError(400, "请上传「公司地址表」（xlsx 或 xlsm 任选其一）：材料目录与地址表都上传后才能进入分析")
         batch_token = token()
         with self.cases.db(write=True) as db:
-            archive_batch_id = case_batches.create(db, user, note)
+            archive_batch_id = case_batches.create(
+                db, user, batch_name, note, archive_name=archive_name)
             # 排号基准 = 当日已占用序号的最大值：同一天上传多张原始表时，
             # 每张表从上一张的末尾接着排（基准+行序），公司名顺序与档案编号
             # 一一对应，不受文件夹完成上传先后影响。
@@ -731,7 +737,8 @@ class UploadBatchStore:
         batch = self._read(batch_token, user)
         if batch["archive_batch_id"] is None:
             with self.cases.db(write=True) as db:
-                archive_batch_id = case_batches.create(db, {"id": batch["owner_id"]}, batch["note"])
+                archive_batch_id = case_batches.create(
+                    db, {"id": batch["owner_id"]}, "", batch["note"])
                 db.execute("UPDATE upload_batches SET archive_batch_id=? WHERE token=?",
                            (archive_batch_id, batch_token))
             batch["archive_batch_id"] = archive_batch_id

@@ -2,6 +2,8 @@ import type { CaseType, RecognitionJob } from "./contract";
 
 export interface BatchManifest {
   note: string;
+  batch_name?: string;
+  archive_name?: string;
   case_type: CaseType;
   company_sheet?: { name: string; size: number };
   cases: { folder_key: string; folder_name: string; files: {

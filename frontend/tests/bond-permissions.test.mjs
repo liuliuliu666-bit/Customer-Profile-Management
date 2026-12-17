@@ -80,6 +80,25 @@ test("archive list exposes a daily batch selector and keeps batch labels visible
   assert.match(archiveList, /row\.batch_name/);
 });
 
+test("daily archives and date batches expose custom name forms and rename controls", async () => {
+  const contract = await readFile(new URL("../src/bond/contract.ts", import.meta.url), "utf8");
+  const dayList = await readFile(new URL("../src/bond/CaseBatchDayList.vue", import.meta.url), "utf8");
+  const batchList = await readFile(new URL("../src/bond/CaseBatchList.vue", import.meta.url), "utf8");
+  const singleForm = await readFile(new URL("../src/bond/CaseMaterialForm.vue", import.meta.url), "utf8");
+  const batchForm = await readFile(new URL("../src/bond/BatchUpload.vue", import.meta.url), "utf8");
+  assert.match(contract, /renameCaseBatch:/);
+  assert.match(contract, /renameCaseBatchDay:/);
+  assert.match(dayList, /api\.renameCaseBatchDay/);
+  assert.match(dayList, /自定义大档案名称/);
+  assert.match(batchList, /api\.renameCaseBatch\(/);
+  assert.match(batchList, /api\.renameCaseBatchDay/);
+  assert.match(batchList, /自定义日期批次名称/);
+  assert.match(singleForm, /首次日期大档案名称/);
+  assert.match(singleForm, /首次日期批次名称/);
+  assert.match(batchForm, /首次日期大档案名称/);
+  assert.match(batchForm, /首次日期批次名称/);
+});
+
 test("archive list wires drag selection, blue marquee and row highlight", async () => {
   const archiveList = await readFile(new URL("../src/bond/ArchiveList.vue", import.meta.url), "utf8");
   assert.match(archiveList, /document\.addEventListener\("pointerdown", onTablePointerDown\)/);

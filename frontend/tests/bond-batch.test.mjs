@@ -76,6 +76,9 @@ test("directory grouping follows the old first-level rule and shows exclusions, 
   assert.equal(manifest.note, "test");
   assert.equal(manifest.cases[2].folder_name, "BOND 合成批次");
   assert.equal(manifest.cases[0].files.length, 1);
+  const named = batchManifest(" test ", groups, "own", undefined, " 自定义日期批次 ", " 自定义大档案 ");
+  assert.equal(named.batch_name, "自定义日期批次");
+  assert.equal(named.archive_name, "自定义大档案");
 });
 
 test("Office material is included while unsupported formats stay out of the manifest", () => {

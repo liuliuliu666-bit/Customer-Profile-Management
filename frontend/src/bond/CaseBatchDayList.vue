@@ -1,6 +1,7 @@
 <script setup lang="ts">
 // 日期大档案入口：同一账号每天只有一个日期批次，批次内保存当天公司档案。
 import { computed, onBeforeUnmount, onMounted, ref } from "vue";
+import { ElMessage } from "element-plus";
 import { can, type CaseBatchDaySummary, type CaseBatchList } from "./contract";
 import { api, session } from "./session";
 
@@ -8,6 +9,12 @@ const data = ref<CaseBatchList | null>(null);
 const loading = ref(false);
 const error = ref("");
 const canCreate = computed(() => can(session.state.user, "case.create"));
+const canEdit = computed(() => can(session.state.user, "case.edit"));
+const renameOpen = ref(false);
+const renameTarget = ref<CaseBatchDaySummary | null>(null);
+const renameName = ref("");
+const renameSaving = ref(false);
+const renameError = ref("");
 let active: AbortController | null = null;
 
 const stats = computed(() => {
@@ -40,6 +47,29 @@ function dayPath(day: CaseBatchDaySummary | string) {
   return { name: "batch-day", params: { day: typeof day === "string" ? day : day.day } };
 }
 
+function openRename(row: CaseBatchDaySummary) {
+  renameTarget.value = row;
+  renameName.value = row.custom_name || "";
+  renameError.value = "";
+  renameOpen.value = true;
+}
+
+async function saveRename() {
+  if (!renameTarget.value || renameSaving.value) return;
+  renameSaving.value = true;
+  renameError.value = "";
+  try {
+    await api.renameCaseBatchDay(renameTarget.value.day, renameName.value);
+    renameOpen.value = false;
+    ElMessage.success("大档案名称已保存");
+    await load();
+  } catch (failure) {
+    renameError.value = failure instanceof Error ? failure.message : "无法保存大档案名称";
+  } finally {
+    renameSaving.value = false;
+  }
+}
+
 onMounted(load);
 onBeforeUnmount(() => active?.abort());
 </script>
@@ -49,7 +79,7 @@ onBeforeUnmount(() => active?.abort());
     <header class="page-heading">
       <div>
         <h1 id="case-batch-days-heading">大档案</h1>
-        <p class="subtle">每天一个日期大档案；同一账号当天的新建入档统一归入一个日期批次，批次内保存公司档案。</p>
+        <p class="subtle">每天一个日期大档案；同一账号当天的新建入档统一归入一个日期批次。日期大档案和日期批次名称均可自定义。</p>
       </div>
       <div class="bond-actions">
         <el-button :loading="loading" @click="load">刷新</el-button>
@@ -83,10 +113,10 @@ onBeforeUnmount(() => active?.abort());
       </header>
       <el-table v-loading="loading" :data="data?.days ?? []" row-key="day"
                 :empty-text="loading ? '正在读取大档案' : '还没有日期大档案，请从新建批量入档开始'">
-        <el-table-column label="日期大档案" min-width="220">
+        <el-table-column label="大档案名称" min-width="240">
           <template #default="{ row }">
-            <router-link class="archive-detail-link" :to="dayPath(row)">{{ row.day }}</router-link>
-            <small class="cell-secondary">每天一个大档案</small>
+            <router-link class="archive-detail-link" :to="dayPath(row)">{{ row.name }}</router-link>
+            <small class="cell-secondary">{{ row.custom_name ? `日期：${row.day}` : "每天一个大档案" }}</small>
           </template>
         </el-table-column>
         <el-table-column prop="batch_count" label="日期批次" width="130" />
@@ -94,12 +124,35 @@ onBeforeUnmount(() => active?.abort());
         <el-table-column prop="needs_review" label="待复核" width="92" />
         <el-table-column prop="recognized" label="已识别" width="92" />
         <el-table-column prop="issue_cases" label="有问题" width="92" />
-        <el-table-column label="操作" width="120" fixed="right">
+        <el-table-column label="操作" width="180" fixed="right">
           <template #default="{ row }">
-            <router-link class="archive-detail-link" :to="dayPath(row)">进入大档案</router-link>
+            <div class="archive-row-actions">
+              <el-button v-if="canEdit" link type="primary" @click="openRename(row)">重命名</el-button>
+              <router-link class="archive-detail-link" :to="dayPath(row)">进入大档案</router-link>
+            </div>
           </template>
         </el-table-column>
       </el-table>
     </section>
+
+    <el-dialog v-model="renameOpen" title="自定义大档案名称" width="min(460px, 92vw)" @closed="renameError = ''">
+      <div class="bond-rename-field">
+        <label for="bond-day-archive-name">大档案名称</label>
+        <el-input id="bond-day-archive-name" v-model="renameName" maxlength="120" clearable show-word-limit
+                  placeholder="留空恢复使用日期" @keyup.enter="saveRename" />
+        <p class="subtle">{{ renameTarget?.day }} · 留空则恢复显示日期。</p>
+      </div>
+      <el-alert v-if="renameError" :title="renameError" type="error" :closable="false" show-icon />
+      <template #footer>
+        <el-button :disabled="renameSaving" @click="renameOpen = false">取消</el-button>
+        <el-button type="primary" :loading="renameSaving" @click="saveRename">保存名称</el-button>
+      </template>
+    </el-dialog>
   </section>
 </template>
+
+<style scoped>
+.archive-row-actions { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; }
+.bond-rename-field { display: grid; gap: 8px; }
+.bond-rename-field > label { font-weight: 600; }
+</style>

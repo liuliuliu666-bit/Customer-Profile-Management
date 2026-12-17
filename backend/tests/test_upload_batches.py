@@ -163,6 +163,17 @@ class UploadBatchTest(TestCase):
             self.store.finalize(batch["token"], batch["cases"][0]["token"], self.user)
         self.assertIn("公司地址表", str(blocked.exception))
 
+    def test_batch_upload_sets_custom_daily_archive_and_batch_names(self):
+        from backend.app.storage import case_batches
+        body = manifest(("Batch/One", "One"))
+        body.update(batch_name="合同客户小档案", archive_name="合同客户大档案")
+        batch = self.create(body)
+        listed = case_batches.list_for_user(self.cases, self.user)
+        item = next(row for row in listed["items"] if row["id"] == batch["archive_batch_id"])
+        self.assertEqual(item["name"], "合同客户小档案")
+        self.assertEqual(listed["days"][0]["name"], "合同客户大档案")
+        self.assertEqual(listed["days"][0]["custom_name"], "合同客户大档案")
+
     def test_company_sheet_rows_match_by_name_and_carry_contact(self):
         """档案与地址表行按法人/公司名精确对齐（与终结顺序无关）：
         目录名大小写、空白与标点差异不影响命中；信誉分与地址/电话/邮箱/

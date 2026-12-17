@@ -13,6 +13,7 @@ const emit = defineEmits<{ completed: [result: CaseUploadResult]; cancel: [] }>(
 const caseNo = ref("");
 const note = ref("");
 const batchName = ref("");
+const archiveName = ref("");
 const caseType = ref<CaseType | "">("");
 const role = ref<MaterialRole>("primary");
 const files = ref<ReturnType<typeof singleMaterials>["files"]>([]);
@@ -119,7 +120,7 @@ async function submit() {
     const result = props.target
       ? await api.addDocuments(props.target, { files: selected, role: role.value, excluded: clientExcluded }, update, controller.signal)
       : await api.createCase({ files: selected, caseNo: number, note: note.value, caseType: requestedType as CaseType,
-        batchName: batchName.value,
+        batchName: batchName.value, archiveName: archiveName.value,
         excluded: clientExcluded }, update, controller.signal);
     if (!current()) return;
     if (!result.case?.case_no || (props.target && result.case.case_no !== props.target)) {
@@ -156,10 +157,13 @@ onBeforeUnmount(abortUpload);
         <label>备注
           <input v-model="note" name="note" placeholder="档案业务说明（选填）" />
         </label>
+        <label v-if="!target">首次日期大档案名称
+          <input v-model="archiveName" name="archive_name" maxlength="120" placeholder="当天首次上传时生效，留空使用日期" />
+        </label>
         <label v-if="!target">首次日期批次名称
           <input v-model="batchName" name="batch_name" maxlength="120" placeholder="当天首次上传时生效，留空自动生成" />
         </label>
-        <p v-if="!target" class="subtle">同一账号同一天的上传会自动归入同一个日期批次。</p>
+        <p v-if="!target" class="subtle">同一账号同一天的上传会自动归入同一个日期批次；两个名称在当天首次上传时生效，之后可在「大档案」中重命名。</p>
         <label><span>公司类型 <span class="bond-required" aria-hidden="true">*</span></span>
           <select v-model="caseType" name="case_type" required>
             <option disabled value="">请选择公司类型</option>

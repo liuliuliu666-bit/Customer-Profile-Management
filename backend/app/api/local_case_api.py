@@ -70,7 +70,7 @@ ADDRESS_EVIDENCE_TAKEOVER = "/api/address-evidence/takeover"
 ACCOUNT_PATH = re.compile(r"/api/accounts(?:/(\d+)(?:/(approve|enable|disable|reset-password|role|permissions|unlock))?)?")
 INVITE_PATH = re.compile(r"/api/invites(?:/(\d+)/(revoke))?")
 ROLE_POLICY_VERSION_PATH = re.compile(r"/api/role-policies/versions/(\d+)")
-CASE_BATCH_PATH = re.compile(r"/api/case-batches(?:/(\d+))?")
+CASE_BATCH_PATH = re.compile(r"/api/case-batches(?:/(\d+)|/day/(\d{4}-\d{2}-\d{2}))?")
 
 
 class LocalServer(ThreadingHTTPServer):
@@ -527,18 +527,45 @@ class Handler(BaseHTTPRequestHandler):
         batch_match = CASE_BATCH_PATH.fullmatch(path)
         if batch_match:
             require_permission(user, "address.view")
-            if batch_match[1] is None and self.command == "GET":
+            batch_id_value, batch_day_value = batch_match.groups()
+            if batch_id_value is None and batch_day_value is None and self.command == "GET":
                 return self.json(case_batches.list_for_user(store, user, query.get("day", "")))
-            if batch_match[1] is None and self.command == "POST":
+            if batch_id_value is None and batch_day_value is None and self.command == "POST":
                 require_permission(user, "case.create")
                 body = self.read_json()
                 with store.db(write=True) as db:
-                    batch_id = case_batches.create(db, user, body.get("name", ""), body.get("note", ""))
+                    batch_id = case_batches.create(
+                        db, user, body.get("name", ""), body.get("note", ""),
+                        archive_name=body.get("archive_name", ""))
                     audit.record(db, user, "case.batch_create", resource=f"case-batch:{batch_id}",
-                                 after={"name": body.get("name", "")}, ip=user.get("ip", ""))
+                                 after={"name": body.get("name", ""),
+                                        "archive_name": body.get("archive_name", "")},
+                                 ip=user.get("ip", ""))
                 return self.json({"batch": case_batches.get_for_user(store, user, batch_id)}, 201)
-            if batch_match[1] is not None and self.command == "GET":
-                return self.json({"batch": case_batches.get_for_user(store, user, int(batch_match[1]))})
+            if batch_day_value is not None and self.command == "GET":
+                return self.json({"archive": case_batches.get_day_for_user(store, user, batch_day_value)})
+            if batch_day_value is not None and self.command == "PATCH":
+                require_permission(user, "case.edit")
+                body = self.read_json()
+                with store.db(write=True) as db:
+                    before, after = case_batches.rename_day(
+                        db, user, batch_day_value, body.get("name", ""))
+                    audit.record(db, user, "case.archive_day_rename",
+                                 resource=f"case-archive-day:{batch_day_value}",
+                                 before={"name": before}, after={"name": after}, ip=user.get("ip", ""))
+                return self.json({"archive": case_batches.get_day_for_user(store, user, batch_day_value)})
+            if batch_id_value is not None and self.command == "GET":
+                return self.json({"batch": case_batches.get_for_user(store, user, int(batch_id_value))})
+            if batch_id_value is not None and self.command == "PATCH":
+                require_permission(user, "case.edit")
+                body = self.read_json()
+                with store.db(write=True) as db:
+                    before, after = case_batches.rename(
+                        db, user, int(batch_id_value), body.get("name", ""))
+                    audit.record(db, user, "case.batch_rename",
+                                 resource=f"case-batch:{batch_id_value}",
+                                 before={"name": before}, after={"name": after}, ip=user.get("ip", ""))
+                return self.json({"batch": case_batches.get_for_user(store, user, int(batch_id_value))})
             raise cases.ApiError(404, "批次档案入口不存在")
         if path == "/api/cases":
             if self.command == "GET":
@@ -552,7 +579,8 @@ class Handler(BaseHTTPRequestHandler):
                 result = store.store_upload(user, files, kind=form.get("case_type", ""), note=form.get("note", ""),
                                             role=form.get("role", "primary"), rejected=self.client_rejections(form),
                                             batch_id=form.get("batch_id") or None,
-                                            batch_name=form.get("batch_name", ""))
+                                            batch_name=form.get("batch_name", ""),
+                                            archive_name=form.get("archive_name", ""))
                 with store.db(write=True) as db:
                     audit.record(db, user, "case.create", case_no=result["case"]["case_no"],
                                  resource=f"case:{result['case']['case_no']}",
@@ -850,7 +878,8 @@ class Handler(BaseHTTPRequestHandler):
                         "Content-Disposition: " + raw.encode("ascii", "surrogateescape").decode("utf-8") + "\n\n"
                     ).get_filename() or ""
                 files.append((name, payload))
-            elif key in ("case_no", "case_type", "note", "role", "excluded") and len(payload) <= (64_000 if key == "excluded" else 12_000):
+            elif key in ("case_no", "case_type", "note", "role", "batch_id", "batch_name",
+                         "archive_name", "excluded") and len(payload) <= (64_000 if key == "excluded" else 12_000):
                 form[key] = payload.decode("utf-8")
         return files, form
 

@@ -22,6 +22,8 @@ function createBatchUpload() {
   const directory = ref<DirectoryGroup[]>([]);
   const caseType = ref<CaseType | "">("");
   const note = ref("");
+  const batchName = ref("");
+  const archiveName = ref("");
   const phase = ref<Phase>("idle");
   const error = ref("");
   const notice = ref("");
@@ -110,6 +112,8 @@ function createBatchUpload() {
     remote.value = undefined;
     caseType.value = "";
     note.value = "";
+    batchName.value = "";
+    archiveName.value = "";
     sheetFile.value = undefined;
     error.value = "";
     notice.value = "";
@@ -401,7 +405,7 @@ function createBatchUpload() {
       if (!remote.value && caseType.value) {
         if (!sheetFile.value) throw new Error("请先选择「公司地址表」（xlsx 或 xlsm 任选其一）：材料目录与地址表都上传后才能进入分析");
         const manifest = batchManifest(note.value, folders.value, caseType.value,
-          { name: sheetFile.value.name, size: sheetFile.value.size });
+          { name: sheetFile.value.name, size: sheetFile.value.size }, batchName.value, archiveName.value);
         const { batch } = await api.createUploadBatch(manifest, signal).catch(failure => {
           if (!(failure instanceof BondHttpError) || failure.status !== 422) throw failure;
           throw new Error(describeManifestErrors(failure.detail, manifest) || failure.message);
@@ -666,7 +670,7 @@ function createBatchUpload() {
     disposed = true;
   }
 
-  return { available, remote, directory, caseType, note, phase, error, notice, storageNotice, fileErrors, caseErrors, caseIssues, activeFile, activeCase,
+  return { available, remote, directory, caseType, note, batchName, archiveName, phase, error, notice, storageNotice, fileErrors, caseErrors, caseIssues, activeFile, activeCase,
     active, working, folders, created, ready, validated, preserveOriginal, extraFolders, selectionWarnings, selectionExclusions,
     processing, processingFiles, received, sheetFile, sheetReady, sheetParsed, selectSheet,
     restore, selectFiles, selectMaterials, selectGroups, removeDirectory,

@@ -25,6 +25,7 @@ const caseBatches = [
   { id: 1, owner_id: 2, name: "2026-11-24 自有公司批次", note: "合成体验批次", created_at: "2026-11-24T09:00:00+08:00" },
   { id: 2, owner_id: 1, name: "2026-11-25 客户批次", note: "客户公司材料", created_at: "2026-11-25T09:00:00+08:00" }
 ];
+const dayNames = new Map();
 const cookieName = "bond_preview_session";
 const csrfName = "bond_csrf_preview";
 
@@ -290,13 +291,15 @@ export function createMockBackend({ quickLogin = false, extraArchiveRows = 0, be
     }));
   }
 
-  function createCaseBatch(owner, name = "", note = "") {
+  function createCaseBatch(owner, name = "", note = "", archiveName = "") {
     const day = new Date(now()).toLocaleDateString("sv-SE", { timeZone: "Asia/Shanghai" });
+    const cleanArchiveName = String(archiveName || "").trim().slice(0, 120);
+    if (cleanArchiveName && cleanArchiveName !== day && !dayNames.has(day)) dayNames.set(day, cleanArchiveName);
     const existing = batches.find(item => item.owner_id === owner
       && new Date(item.created_at).toLocaleDateString("sv-SE", { timeZone: "Asia/Shanghai" }) === day);
     if (existing) return existing;
     const batch = { id: nextBatch++, owner_id: owner, note,
-      name: String(name || "").trim() || `${day} 批次`,
+      name: String(name || "").trim().slice(0, 120) || `${day} 批次`,
       created_at: new Date(now()).toISOString() };
     batches.push(batch);
     return batch;
@@ -336,7 +339,10 @@ export function createMockBackend({ quickLogin = false, extraArchiveRows = 0, be
   }
 
   function createBatchArchive(batch, group, files, issues) {
-    if (!batch.archive_batch_id) batch.archive_batch_id = createCaseBatch(batch.owner, batch.note).id;
+    if (!batch.archive_batch_id) {
+      batch.archive_batch_id = createCaseBatch(batch.owner, batch.batch_name ?? "", batch.note,
+        batch.archive_name ?? "").id;
+    }
     const note = [batch.note, "来源文件夹：" + group.folder_name,
       issues.length && "资料问题：" + issues.map(item => item.name + "（" + item.reason + "）").join("、")].filter(Boolean).join("；");
     const row = createArchive(batch.owner, batch.case_type, note, "", batch.archive_batch_id);
@@ -407,7 +413,8 @@ export function createMockBackend({ quickLogin = false, extraArchiveRows = 0, be
       let batch = requestedBatch ? batches.find(item => item.id === requestedBatch
         && (user.role === "admin" || item.owner_id === user.id)) : null;
       if (requestedBatch && !batch) return respond(404, { detail: "批次档案不存在" });
-      if (!batch) batch = createCaseBatch(user.id, String(form.get("batch_name") ?? ""), note);
+      if (!batch) batch = createCaseBatch(user.id, String(form.get("batch_name") ?? ""), note,
+        String(form.get("archive_name") ?? ""));
       row = createArchive(user.id, requestedType, note, number, batch.id);
     }
     refreshJobs(row);
@@ -548,8 +555,17 @@ export function createMockBackend({ quickLogin = false, extraArchiveRows = 0, be
       }
       return respond(200, { job });
     }
-    const batchRouteMatch = url.pathname.match(/^\/api\/case-batches(?:\/(\d+))?$/);
-    if (batchRouteMatch && request.method === "GET") {
+    const batchRouteMatch = url.pathname.match(/^\/api\/case-batches(?:\/(\d+)|\/day\/(\d{4}-\d{2}-\d{2}))?$/);
+    if (batchRouteMatch && ["GET", "PATCH"].includes(request.method)) {
+      let payload = {};
+      if (request.method === "PATCH") {
+        let raw = "";
+        for await (const chunk of request) {
+          raw += chunk;
+          if (raw.length > 64 * 1024) return respond(413, { detail: "请求过大" });
+        }
+        try { payload = JSON.parse(raw || "{}"); } catch { return respond(400, { detail: "请求格式不正确" }); }
+      }
       if (jobs.size) for (const row of archives) if (jobs.has(row.case_no)) refreshJobs(row);
       const visible = archives.filter(row => user.role === "admin" || row.owner_id === user.id);
       const visibleBatches = batches.filter(batch => user.role === "admin" || batch.owner_id === user.id);
@@ -564,14 +580,12 @@ export function createMockBackend({ quickLogin = false, extraArchiveRows = 0, be
           issue_cases: rows.filter(row => row.error_count).length,
           last_updated: rows.map(row => row.updated_at).sort().at(-1) ?? null };
       };
-      if (batchRouteMatch[1]) {
-        const batch = visibleBatches.find(item => item.id === Number(batchRouteMatch[1]));
-        return batch ? respond(200, { batch: summary(batch) }) : respond(404, { detail: "批次档案不存在" });
-      }
       const items = visibleBatches.slice().sort((a, b) => String(b.created_at).localeCompare(String(a.created_at)))
         .map(summary);
       const days = Object.values(items.reduce((groupedDays, item) => {
-        const target = groupedDays[item.day] ??= { day: item.day, batch_count: 0, total_cases: 0,
+        const customName = dayNames.get(item.day) ?? "";
+        const target = groupedDays[item.day] ??= { day: item.day, name: customName || item.day,
+          custom_name: customName, batch_count: 0, total_cases: 0,
           needs_review: 0, recognized: 0, draft: 0, archived: 0, issue_cases: 0, last_updated: null };
         target.batch_count += 1;
         for (const key of ["total_cases", "needs_review", "recognized", "draft", "archived", "issue_cases"]) {
@@ -580,6 +594,26 @@ export function createMockBackend({ quickLogin = false, extraArchiveRows = 0, be
         target.last_updated = [target.last_updated, item.last_updated].filter(Boolean).sort().at(-1) ?? null;
         return groupedDays;
       }, {})).sort((a, b) => b.day.localeCompare(a.day));
+      if (batchRouteMatch[2]) {
+        const archive = days.find(item => item.day === batchRouteMatch[2]);
+        if (!archive) return respond(404, { detail: "大档案不存在" });
+        if (request.method === "GET") return respond(200, { archive });
+        const clean = String(payload.name ?? "").trim().slice(0, 120);
+        if (!clean || clean === archive.day) dayNames.delete(archive.day);
+        else dayNames.set(archive.day, clean);
+        const name = dayNames.get(archive.day) ?? "";
+        return respond(200, { archive: { ...archive, name: name || archive.day, custom_name: name } });
+      }
+      if (batchRouteMatch[1]) {
+        const batch = visibleBatches.find(item => item.id === Number(batchRouteMatch[1]));
+        if (!batch) return respond(404, { detail: "批次档案不存在" });
+        if (request.method === "GET") return respond(200, { batch: summary(batch) });
+        const clean = String(payload.name ?? "").trim().slice(0, 120);
+        const batchDay = new Date(batch.created_at).toLocaleDateString("sv-SE", { timeZone: "Asia/Shanghai" });
+        batch.name = clean || `${batchDay} 批次`;
+        return respond(200, { batch: summary(batch) });
+      }
+      if (request.method === "PATCH") return respond(404, { detail: "批次档案入口不存在" });
       const day = url.searchParams.get("day") || "";
       const ungrouped = visible.filter(row => !row.batch_id);
       return respond(200, { items: day ? items.filter(item => item.day === day) : items, days, day: day || null, ungrouped: {

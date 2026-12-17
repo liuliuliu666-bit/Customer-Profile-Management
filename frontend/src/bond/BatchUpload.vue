@@ -10,7 +10,7 @@ import BatchFolderPicker from "./BatchFolderPicker.vue";
 import { groupExclusions, intakeFolders, pickerMaterials, type FolderSelectionMode, type MaterialSelection } from "./material-selection";
 import { localRecognition } from "./recognition-mode";
 
-const { available, remote, directory, caseType, note, phase, error, notice, storageNotice, fileErrors, caseErrors, caseIssues, activeFile, activeCase,
+const { available, remote, directory, caseType, note, batchName, archiveName, phase, error, notice, storageNotice, fileErrors, caseErrors, caseIssues, activeFile, activeCase,
   active, working, folders, created, ready, validated, preserveOriginal, extraFolders, selectionWarnings, selectionExclusions, processing, processingFiles, received,
   sheetFile, sheetReady, sheetParsed, selectSheet,
   restore, selectFiles, selectMaterials, selectGroups, removeDirectory, confirmOriginalFolders, run, pause, cancelPreparation, updateBatch, refreshRecognition, deleteBatch, deleteBatches, reset } = useBatchUpload();
@@ -257,6 +257,12 @@ watch(() => remote.value?.token, token => {
         </label>
         <label>批次备注
           <input v-model="note" :disabled="working || !!remote" maxlength="500" placeholder="选填，随来源目录名一起保存" />
+        </label>
+        <label v-if="!remote">首次日期大档案名称
+          <input v-model="archiveName" name="archive_name" maxlength="120" placeholder="当天首次生效，留空使用日期" />
+        </label>
+        <label v-if="!remote">首次日期批次名称
+          <input v-model="batchName" name="batch_name" maxlength="120" placeholder="当天首次生效，留空自动生成" />
         </label>
       </div>
       <template v-if="!remote || active">

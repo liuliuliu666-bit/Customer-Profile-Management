@@ -680,6 +680,8 @@ export interface CaseBatchSummary {
 
 export interface CaseBatchDaySummary {
   day: string;
+  name: string;
+  custom_name: string;
   batch_count: number;
   total_cases: number;
   needs_review: number;
@@ -1134,6 +1136,12 @@ export function createBondApi(fetcher: typeof fetch = fetch, onUnauthorized = ()
     },
     getCaseBatch: (id: number | string, signal?: AbortSignal) =>
       request<{ batch: CaseBatchSummary }>("/api/case-batches/" + encodeURIComponent(String(id)), { signal }),
+    renameCaseBatch: (id: number | string, name: string, signal?: AbortSignal) =>
+      request<{ batch: CaseBatchSummary }>("/api/case-batches/" + encodeURIComponent(String(id)),
+        { ...post(signal, { name }), method: "PATCH" }),
+    renameCaseBatchDay: (day: string, name: string, signal?: AbortSignal) =>
+      request<{ archive: CaseBatchDaySummary }>("/api/case-batches/day/" + encodeURIComponent(day),
+        { ...post(signal, { name }), method: "PATCH" }),
     listCases: (filters: CaseFilters, page: number, size: number, admin: boolean, signal?: AbortSignal) =>
       request<CasePage>(archivePath(filters, page, size, admin), { signal }),
     caseDetail: (caseNo: string, signal?: AbortSignal) =>
@@ -1142,7 +1150,7 @@ export function createBondApi(fetcher: typeof fetch = fetch, onUnauthorized = ()
       request<CaseDetail>("/api" + caseDetailPath(caseNo) + "/fields/" + encodeURIComponent(fieldKey),
         { ...post(signal, { value }), method: "PATCH" }),
     createCase: (input: { files: (File | { file: File; relativePath: string })[]; caseNo: string; note: string; caseType: CaseType;
-      batchId?: number; batchName?: string; excluded?: { path: string; reason: string }[] },
+      batchId?: number; batchName?: string; archiveName?: string; excluded?: { path: string; reason: string }[] },
       onProgress?: (percent: number) => void, signal?: AbortSignal) => {
       const form = materialForm(input.files);
       if (input.caseNo.trim()) form.append("case_no", input.caseNo.trim());
@@ -1150,6 +1158,7 @@ export function createBondApi(fetcher: typeof fetch = fetch, onUnauthorized = ()
       form.append("case_type", input.caseType);
       if (input.batchId) form.append("batch_id", String(input.batchId));
       if (input.batchName?.trim()) form.append("batch_name", input.batchName.trim());
+      if (input.archiveName?.trim()) form.append("archive_name", input.archiveName.trim());
       if (input.excluded?.length) form.append("excluded", JSON.stringify(input.excluded));
       return postUpload("/api/cases", form, onProgress, signal);
     },

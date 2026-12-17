@@ -718,6 +718,38 @@ class AccountHTTP(TestCase):
                 "SELECT action FROM audit_logs WHERE action LIKE 'address.auto%'")]
         self.assertIn("address.auto", actions)
 
+    def test_case_batch_names_round_trip_and_respect_owner_scope(self):
+        from backend.app.storage import case_batches
+        owner = self.account("name-owner")
+        self.account("name-other")
+        with self.store.db(write=True) as db:
+            batch_id = case_batches.create(
+                db, owner, "初始批次", day="2026-12-17", archive_name="初始大档案")
+
+        _, cookies, csrf = self.login("name-owner")
+        status, body, _ = self.raw(
+            "PATCH", f"/api/case-batches/{batch_id}", body={"name": "客户新批次"},
+            cookies=cookies, csrf=csrf)
+        self.assertEqual(status, 200, body)
+        self.assertEqual(body["batch"]["name"], "客户新批次")
+        status, body, _ = self.raw(
+            "PATCH", "/api/case-batches/day/2026-12-17", body={"name": "客户新大档案"},
+            cookies=cookies, csrf=csrf)
+        self.assertEqual(status, 200, body)
+        self.assertEqual((body["archive"]["name"], body["archive"]["custom_name"]),
+                         ("客户新大档案", "客户新大档案"))
+        status, body, _ = self.raw(
+            "GET", "/api/case-batches/day/2026-12-17", cookies=cookies)
+        self.assertEqual((status, body["archive"]["name"]), (200, "客户新大档案"))
+
+        _, other_cookies, other_csrf = self.login("name-other")
+        self.assertEqual(self.raw(
+            "PATCH", f"/api/case-batches/{batch_id}", body={"name": "越权名称"},
+            cookies=other_cookies, csrf=other_csrf)[0], 404)
+        self.assertEqual(self.raw(
+            "PATCH", "/api/case-batches/day/2026-12-17", body={"name": "越权大档案"},
+            cookies=other_cookies, csrf=other_csrf)[0], 404)
+
 
 class MigrationTest(TestCase):
     def test_old_accounts_migrate_idempotently_without_role_promotion(self):
