@@ -111,7 +111,12 @@ test("synthetic create, queued recognition, append and previous-file deduplicati
     assert.equal(created.case.batch_name, "Synthetic batch A");
     assert.ok(created.case.batch_id);
     const batchPage = await (await asStaff("/api/case-batches")).json();
-    assert.ok(batchPage.items.some(item => item.id === created.case.batch_id && item.total_cases === 1));
+    const createdBatch = batchPage.items.find(item => item.id === created.case.batch_id && item.total_cases === 1);
+    assert.ok(createdBatch);
+    assert.ok(batchPage.days.some(item => item.day === createdBatch.day && item.batch_count === 1));
+    const dayPage = await (await asStaff("/api/case-batches?day=" + createdBatch.day)).json();
+    assert.ok(dayPage.items.some(item => item.id === created.case.batch_id));
+    assert.equal(dayPage.day, createdBatch.day);
     const path = "/api/cases/" + created.case.case_no;
     const list = await (await asStaff("/api/cases")).json();
     assert.ok(list.items.some(item => item.case_no === created.case.case_no));

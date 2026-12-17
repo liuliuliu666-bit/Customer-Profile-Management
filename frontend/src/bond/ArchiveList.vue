@@ -20,6 +20,9 @@ const scopedBatchId = computed(() => route.name === "batch-archives" && typeof r
   ? route.params.batchId : "");
 const batchInfo = ref<CaseBatchSummary | null>(null);
 const inBatchView = computed(() => Boolean(scopedBatchId.value));
+const returnBatchPath = computed(() => scopedBatchId.value !== "ungrouped" && batchInfo.value?.day
+  ? { name: "batch-day", params: { day: batchInfo.value.day } }
+  : { name: "case-batches" });
 const pendingPosition = ref<ArchiveListPositionSnapshot | null>(
   readArchiveListPosition(session.state.user, listScope.value)
 );
@@ -153,10 +156,10 @@ const hasFilters = computed(() => Object.values(applied.value).some(Boolean));
 const emptyText = computed(() => hasFilters.value ? "没有符合筛选条件的档案"
   : (admin.value ? "暂无档案" : "你还没有创建档案"));
 const pageTitle = computed(() => scopedBatchId.value === "ungrouped" ? "历史未分组档案"
-  : scopedBatchId.value ? (batchInfo.value?.name || "批次档案") : (admin.value ? "全部档案" : "我的档案"));
+  : scopedBatchId.value ? (batchInfo.value?.name || "子档案") : (admin.value ? "全部档案" : "我的档案"));
 const pageDescription = computed(() => scopedBatchId.value === "ungrouped"
   ? "升级前未记录上传批次的档案，可继续查看、核验和导出。"
-  : scopedBatchId.value ? "当前只显示该批次内的公司档案，搜索、统计和导出均限定在本批次。"
+  : scopedBatchId.value ? "当前只显示该子档案内的公司档案，搜索、统计和导出均限定在本次上传批次。"
     : (admin.value ? "查看所有用户的档案" : "查看你有权访问的档案"));
 
 function detailLink(caseNo: string, append = false) {
@@ -320,7 +323,7 @@ onBeforeUnmount(() => {
         <p class="subtle">{{ pageDescription }}</p>
       </div>
       <div class="bond-actions">
-        <router-link v-if="inBatchView" class="el-button" :to="{ name: 'case-batches' }">返回批次档案</router-link>
+        <router-link v-if="inBatchView" class="el-button" :to="returnBatchPath">返回子档案列表</router-link>
         <el-button :loading="loading" @click="load()">刷新</el-button>
         <el-button v-if="canPackage && !inTrash" @click="progressOpen = true; progressRange = { start: '', end: '' }">导出进度表</el-button>
         <el-button v-if="canPackage && !inTrash" type="primary" plain :disabled="!selected.length"

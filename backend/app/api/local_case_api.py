@@ -528,7 +528,7 @@ class Handler(BaseHTTPRequestHandler):
         if batch_match:
             require_permission(user, "address.view")
             if batch_match[1] is None and self.command == "GET":
-                return self.json(case_batches.list_for_user(store, user))
+                return self.json(case_batches.list_for_user(store, user, query.get("day", "")))
             if batch_match[1] is None and self.command == "POST":
                 require_permission(user, "case.create")
                 body = self.read_json()

@@ -51,7 +51,7 @@ function downloadSheetImage(position: number, kind: string) {
 }
 let active: AbortController | null = null;
 const listPath = computed(() => caseListReturnPath(route.query.from, session.state.user, route.query.batch_id));
-const listLabel = computed(() => route.query.from === "batch" ? "返回批次档案" : "返回档案列表");
+const listLabel = computed(() => route.query.from === "batch" ? "返回子档案" : "返回档案列表");
 const canEdit = computed(() => can(session.state.user, "case.edit"));
 const canPackage = computed(() => can(session.state.user, "case.package"));
 const canCreate = computed(() => can(session.state.user, "case.create"));

@@ -35,6 +35,8 @@ class CaseBatchTest(TestCase):
         self.assertEqual(len(listed["items"]), 1)
         self.assertEqual(listed["items"][0]["name"], "客户批次 A")
         self.assertEqual(listed["items"][0]["total_cases"], 2)
+        self.assertEqual(listed["days"][0]["batch_count"], 1)
+        self.assertEqual(listed["days"][0]["total_cases"], 2)
         self.assertEqual(case_batches.list_for_user(self.store, self.other)["items"], [])
         with self.assertRaises(ApiError) as denied:
             self.upload(self.other, batch_id=batch_id)
@@ -52,3 +54,23 @@ class CaseBatchTest(TestCase):
         ungrouped = self.store.list_cases(self.owner, {"batch_id": "ungrouped"})
         self.assertEqual([item["case_no"] for item in ungrouped["items"]], [second["case"]["case_no"]])
         self.assertEqual(ungrouped["stats"]["total"], 1)
+
+    def test_days_use_beijing_date_and_filter_child_batches(self):
+        first = self.upload(batch_name="16 日批次")
+        second = self.upload(batch_name="17 日批次")
+        with self.store.db(write=True) as db:
+            db.execute("UPDATE case_batches SET created_at=? WHERE id=?",
+                       ("2026-12-16T15:30:00+00:00", first["case"]["batch_id"]))
+            db.execute("UPDATE case_batches SET created_at=? WHERE id=?",
+                       ("2026-12-16T16:30:00+00:00", second["case"]["batch_id"]))
+
+        listed = case_batches.list_for_user(self.store, self.owner)
+        self.assertEqual([item["day"] for item in listed["days"]], ["2026-12-17", "2026-12-16"])
+        self.assertEqual([item["batch_count"] for item in listed["days"]], [1, 1])
+        filtered = case_batches.list_for_user(self.store, self.owner, "2026-12-16")
+        self.assertEqual([item["name"] for item in filtered["items"]], ["16 日批次"])
+        self.assertEqual(filtered["day"], "2026-12-16")
+        self.assertEqual(len(filtered["days"]), 2)
+        with self.assertRaises(ApiError) as invalid:
+            case_batches.list_for_user(self.store, self.owner, "../bad")
+        self.assertEqual(invalid.exception.status, 400)

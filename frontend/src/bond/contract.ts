@@ -664,6 +664,7 @@ export interface CaseStats {
 
 export interface CaseBatchSummary {
   id: number;
+  day: string;
   name: string;
   note?: string;
   created_at?: string;
@@ -677,8 +678,22 @@ export interface CaseBatchSummary {
   last_updated?: string | null;
 }
 
+export interface CaseBatchDaySummary {
+  day: string;
+  batch_count: number;
+  total_cases: number;
+  needs_review: number;
+  recognized: number;
+  draft: number;
+  archived: number;
+  issue_cases: number;
+  last_updated?: string | null;
+}
+
 export interface CaseBatchList {
   items: CaseBatchSummary[];
+  days: CaseBatchDaySummary[];
+  day?: string | null;
   ungrouped: Omit<CaseBatchSummary, "id" | "name" | "note" | "created_at" | "owner_username">;
 }
 
@@ -713,7 +728,7 @@ export const can = (user: BondUser | null, permission: string) => {
 
 export const menuFor = (user: BondUser | null, sorting = false) => !user ? [] : [
   ...(isSuperadmin(user) ? [{ path: "/dashboard", label: "仪表盘" }] : []),
-  ...(can(user, "address.view") ? [{ path: "/batches", label: "批次档案" }] : []),
+  ...(can(user, "address.view") ? [{ path: "/batches", label: "大档案" }] : []),
   ...(can(user, "address.view") ? [{ path: "/", label: "档案列表" }] : []),
   ...(can(user, "case.create") ? [{ path: "/new", label: "新建入档" }] : []),
   ...(can(user, "address.view") ? [{ path: "/address-reviews", label: "地址核验" }] : []),
@@ -736,7 +751,7 @@ export function routeAfterLogin(next: unknown, user: BondUser | null) {
   if (typeof next === "string" && /^\/cases\/[^/?#]+(?:\?(?:from=(?:owners|batch)(?:&batch_id=(?:\d+|ungrouped))?(?:&append=1)?|append=1))?$/.test(next)) {
     return next.includes("from=owners") && !isAdmin(user) ? next.split("?")[0] : next;
   }
-  if (typeof next === "string" && /^\/batches(?:\/(?:\d+|ungrouped))?$/.test(next)) return next;
+  if (typeof next === "string" && /^\/batches(?:\/(?:\d+|ungrouped|day\/\d{4}-\d{2}-\d{2}))?$/.test(next)) return next;
   return "/";
 }
 
@@ -1113,7 +1128,10 @@ export function createBondApi(fetcher: typeof fetch = fetch, onUnauthorized = ()
       return request<{ items: AuditEntry[]; total: number; limit: number; offset: number }>("/api/audit?" + params, { signal });
     },
     dashboard: (signal?: AbortSignal) => request<DashboardSnapshot>("/api/dashboard", { signal }),
-    listCaseBatches: (signal?: AbortSignal) => request<CaseBatchList>("/api/case-batches", { signal }),
+    listCaseBatches: (day?: string, signal?: AbortSignal) => {
+      const query = day ? "?day=" + encodeURIComponent(day) : "";
+      return request<CaseBatchList>("/api/case-batches" + query, { signal });
+    },
     getCaseBatch: (id: number | string, signal?: AbortSignal) =>
       request<{ batch: CaseBatchSummary }>("/api/case-batches/" + encodeURIComponent(String(id)), { signal }),
     listCases: (filters: CaseFilters, page: number, size: number, admin: boolean, signal?: AbortSignal) =>

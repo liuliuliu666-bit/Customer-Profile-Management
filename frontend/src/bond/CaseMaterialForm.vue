@@ -43,7 +43,7 @@ async function loadBatches() {
   batchRequest = controller;
   batchError.value = "";
   try {
-    const result = await api.listCaseBatches(controller.signal);
+    const result = await api.listCaseBatches(undefined, controller.signal);
     if (!controller.signal.aborted) batches.value = result.items;
   } catch (failure) {
     if (!controller.signal.aborted) batchError.value = failure instanceof Error ? failure.message : "无法读取已有批次";

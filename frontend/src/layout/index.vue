@@ -30,7 +30,7 @@ const batchProgress = computed(() => {
 });
 const pageTitle = computed(() => ({
   dashboard: "仪表盘", accounts: "账号管理", roles: "角色权限", audit: "审计记录",
-  owners: "按创建用户查看", "case-batches": "批次档案", "batch-archives": "批次档案",
+  owners: "按创建用户查看", "case-batches": "大档案", "batch-day": "日期大档案", "batch-archives": "子档案",
   "case-detail": "档案详情", forbidden: "无权访问"
 })[String(route.name)] || "档案管理");
 
@@ -59,7 +59,7 @@ async function signOut() {
     <aside class="bond-sidebar" aria-label="工作区导航">
       <router-link class="brand-lockup" to="/"><span class="brand-mark">B</span><strong>BOND</strong></router-link>
       <el-menu :default-active="route.name === 'batch-upload' ? '/new'
-        : route.name === 'batch-archives' ? '/batches' : route.path" router class="bond-menu">
+        : ['batch-day', 'batch-archives'].includes(String(route.name)) ? '/batches' : route.path" router class="bond-menu">
         <el-menu-item v-for="item in menu" :key="item.path" :index="item.path">{{ item.label }}</el-menu-item>
       </el-menu>
     </aside>

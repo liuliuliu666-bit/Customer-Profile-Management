@@ -193,6 +193,18 @@ test("details use an encoded read-only API path and can resume after login", asy
     "/cases/K%2B1?from=batch&batch_id=7&append=1");
   assert.equal(routeAfterLogin("/batches/7", staff), "/batches/7");
   assert.equal(routeAfterLogin("/batches/ungrouped", staff), "/batches/ungrouped");
+  assert.equal(routeAfterLogin("/batches/day/2026-12-17", staff), "/batches/day/2026-12-17");
+});
+
+test("case batch list supports a Beijing date child-batch filter", async () => {
+  const calls = [];
+  const api = createBondApi(async path => {
+    calls.push(path);
+    return json({ items: [], days: [], ungrouped: {} });
+  });
+  await api.listCaseBatches("2026-12-17");
+  await api.listCaseBatches();
+  assert.deepEqual(calls, ["/api/case-batches?day=2026-12-17", "/api/case-batches"]);
 });
 
 test("archive list snapshot preserves drafts, filters and pagination only for the same account", () => {

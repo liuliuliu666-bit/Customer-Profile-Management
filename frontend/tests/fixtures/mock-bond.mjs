@@ -552,7 +552,8 @@ export function createMockBackend({ quickLogin = false, extraArchiveRows = 0, be
       const visibleBatches = batches.filter(batch => user.role === "admin" || batch.owner_id === user.id);
       const summary = batch => {
         const rows = visible.filter(row => row.batch_id === batch.id);
-        return { ...batch, owner_username: batch.owner_id === staff.id ? staff.username : admin.username,
+        const day = new Date(batch.created_at).toLocaleDateString("sv-SE", { timeZone: "Asia/Shanghai" });
+        return { ...batch, day, owner_username: batch.owner_id === staff.id ? staff.username : admin.username,
           total_cases: rows.length, needs_review: rows.filter(row => row.status === "needs_review").length,
           recognized: rows.filter(row => row.status === "recognized").length,
           draft: rows.filter(row => row.status === "draft").length,
@@ -564,8 +565,21 @@ export function createMockBackend({ quickLogin = false, extraArchiveRows = 0, be
         const batch = visibleBatches.find(item => item.id === Number(batchRouteMatch[1]));
         return batch ? respond(200, { batch: summary(batch) }) : respond(404, { detail: "批次档案不存在" });
       }
+      const items = visibleBatches.slice().sort((a, b) => String(b.created_at).localeCompare(String(a.created_at)))
+        .map(summary);
+      const days = Object.values(items.reduce((groupedDays, item) => {
+        const target = groupedDays[item.day] ??= { day: item.day, batch_count: 0, total_cases: 0,
+          needs_review: 0, recognized: 0, draft: 0, archived: 0, issue_cases: 0, last_updated: null };
+        target.batch_count += 1;
+        for (const key of ["total_cases", "needs_review", "recognized", "draft", "archived", "issue_cases"]) {
+          target[key] += item[key] ?? 0;
+        }
+        target.last_updated = [target.last_updated, item.last_updated].filter(Boolean).sort().at(-1) ?? null;
+        return groupedDays;
+      }, {})).sort((a, b) => b.day.localeCompare(a.day));
+      const day = url.searchParams.get("day") || "";
       const ungrouped = visible.filter(row => !row.batch_id);
-      return respond(200, { items: visibleBatches.reverse().map(summary), ungrouped: {
+      return respond(200, { items: day ? items.filter(item => item.day === day) : items, days, day: day || null, ungrouped: {
         total_cases: ungrouped.length, needs_review: ungrouped.filter(row => row.status === "needs_review").length,
         recognized: ungrouped.filter(row => row.status === "recognized").length,
         draft: ungrouped.filter(row => row.status === "draft").length,
