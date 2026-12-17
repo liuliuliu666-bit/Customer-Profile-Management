@@ -19,7 +19,11 @@ const listScope = computed(() => archiveListScope(route.name));
 const scopedBatchId = computed(() => route.name === "batch-archives" && typeof route.params.batchId === "string"
   ? route.params.batchId : "");
 const batchInfo = ref<CaseBatchSummary | null>(null);
+const batchChoices = ref<CaseBatchSummary[]>([]);
+const batchUngrouped = ref(0);
+const batchChoicesLoading = ref(false);
 const inBatchView = computed(() => Boolean(scopedBatchId.value));
+const effectiveBatchId = computed(() => scopedBatchId.value || applied.value.batchId || "");
 const returnBatchPath = computed(() => scopedBatchId.value !== "ungrouped" && batchInfo.value?.day
   ? { name: "batch-day", params: { day: batchInfo.value.day } }
   : { name: "case-batches" });
@@ -61,6 +65,7 @@ let restoreFrame = 0;
 let restoreStarted = false;
 let mounted = true;
 let batchActive: AbortController | null = null;
+let batchChoicesActive: AbortController | null = null;
 
 const STATUS_META: Record<BatchPackageCase["status"], { tag: "success" | "warning" | "danger"; label: string }> = {
   exported: { tag: "success", label: "已导出" },
@@ -214,7 +219,7 @@ async function load(background = false) {
     error.value = "";
   }
   try {
-    const result = await api.listCases({ ...applied.value, batchId: scopedBatchId.value },
+    const result = await api.listCases({ ...applied.value, batchId: effectiveBatchId.value },
       page.value, pageSize.value, admin.value, request.signal);
     if (!stillCurrent()) return;
     const lastPage = Math.max(1, Math.ceil(result.total / pageSize.value));
@@ -246,6 +251,27 @@ async function load(background = false) {
   }
 }
 
+async function loadBatchChoices() {
+  if (inBatchView.value) return;
+  batchChoicesActive?.abort();
+  const request = new AbortController();
+  batchChoicesActive = request;
+  batchChoicesLoading.value = true;
+  try {
+    const result = await api.listCaseBatches(undefined, request.signal);
+    if (request.signal.aborted) return;
+    batchChoices.value = result.items;
+    batchUngrouped.value = result.ungrouped.total_cases;
+  } catch {
+    if (!request.signal.aborted) {
+      batchChoices.value = [];
+      batchUngrouped.value = 0;
+    }
+  } finally {
+    if (batchChoicesActive === request) batchChoicesLoading.value = false;
+  }
+}
+
 function search() {
   applied.value = { ...form.value };
   if (page.value !== 1) page.value = 1;
@@ -257,6 +283,13 @@ function reset() {
 }
 function toggleErrors() {
   applied.value = { ...applied.value, hasErrors: form.value.hasErrors };
+  if (page.value === 1) void load();
+  else page.value = 1;
+}
+function applyBatchFilter(value: string) {
+  form.value.batchId = value;
+  applied.value = { ...applied.value, batchId: value };
+  selected.value = [];
   if (page.value === 1) void load();
   else page.value = 1;
 }
@@ -272,6 +305,7 @@ watch(scopedBatchId, () => {
   if (page.value !== 1) page.value = 1;
   else void load();
 }, { flush: "post" });
+watch(() => route.name, () => { void loadBatchChoices(); }, { immediate: true });
 watchEffect(onCleanup => {
   if (!localRecognition || !cases.value.some(row => row.materials?.state === "processing") || loading.value) return;
   const timer = window.setInterval(() => { if (!document.hidden) void load(true); }, 4000);
@@ -311,6 +345,7 @@ onBeforeUnmount(() => {
   mounted = false;
   if (restoreFrame) cancelAnimationFrame(restoreFrame);
   batchActive?.abort();
+  batchChoicesActive?.abort();
   active?.abort();
 });
 </script>
@@ -348,6 +383,15 @@ onBeforeUnmount(() => {
         </div>
       </header>
       <form class="archive-filters" @submit.prevent="search">
+        <label v-if="!inBatchView">子档案批次
+          <el-select v-model="form.batchId" :loading="batchChoicesLoading" filterable clearable
+                     placeholder="全部批次（一起看）" @change="applyBatchFilter">
+            <el-option label="全部批次（一起看）" value="" />
+            <el-option v-if="batchUngrouped" label="历史未分组档案" value="ungrouped" />
+            <el-option v-for="batch in batchChoices" :key="batch.id"
+                       :label="`${batch.day} · ${batch.name}（${batch.total_cases} 档）`" :value="String(batch.id)" />
+          </el-select>
+        </label>
         <label>档案编号<el-input v-model="form.caseNo" placeholder="输入编号" clearable maxlength="60" /></label>
         <label>公司名称<el-input v-model="form.company" placeholder="输入名称" clearable maxlength="200" /></label>
         <label>法人<el-input v-model="form.person" placeholder="输入姓名" clearable maxlength="120" /></label>
@@ -409,6 +453,9 @@ onBeforeUnmount(() => {
         </el-table-column>
         <el-table-column prop="company_name" label="公司名称" min-width="186" show-overflow-tooltip>
           <template #default="{ row }">{{ row.company_name || "未识别公司名称" }}</template>
+        </el-table-column>
+        <el-table-column label="子档案批次" min-width="190" show-overflow-tooltip>
+          <template #default="{ row }">{{ row.batch_name || "历史未分组档案" }}</template>
         </el-table-column>
         <el-table-column prop="archive_date" label="档案日期" min-width="114">
           <template #default="{ row }">{{ row.archive_date || "—" }}</template>
