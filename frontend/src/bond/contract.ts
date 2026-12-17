@@ -700,6 +700,14 @@ export interface CaseBatchList {
   ungrouped: Omit<CaseBatchSummary, "id" | "name" | "note" | "created_at" | "owner_username" | "case_type">;
 }
 
+export interface CaseBatchDeleteResult {
+  deleted: boolean;
+  batch_id: number;
+  deleted_cases: string[];
+  skipped: { case_no: string; reason?: string }[];
+  denied: string[];
+}
+
 interface CasePage {
   items: CaseSummary[];
   total: number;
@@ -719,7 +727,7 @@ const defaultPermissions: Record<string, string[]> = {
     "address.takeover", "address.review", "case.create", "case.edit", "case.package", "case.job"],
   admin: ["address.view", "address.collect", "address.retry", "address.manual", "address.invalidate",
     "address.takeover", "address.review", "case.create", "case.view_all", "case.edit", "case.package",
-    "case.job", "config.smarty", "config.threshold", "user.manage", "audit.view"],
+    "case.job", "case.delete", "config.smarty", "config.threshold", "user.manage", "audit.view"],
   superadmin: ["*"]
 };
 
@@ -1142,6 +1150,9 @@ export function createBondApi(fetcher: typeof fetch = fetch, onUnauthorized = ()
     renameCaseBatch: (id: number | string, name: string, signal?: AbortSignal) =>
       request<{ batch: CaseBatchSummary }>("/api/case-batches/" + encodeURIComponent(String(id)),
         { ...post(signal, { name }), method: "PATCH" }),
+    deleteCaseBatch: (id: number | string, signal?: AbortSignal) =>
+      request<CaseBatchDeleteResult>("/api/case-batches/" + encodeURIComponent(String(id)) + "/delete",
+        post(signal)),
     renameCaseBatchDay: (day: string, name: string, signal?: AbortSignal) =>
       request<{ archive: CaseBatchDaySummary }>("/api/case-batches/day/" + encodeURIComponent(day),
         { ...post(signal, { name }), method: "PATCH" }),

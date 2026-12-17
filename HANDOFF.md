@@ -3,6 +3,15 @@
 > 负责人离职完整交接见 [`docs/PROJECT-HANDOFF-20261201.md`](docs/PROJECT-HANDOFF-20261201.md)。接手先阅读该文件和未提交 WIP 快照。
 > 新 GPT 会话直接按 [`docs/AI-SESSION-HANDOFF.md`](docs/AI-SESSION-HANDOFF.md) 开场。
 
+## 2026-12-17 子档案删除与回收站恢复
+
+- 大档案内的子档案列表新增删除入口，受 `case.delete` 权限和批次归属范围约束；接口为
+  `POST /api/case-batches/{id}/delete`。删除子档案时，其有效公司档案同步进入回收站，原件保留。
+- `case_batches` 新增 `deleted_at`，schema 升到 6；活动唯一索引排除已删除子档案，删除后同日同类型
+  可重新创建。恢复回收站档案时优先归入同类型活动子档案，否则恢复原子档案。
+- 有进行中上传任务或识别任务时拒绝删除并返回 `409`，不会部分删除。契约见
+  [`docs/case-batches.md`](docs/case-batches.md)。
+
 ## 2026-12-17 客户公司与自有公司按子档案隔离
 
 - 每天仍保留一个日期大档案；同一账号同一天按公司类型拆为“客户公司”和“自有公司”两个日期批次（子档案），

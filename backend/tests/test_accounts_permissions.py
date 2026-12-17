@@ -746,12 +746,27 @@ class AccountHTTP(TestCase):
             "POST", "/api/case-batches", body={"name": "自有子档案", "case_type": "own"},
             cookies=cookies, csrf=csrf)
         self.assertEqual(status, 201, body)
-        self.assertNotEqual(body["batch"]["id"], batch_id)
+        own_batch_id = body["batch"]["id"]
+        self.assertNotEqual(own_batch_id, batch_id)
         self.assertEqual(body["batch"]["case_type"], "own")
         status, _, _ = self.raw(
             "POST", "/api/case-batches", body={"case_type": "vendor"},
             cookies=cookies, csrf=csrf)
         self.assertEqual(status, 400)
+        status, _, _ = self.raw(
+            "POST", f"/api/case-batches/{own_batch_id}/delete", cookies=cookies, csrf=csrf)
+        self.assertEqual(status, 403)
+
+        self.account("name-admin", role="admin")
+        _, admin_cookies, admin_csrf = self.login("name-admin")
+        status, body, _ = self.raw(
+            "POST", f"/api/case-batches/{own_batch_id}/delete",
+            cookies=admin_cookies, csrf=admin_csrf)
+        self.assertEqual(status, 200, body)
+        self.assertEqual((body["deleted"], body["batch_id"], body["deleted_cases"]),
+                         (True, own_batch_id, []))
+        self.assertEqual(self.raw(
+            "GET", f"/api/case-batches/{own_batch_id}", cookies=cookies)[0], 404)
 
         _, other_cookies, other_csrf = self.login("name-other")
         self.assertEqual(self.raw(

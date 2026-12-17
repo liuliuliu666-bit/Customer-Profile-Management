@@ -74,6 +74,54 @@ class CaseBatchTest(TestCase):
                 case_batches.create(db, self.owner, day=day, case_type="vendor")
         self.assertEqual(invalid.exception.status, 400)
 
+    def test_delete_batch_soft_deletes_cases_allows_same_key_rebuild_and_restore(self):
+        self.store.add_account("delete-root", "synthetic-pass", "superadmin")
+        root, _ = self.store.login("delete-root", "synthetic-pass")
+        client = self.upload(kind="client", batch_name="保留客户")
+        own = self.upload(kind="own", batch_name="待删除自有")
+        own_id = own["case"]["batch_id"]
+        own_case = own["case"]["case_no"]
+
+        for item in self.store.list_cases(self.owner, {})["items"]:
+            active = self.store.jobs(item["case_no"], self.owner)["active"]
+            if active:
+                self.store.change_job(active["id"], self.owner, "cancel")
+        result = self.store.delete_case_batch(root, own_id)
+        self.assertTrue(result["deleted"])
+        self.assertEqual(result["deleted_cases"], [own_case])
+        listed = case_batches.list_for_user(self.store, self.owner)
+        self.assertEqual({item["case_type"] for item in listed["items"]}, {"client"})
+        self.assertEqual(listed["days"][0]["batch_count"], 1)
+        with self.assertRaises(ApiError) as hidden:
+            self.store.detail(own_case, self.owner)
+        self.assertEqual(hidden.exception.status, 404)
+        trashed = self.store.list_cases(root, {"deleted": "1"})["items"]
+        archived = next(item["case_no"] for item in trashed if item["display_no"] == own_case)
+
+        replacement = self.upload(kind="own", batch_name="重建自有", number="20261217999")
+        replacement_id = replacement["case"]["batch_id"]
+        self.assertNotEqual(replacement_id, own_id)
+        reopened = Store(self.store.root)
+        with reopened.db() as db:
+            rows = db.execute("SELECT id,deleted_at FROM case_batches WHERE id IN (?,?) ORDER BY id",
+                              (own_id, replacement_id)).fetchall()
+            self.assertEqual(len(rows), 2)
+            self.assertIsNotNone(rows[0]["deleted_at"])
+            self.assertIsNone(rows[1]["deleted_at"])
+        restored = self.store.restore(root, archived)
+        self.assertEqual((restored["case"]["case_no"], restored["case"]["batch_id"]),
+                         (own_case, replacement_id))
+        self.assertEqual(case_batches.list_for_user(self.store, self.owner)["days"][0]["batch_count"], 2)
+        with self.store.db(write=True) as db:
+            empty_id = case_batches.create(db, self.owner, "空子档案", day="2026-12-18", case_type="client")
+        empty = self.store.delete_case_batch(root, empty_id)
+        self.assertEqual(empty["deleted_cases"], [])
+        self.assertEqual(case_batches.list_for_user(self.store, self.owner, "2026-12-18")["items"], [])
+        with self.store.db() as db:
+            actions = [row["action"] for row in db.execute(
+                "SELECT action FROM audit_logs WHERE action IN ('case.batch_delete','case.restore') ORDER BY id")]
+        self.assertEqual(actions, ["case.batch_delete", "case.restore", "case.batch_delete"])
+
     def test_rename_batch_and_day_names_with_scope_and_defaults(self):
         first = self.upload(batch_name="旧小档案", archive_name="旧大档案")
         batch_id = first["case"]["batch_id"]
@@ -173,6 +221,22 @@ class CaseBatchTest(TestCase):
                                         ("a" * 32,)).fetchone()[0], canonical)
             self.assertIsNotNone(db.execute("SELECT 1 FROM sqlite_master WHERE type='index' AND name='case_batches_owner_day_type'").fetchone())
             self.assertIsNone(db.execute("SELECT 1 FROM sqlite_master WHERE type='index' AND name='case_batches_owner_day'").fetchone())
+
+    def test_schema5_index_migrates_to_active_subarchive_uniqueness(self):
+        with self.store.db(write=True) as db:
+            db.execute("DROP INDEX IF EXISTS case_batches_owner_day_type")
+            db.execute("""CREATE UNIQUE INDEX case_batches_owner_day_type
+                          ON case_batches(owner_id,batch_day,case_type) WHERE batch_day IS NOT NULL""")
+            db.execute("PRAGMA user_version=5")
+        reopened = Store(self.store.root)
+        with reopened.db() as db:
+            sql = db.execute(
+                """SELECT sql FROM sqlite_master
+                   WHERE type='index' AND name='case_batches_owner_day_type'"""
+            ).fetchone()["sql"]
+            version = db.execute("PRAGMA user_version").fetchone()[0]
+        self.assertEqual(version, 6)
+        self.assertIn("deleted_at IS NULL", sql)
 
     def test_legacy_mixed_batch_stays_unclassified_while_new_types_are_separate(self):
         with self.store.db(write=True) as db:

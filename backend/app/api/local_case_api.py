@@ -71,6 +71,7 @@ ACCOUNT_PATH = re.compile(r"/api/accounts(?:/(\d+)(?:/(approve|enable|disable|re
 INVITE_PATH = re.compile(r"/api/invites(?:/(\d+)/(revoke))?")
 ROLE_POLICY_VERSION_PATH = re.compile(r"/api/role-policies/versions/(\d+)")
 CASE_BATCH_PATH = re.compile(r"/api/case-batches(?:/(\d+)|/day/(\d{4}-\d{2}-\d{2}))?")
+CASE_BATCH_DELETE_PATH = re.compile(r"/api/case-batches/(\d+)/delete")
 
 
 class LocalServer(ThreadingHTTPServer):
@@ -524,6 +525,12 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/api/upload-batches" or path.startswith("/api/upload-batches/"):
             require_permission(user, "case.create")
             return upload_batch_routes.dispatch(self, self.server.batches, path, query, user)
+        batch_delete_match = CASE_BATCH_DELETE_PATH.fullmatch(path)
+        if batch_delete_match:
+            require_permission(user, "case.delete")
+            if self.command != "POST":
+                raise cases.ApiError(404, "批次档案入口不存在")
+            return self.json(store.delete_case_batch(user, int(batch_delete_match.group(1))))
         batch_match = CASE_BATCH_PATH.fullmatch(path)
         if batch_match:
             require_permission(user, "address.view")

@@ -55,7 +55,7 @@ def _clean_day(value):
 def _visible_day(db, user, day):
     scope, params = batch_scope(user, "b.owner_id", "owner")
     return db.execute(f"""SELECT 1 FROM case_batches b
-                           WHERE b.batch_day=? AND ({scope}) LIMIT 1""",
+                           WHERE b.batch_day=? AND b.deleted_at IS NULL AND ({scope}) LIMIT 1""",
                       [day, *params]).fetchone() is not None
 
 
@@ -79,7 +79,8 @@ def create(db, user, name="", note="", day=None, archive_name="", case_type=""):
                       VALUES (?,?,?,?)""",
                    (day, clean_archive_name, iso_now(), owner_id))
     row = db.execute(
-        "SELECT id FROM case_batches WHERE owner_id=? AND batch_day=? AND case_type=?",
+        """SELECT id FROM case_batches
+           WHERE owner_id=? AND batch_day=? AND case_type=? AND deleted_at IS NULL""",
         (owner_id, day, clean_type),
     ).fetchone()
     return row["id"]
@@ -95,7 +96,7 @@ def require(db, user, batch_id):
     row = db.execute(f"""SELECT b.*,owner.username AS owner_username,
                                 owner.display_name AS owner_display_name
                          FROM case_batches b JOIN accounts owner ON owner.id=b.owner_id
-                         WHERE b.id=? AND ({scope})""", [batch_id, *params]).fetchone()
+                         WHERE b.id=? AND b.deleted_at IS NULL AND ({scope})""", [batch_id, *params]).fetchone()
     if row is None:
         raise ApiError(404, "批次档案不存在")
     return row
@@ -185,7 +186,7 @@ def list_for_user(store, user, day=""):
         batches = db.execute(f"""SELECT b.*,owner.username AS owner_username,
                                        owner.display_name AS owner_display_name
                                 FROM case_batches b JOIN accounts owner ON owner.id=b.owner_id
-                                WHERE {batch_scope_sql}
+                                WHERE {batch_scope_sql} AND b.deleted_at IS NULL
                                 ORDER BY b.created_at DESC,b.id DESC""", batch_params).fetchall()
         cases = db.execute(f"""SELECT c.*,owner.username,owner.display_name AS owner_display_name,
                                       cb.name AS batch_name

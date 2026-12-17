@@ -25,7 +25,7 @@ from backend.app.services import (
 
 # Increment only when a schema change requires a migration checkpoint. Store startup
 # applies every idempotent DDL migration before stamping this version.
-SCHEMA_VERSION = 5
+SCHEMA_VERSION = 6
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS accounts (
@@ -69,7 +69,7 @@ CREATE TABLE IF NOT EXISTS case_batches (
     id INTEGER PRIMARY KEY AUTOINCREMENT, owner_id INTEGER NOT NULL REFERENCES accounts,
     name TEXT NOT NULL, note TEXT NOT NULL DEFAULT '', created_at TEXT NOT NULL,
     created_by INTEGER REFERENCES accounts, batch_day TEXT,
-    case_type TEXT NOT NULL DEFAULT '');
+    case_type TEXT NOT NULL DEFAULT '', deleted_at REAL);
 CREATE INDEX IF NOT EXISTS case_batches_owner_created ON case_batches(owner_id,created_at DESC);
 CREATE TABLE IF NOT EXISTS case_archive_days (
     archive_day TEXT PRIMARY KEY, name TEXT NOT NULL, updated_at TEXT NOT NULL,
@@ -234,6 +234,8 @@ class Store:
                 db.execute("ALTER TABLE case_batches ADD COLUMN batch_day TEXT")
             if "case_type" not in batch_columns:
                 db.execute("ALTER TABLE case_batches ADD COLUMN case_type TEXT NOT NULL DEFAULT ''")
+            if "deleted_at" not in batch_columns:
+                db.execute("ALTER TABLE case_batches ADD COLUMN deleted_at REAL")
             # 旧库每天只有一个子档案；若关联档案的公司类型唯一，则回填类型。
             # 同时含客户公司和自有公司的历史批次保留空类型，避免迁移时错误归并。
             db.execute("""UPDATE case_batches
@@ -246,13 +248,14 @@ class Store:
                           WHERE COALESCE(case_type,'')=''
                             AND EXISTS (SELECT 1 FROM cases c WHERE c.batch_id=case_batches.id)""")
             rows = db.execute(
-                "SELECT id,owner_id,created_at,batch_day,case_type FROM case_batches ORDER BY id"
+                "SELECT id,owner_id,created_at,batch_day,case_type,deleted_at "
+                "FROM case_batches ORDER BY id"
             ).fetchall()
             by_key = {}
             for row in rows:
                 day = batch_day_value(row["created_at"]) or row["batch_day"] or ""
                 kind = row["case_type"] if row["case_type"] in ("own", "client") else ""
-                if day:
+                if day and not row["deleted_at"]:
                     by_key.setdefault((row["owner_id"], day, kind), []).append(row["id"])
             uploads_exist = db.execute(
                 "SELECT 1 FROM sqlite_master WHERE type='table' AND name='upload_batches'").fetchone() is not None
@@ -267,8 +270,11 @@ class Store:
                                    (canonical, duplicate))
                     db.execute("DELETE FROM case_batches WHERE id=?", (duplicate,))
             db.execute("DROP INDEX IF EXISTS case_batches_owner_day")
+            if current_version < 6:
+                db.execute("DROP INDEX IF EXISTS case_batches_owner_day_type")
             db.execute("""CREATE UNIQUE INDEX IF NOT EXISTS case_batches_owner_day_type
-                          ON case_batches(owner_id,batch_day,case_type) WHERE batch_day IS NOT NULL""")
+                          ON case_batches(owner_id,batch_day,case_type)
+                          WHERE batch_day IS NOT NULL AND deleted_at IS NULL""")
             if "original_no" not in case_columns:
                 # 删除时档案改挂 -z{id} 归档编号，释放原编号供新档递补。
                 db.execute("ALTER TABLE cases ADD COLUMN original_no TEXT")
@@ -891,6 +897,40 @@ class Store:
             raise ApiError(400, "分页参数无效") from None
         return {"items": items[offset:offset+limit], "limit": limit, "offset": offset, "total": len(items), "stats": stats}
 
+    def _archive_case_numbers(self, db, user, numbers, now):
+        """在当前写事务内把档案移入回收站，返回可审计的 deleted/skipped/denied。"""
+        deleted, skipped, denied = [], [], []
+        skip = {"cases", "audit_logs", "smarty_calls", "daily_case_counters", "sqlite_sequence"}
+        linked = []
+        for row in db.execute("SELECT name FROM sqlite_master WHERE type='table'"):
+            table = row[0]
+            if table in skip or table.startswith("sqlite_"):
+                continue
+            if "case_no" in {column[1] for column in db.execute(f'PRAGMA table_info("{table}")')}:
+                linked.append(table)
+        for number in numbers:
+            try:
+                self.require_case(db, number, user)
+                self.ensure_idle(db, number)
+            except ApiError as error:
+                if error.status == 404:
+                    denied.append(number)
+                else:
+                    skipped.append({"case_no": number, "reason": error.detail})
+                continue
+            archived = f"{number}-z{int(now * 1000)}"
+            if not re.fullmatch(CASE_NO, archived):
+                raise ApiError(409, f"档案 {number} 编号过长，无法安全归档，请人工处理")
+            with_case_no = db.execute(
+                """UPDATE cases SET deleted_at=?, original_no=?, case_no=?
+                   WHERE case_no=? AND deleted_at IS NULL""",
+                (now, number, archived, number))
+            if with_case_no.rowcount:
+                for table in linked:
+                    db.execute(f'UPDATE "{table}" SET case_no=? WHERE case_no=?', (archived, number))
+                deleted.append(number)
+        return deleted, skipped, denied
+
     def delete_batch(self, user, numbers):
         """回收站式批量删除：标记 deleted_at 并把档案改挂归档编号释放原编号。
 
@@ -903,44 +943,53 @@ class Store:
                                     if isinstance(value, str) and value.strip()))
         if not 1 <= len(unique) <= case_packages.BATCH_LIMIT:
             raise ApiError(422, f"请选择 1–{case_packages.BATCH_LIMIT} 个档案")
-        deleted, skipped, denied = [], [], []
         with self.db(write=True) as db:
             now = time.time()
             # 改挂归档号会让父子表瞬时互相指不上：外键推迟到提交时统一校验。
             db.execute("PRAGMA defer_foreign_keys=ON")
-            skip = {"cases", "audit_logs", "smarty_calls", "daily_case_counters", "sqlite_sequence"}
-            linked = []
-            for row in db.execute("SELECT name FROM sqlite_master WHERE type='table'"):
-                table = row[0]
-                if table in skip or table.startswith("sqlite_"):
-                    continue
-                if "case_no" in {column[1] for column in db.execute(f'PRAGMA table_info("{table}")')}:
-                    linked.append(table)
-            for number in unique:
-                try:
-                    row = self.require_case(db, number, user)
-                    self.ensure_idle(db, number)
-                except ApiError as error:
-                    if error.status == 404:
-                        denied.append(number)
-                    else:
-                        skipped.append({"case_no": number, "reason": error.detail})
-                    continue
-                archived = f"{number}-z{int(now * 1000)}"
-                if not re.fullmatch(CASE_NO, archived):
-                    raise ApiError(409, f"档案 {number} 编号过长，无法安全归档，请人工处理")
-                with_case_no = db.execute(
-                    """UPDATE cases SET deleted_at=?, original_no=?, case_no=?
-                       WHERE case_no=? AND deleted_at IS NULL""",
-                    (now, number, archived, number))
-                if with_case_no.rowcount:
-                    for table in linked:
-                        db.execute(f'UPDATE "{table}" SET case_no=? WHERE case_no=?', (archived, number))
-                deleted.append(number)
+            deleted, skipped, denied = self._archive_case_numbers(db, user, unique, now)
             audit_log.record(db, user, "case.delete_batch", resource=f"cases:{len(unique)}",
                              after={"deleted": deleted, "skipped": skipped, "denied": denied},
                              ip=user.get("ip", ""))
         return {"deleted": deleted, "skipped": skipped, "denied": denied}
+
+    def delete_case_batch(self, user, batch_id):
+        """软删除子档案及其有效公司档案；有进行中上传或忙碌任务时整批拒绝。"""
+        from backend.app.storage import case_batches
+        with self.db(write=True) as db:
+            batch = case_batches.require(db, user, batch_id)
+            uploads_exist = db.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='upload_batches'"
+            ).fetchone() is not None
+            if uploads_exist and db.execute(
+                """SELECT 1 FROM upload_batches
+                   WHERE archive_batch_id=? AND status IN ('uploading','failed') LIMIT 1""",
+                (batch["id"],),
+            ).fetchone():
+                raise ApiError(409, "该子档案仍有进行中的上传任务，请先完成或删除上传任务")
+            rows = db.execute(
+                """SELECT case_no FROM cases
+                   WHERE batch_id=? AND deleted_at IS NULL ORDER BY case_no""",
+                (batch["id"],),
+            ).fetchall()
+            numbers = [row["case_no"] for row in rows]
+            now = time.time()
+            db.execute("PRAGMA defer_foreign_keys=ON")
+            deleted, skipped, denied = (
+                self._archive_case_numbers(db, user, numbers, now) if numbers else ([], [], [])
+            )
+            if skipped or denied:
+                detail = skipped[0]["reason"] if skipped else "存在无权访问的档案"
+                raise ApiError(409, f"无法删除子档案：{detail}")
+            db.execute("UPDATE case_batches SET deleted_at=? WHERE id=?", (now, batch["id"]))
+            audit_log.record(
+                db, user, "case.batch_delete", resource=f"case-batch:{batch['id']}",
+                before={"name": batch["name"], "day": batch["batch_day"],
+                        "case_type": batch["case_type"], "case_count": len(numbers)},
+                after={"deleted_cases": len(deleted)}, ip=user.get("ip", ""),
+            )
+        return {"deleted": True, "batch_id": batch["id"], "deleted_cases": deleted,
+                "skipped": skipped, "denied": denied}
 
     def restore(self, user, number):
         with self.db(write=True) as db:
@@ -954,14 +1003,37 @@ class Store:
                 if db.execute("SELECT 1 FROM cases WHERE case_no=?", (original,)).fetchone():
                     raise ApiError(409, f"原编号 {original} 已被新档案使用，无法恢复；请先把档案改回其他编号")
             target = original or number
+            # 若原子档案已被删除：优先归入同账号、同日期、同公司类型的当前活动子档案；
+            # 没有活动子档案时恢复原子档案，避免恢复后的档案落成无归属数据。
+            case_row = db.execute("SELECT batch_id FROM cases WHERE case_no=?", (number,)).fetchone()
+            batch_id = case_row["batch_id"] if case_row else None
+            if batch_id is not None:
+                batch = db.execute(
+                    """SELECT id,owner_id,batch_day,case_type,deleted_at
+                       FROM case_batches WHERE id=?""", (batch_id,),
+                ).fetchone()
+                if batch and batch["deleted_at"] is not None:
+                    active = db.execute(
+                        """SELECT id FROM case_batches
+                           WHERE owner_id=? AND batch_day=? AND case_type=?
+                             AND deleted_at IS NULL LIMIT 1""",
+                        (batch["owner_id"], batch["batch_day"], batch["case_type"]),
+                    ).fetchone()
+                    if active:
+                        batch_id = active["id"]
+                    else:
+                        db.execute("UPDATE case_batches SET deleted_at=NULL WHERE id=?", (batch["id"],))
+                        batch_id = batch["id"]
             # 改回原编号同样让父子表瞬时指不上：外键推迟到提交时统一校验。
             db.execute("PRAGMA defer_foreign_keys=ON")
             skip = {"cases", "audit_logs", "smarty_calls", "daily_case_counters", "sqlite_sequence"}
             linked = [row[0] for row in db.execute("SELECT name FROM sqlite_master WHERE type='table'")
                       if row[0] not in skip and not row[0].startswith("sqlite_")
                       and "case_no" in {column[1] for column in db.execute(f'PRAGMA table_info("{row[0]}")')}]
-            db.execute("UPDATE cases SET case_no=?, original_no=NULL, deleted_at=NULL WHERE case_no=?",
-                       (target, number))
+            db.execute(
+                """UPDATE cases SET case_no=?, original_no=NULL, deleted_at=NULL, batch_id=?
+                   WHERE case_no=?""", (target, batch_id, number),
+            )
             if target != number:
                 for table in linked:
                     db.execute(f'UPDATE "{table}" SET case_no=? WHERE case_no=?', (target, number))

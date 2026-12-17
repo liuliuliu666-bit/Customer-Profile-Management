@@ -22,7 +22,7 @@ PERMISSIONS = {
     "case.edit": "编辑档案字段和材料类型",
     "case.package": "生成和下载材料包",
     "case.job": "重跑、重试和取消识别任务",
-    "case.delete": "批量删除和恢复档案（回收站）",
+    "case.delete": "删除和恢复档案及子档案（回收站）",
     "config.smarty": "管理 Smarty 配置",
     "config.threshold": "调整识别和审核阈值",
     "user.manage": "审核和管理较低角色账号",

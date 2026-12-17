@@ -222,6 +222,18 @@ test("archive names are renamed with scoped PATCH requests", async () => {
   ]);
 });
 
+test("sub-archive deletion posts to the scoped delete endpoint", async () => {
+  const calls = [];
+  const api = createBondApi(async (path, options) => {
+    calls.push([path, options.method, options.headers.get("X-CSRF-Token")]);
+    return json({ deleted: true, batch_id: 7, deleted_cases: ["2026121701"], skipped: [], denied: [] });
+  });
+  const result = await api.deleteCaseBatch(7);
+  assert.equal(result.deleted, true);
+  assert.deepEqual(result.deleted_cases, ["2026121701"]);
+  assert.deepEqual(calls, [["/api/case-batches/7/delete", "POST", "node-test-csrf"]]);
+});
+
 test("progress sheet sends the explicitly selected child batches", async () => {
   const calls = [];
   const api = createBondApi(async (path, options) => {

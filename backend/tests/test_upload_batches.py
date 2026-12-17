@@ -163,6 +163,18 @@ class UploadBatchTest(TestCase):
             self.store.finalize(batch["token"], batch["cases"][0]["token"], self.user)
         self.assertIn("公司地址表", str(blocked.exception))
 
+    def test_delete_batch_rejects_active_upload_task(self):
+        batch = self.create()
+        archive_batch_id = batch["archive_batch_id"]
+        with self.assertRaises(ApiError) as blocked:
+            self.cases.delete_case_batch(self.user, archive_batch_id)
+        self.assertEqual(blocked.exception.status, 409)
+        self.assertIn("上传任务", str(blocked.exception))
+        self.store.delete(batch["token"], self.user)
+        result = self.cases.delete_case_batch(self.user, archive_batch_id)
+        self.assertTrue(result["deleted"])
+        self.assertEqual(result["deleted_cases"], [])
+
     def test_batch_upload_sets_custom_daily_archive_and_batch_names(self):
         from backend.app.storage import case_batches
         body = manifest(("Batch/One", "One"))

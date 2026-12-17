@@ -116,6 +116,25 @@ async function withBackend(options, check) {
   }
 }
 
+test("synthetic child batch delete hides the sub-archive and moves cases to recycle bin", async () => {
+  await withBackend({ recognition: "sync" }, async (asStaff, asAdmin) => {
+    const created = await (await asStaff("/api/cases", { case_type: "client", batch_name: "待删除子档案" },
+      [material()])).json();
+    const batchId = created.case.batch_id;
+    const denied = await asStaff.json("POST", `/api/case-batches/${batchId}/delete`);
+    assert.equal(denied.status, 403);
+    const deleted = await (await asAdmin.json("POST", `/api/case-batches/${batchId}/delete`)).json();
+    assert.equal(deleted.deleted, true);
+    assert.deepEqual(deleted.deleted_cases, [created.case.case_no]);
+    const batches = await (await asAdmin("/api/case-batches")).json();
+    assert.equal(batches.items.some(item => item.id === batchId), false);
+    const active = await (await asAdmin("/api/cases")).json();
+    assert.equal(active.items.some(item => item.case_no === created.case.case_no), false);
+    const trash = await (await asAdmin("/api/cases?deleted=1")).json();
+    assert.equal(trash.items.some(item => item.case_no === created.case.case_no), true);
+  });
+});
+
 test("synthetic create, queued recognition, append and previous-file deduplication", async () => {
   let clock = 0;
   await withBackend({ now: () => clock }, async (asStaff, asAdmin) => {

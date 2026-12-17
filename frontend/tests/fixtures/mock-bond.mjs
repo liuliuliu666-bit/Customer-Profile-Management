@@ -305,7 +305,7 @@ export function createMockBackend({ quickLogin = false, extraArchiveRows = 0, be
     const cleanType = ["own", "client"].includes(caseType) ? caseType : "";
     const cleanArchiveName = String(archiveName || "").trim().slice(0, 120);
     if (cleanArchiveName && cleanArchiveName !== day && !dayNames.has(day)) dayNames.set(day, cleanArchiveName);
-    const existing = batches.find(item => item.owner_id === owner
+    const existing = batches.find(item => !item.deleted_at && item.owner_id === owner
       && (item.case_type ?? "") === cleanType
       && new Date(item.created_at).toLocaleDateString("sv-SE", { timeZone: "Asia/Shanghai" }) === day);
     if (existing) return existing;
@@ -421,7 +421,7 @@ export function createMockBackend({ quickLogin = false, extraArchiveRows = 0, be
     if (!row) {
       const note = String(form.get("note") ?? "");
       const requestedBatch = Number(form.get("batch_id") || 0);
-      let batch = requestedBatch ? batches.find(item => item.id === requestedBatch
+      let batch = requestedBatch ? batches.find(item => !item.deleted_at && item.id === requestedBatch
         && (canViewAll(user) || item.owner_id === user.id)) : null;
       if (requestedBatch && !batch) return respond(404, { detail: "批次档案不存在" });
       if (batch?.case_type && batch.case_type !== requestedType) {
@@ -569,6 +569,23 @@ export function createMockBackend({ quickLogin = false, extraArchiveRows = 0, be
       }
       return respond(200, { job });
     }
+    const batchDeleteMatch = url.pathname.match(/^\/api\/case-batches\/(\d+)\/delete$/);
+    if (batchDeleteMatch && request.method === "POST") {
+      if (!canViewAll(user)) return respond(403, { detail: "没有删除子档案的权限" });
+      const batch = batches.find(item => !item.deleted_at && item.id === Number(batchDeleteMatch[1])
+        && (canViewAll(user) || item.owner_id === user.id));
+      if (!batch) return respond(404, { detail: "批次档案不存在" });
+      const deleted_cases = [];
+      const stamp = now();
+      for (const row of archives) {
+        if (row.batch_id === batch.id && !row.deleted_at) {
+          row.deleted_at = stamp;
+          deleted_cases.push(row.case_no);
+        }
+      }
+      batch.deleted_at = stamp;
+      return respond(200, { deleted: true, batch_id: batch.id, deleted_cases, skipped: [], denied: [] });
+    }
     const batchRouteMatch = url.pathname.match(/^\/api\/case-batches(?:\/(\d+)|\/day\/(\d{4}-\d{2}-\d{2}))?$/);
     if (batchRouteMatch && ["GET", "PATCH"].includes(request.method)) {
       let payload = {};
@@ -581,8 +598,8 @@ export function createMockBackend({ quickLogin = false, extraArchiveRows = 0, be
         try { payload = JSON.parse(raw || "{}"); } catch { return respond(400, { detail: "请求格式不正确" }); }
       }
       if (jobs.size) for (const row of archives) if (jobs.has(row.case_no)) refreshJobs(row);
-      const visible = archives.filter(row => canViewAll(user) || row.owner_id === user.id);
-      const visibleBatches = batches.filter(batch => canViewAll(user) || batch.owner_id === user.id);
+      const visible = archives.filter(row => !row.deleted_at && (canViewAll(user) || row.owner_id === user.id));
+      const visibleBatches = batches.filter(batch => !batch.deleted_at && (canViewAll(user) || batch.owner_id === user.id));
       const summary = batch => {
         const rows = visible.filter(row => row.batch_id === batch.id);
         const day = new Date(batch.created_at).toLocaleDateString("sv-SE", { timeZone: "Asia/Shanghai" });
@@ -641,8 +658,10 @@ export function createMockBackend({ quickLogin = false, extraArchiveRows = 0, be
     }
     if (url.pathname === "/api/cases" && request.method === "GET") {
       for (const row of archives) if (jobs.has(row.case_no)) refreshJobs(row);
-      const visible = archives.filter(row => canViewAll(user) || row.owner_id === user.id);
       const params = url.searchParams;
+      const trash = params.get("deleted") === "1";
+      const visible = archives.filter(row => (canViewAll(user) || row.owner_id === user.id)
+        && (trash ? Boolean(row.deleted_at) : !row.deleted_at));
       const batchFilter = params.get("batch_id");
       const matches = (field, value) => field.toLowerCase().includes((value || "").trim().toLowerCase());
       const scoped = visible.filter(row =>

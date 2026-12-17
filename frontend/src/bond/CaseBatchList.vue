@@ -13,6 +13,7 @@ const loading = ref(false);
 const error = ref("");
 const canCreate = computed(() => can(session.state.user, "case.create"));
 const canEdit = computed(() => can(session.state.user, "case.edit"));
+const canDelete = computed(() => can(session.state.user, "case.delete"));
 const daySummary = computed(() => data.value?.days.find(item => item.day === day.value) ?? null);
 const archiveName = computed(() => daySummary.value?.name || day.value);
 const dayRenameOpen = ref(false);
@@ -24,6 +25,10 @@ const batchRenameTarget = ref<CaseBatchSummary | null>(null);
 const batchRenameName = ref("");
 const batchRenameSaving = ref(false);
 const batchRenameError = ref("");
+const batchDeleteOpen = ref(false);
+const batchDeleteTarget = ref<CaseBatchSummary | null>(null);
+const batchDeleteSaving = ref(false);
+const batchDeleteError = ref("");
 let active: AbortController | null = null;
 
 const stats = computed(() => {
@@ -105,6 +110,36 @@ async function saveBatchRename() {
   }
 }
 
+function openBatchDelete(row: CaseBatchSummary) {
+  batchDeleteTarget.value = row;
+  batchDeleteError.value = "";
+  batchDeleteOpen.value = true;
+}
+
+function clearBatchDelete() {
+  batchDeleteTarget.value = null;
+  batchDeleteError.value = "";
+}
+
+async function confirmBatchDelete() {
+  const target = batchDeleteTarget.value;
+  if (!target || batchDeleteSaving.value) return;
+  batchDeleteSaving.value = true;
+  batchDeleteError.value = "";
+  try {
+    const result = await api.deleteCaseBatch(target.id);
+    batchDeleteOpen.value = false;
+    ElMessage.success(result.deleted_cases.length
+      ? `子档案已删除，${result.deleted_cases.length} 个公司档案已移入回收站`
+      : "子档案已删除");
+    await load();
+  } catch (failure) {
+    batchDeleteError.value = failure instanceof Error ? failure.message : "无法删除子档案";
+  } finally {
+    batchDeleteSaving.value = false;
+  }
+}
+
 watch(day, load, { immediate: true });
 onBeforeUnmount(() => active?.abort());
 </script>
@@ -167,10 +202,11 @@ onBeforeUnmount(() => active?.abort());
         <el-table-column prop="needs_review" label="待复核" width="92" />
         <el-table-column prop="recognized" label="已识别" width="92" />
         <el-table-column prop="issue_cases" label="有问题" width="92" />
-        <el-table-column label="操作" width="190" fixed="right">
+        <el-table-column label="操作" width="240" fixed="right">
           <template #default="{ row }">
             <div class="archive-row-actions">
               <el-button v-if="canEdit" link type="primary" @click="openBatchRename(row)">重命名</el-button>
+              <el-button v-if="canDelete" link type="danger" @click="openBatchDelete(row)">删除</el-button>
               <router-link class="archive-detail-link" :to="batchPath(row)">进入子档案</router-link>
             </div>
           </template>
@@ -189,6 +225,23 @@ onBeforeUnmount(() => active?.abort());
       <template #footer>
         <el-button :disabled="dayRenameSaving" @click="dayRenameOpen = false">取消</el-button>
         <el-button type="primary" :loading="dayRenameSaving" @click="saveDayRename">保存名称</el-button>
+      </template>
+    </el-dialog>
+
+    <el-dialog v-model="batchDeleteOpen" title="删除子档案" width="min(480px, 92vw)" @closed="clearBatchDelete">
+      <p v-if="batchDeleteTarget">
+        <template v-if="batchDeleteTarget.total_cases > 0">
+          将删除子档案「{{ batchDeleteTarget.name }}」，其下 {{ batchDeleteTarget.total_cases }} 个公司档案会同时移入回收站，原件保留；
+          原编号未被占用时，可从回收站恢复并重新归入同类型子档案。
+        </template>
+        <template v-else>
+          该子档案下没有有效公司档案，删除后不再显示在当天大档案中。
+        </template>
+      </p>
+      <el-alert v-if="batchDeleteError" :title="batchDeleteError" type="error" :closable="false" show-icon />
+      <template #footer>
+        <el-button :disabled="batchDeleteSaving" @click="batchDeleteOpen = false">取消</el-button>
+        <el-button type="danger" :loading="batchDeleteSaving" @click="confirmBatchDelete">确认删除</el-button>
       </template>
     </el-dialog>
 

@@ -97,6 +97,10 @@ test("daily archives and date batches expose custom name forms and rename contro
   assert.match(batchList, /自定义日期批次名称/);
   assert.match(batchList, /caseBatchTypeLabel/);
   assert.match(batchList, /row\.case_type/);
+  assert.match(batchList, /canDelete/);
+  assert.match(batchList, /api\.deleteCaseBatch/);
+  assert.match(batchList, /确认删除/);
+  assert.match(batchList, /移入回收站/);
   assert.match(singleForm, /首次日期大档案名称/);
   assert.match(singleForm, /首次日期批次名称/);
   assert.match(singleForm, /客户公司与自有公司分别归入不同子档案/);
