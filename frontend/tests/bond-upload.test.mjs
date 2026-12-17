@@ -4,7 +4,7 @@ import { once } from "node:events";
 import { createBondApi } from "../src/bond/contract.ts";
 import { selectRecognitionJob, validCaseNumber } from "../src/bond/case-upload.ts";
 import { supportsMaterial } from "../src/bond/material-selection.ts";
-import { createMockBackend, staff, admin, password } from "./fixtures/mock-bond.mjs";
+import { createMockBackend, staff, admin, superadmin, password } from "./fixtures/mock-bond.mjs";
 
 function material(name = "formation.txt", value = "Company legal name: SYNTHETIC COMPANY LLC") {
   return new File([value], name, { type: "text/plain" });
@@ -74,6 +74,19 @@ test("append uses a safe case path and role and shares 401 and backend errors", 
   assert.equal(harness.expired, 1);
 });
 
+test("synthetic superadmin signs in and sees archives across owners", async () => {
+  await withBackend({}, async (_staff, _admin, asSuperadmin) => {
+    const me = await (await asSuperadmin("/api/auth/me")).json();
+    assert.equal(me.user.username, "superadmin");
+    assert.equal(me.user.role, "superadmin");
+    const cases = await (await asSuperadmin("/api/cases")).json();
+    assert.deepEqual(new Set(cases.items.map(item => item.case_no)), new Set(["K9001", "Z9002"]));
+    const batches = await (await asSuperadmin("/api/case-batches")).json();
+    assert.deepEqual(new Set(batches.items.map(item => item.id)), new Set([1, 2]));
+    assert.equal((await asSuperadmin("/api/cases/K9001")).status, 200);
+  });
+});
+
 async function withBackend(options, check) {
   const server = createMockBackend(options);
   server.listen(0, "127.0.0.1");
@@ -97,7 +110,7 @@ async function withBackend(options, check) {
     return send;
   }
   try {
-    await check(await signIn(staff), await signIn(admin));
+    await check(await signIn(staff), await signIn(admin), await signIn(superadmin));
   } finally {
     await new Promise(resolve => { server.close(resolve); server.closeAllConnections(); });
   }

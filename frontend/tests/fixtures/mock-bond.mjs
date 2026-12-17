@@ -7,7 +7,11 @@ import { mockSortingRoutes } from "./mock-sorting.mjs";
 
 export const admin = { id: 2, username: "admin", display_name: "体验管理员", role: "admin" };
 export const staff = { id: 1, username: "example_staff", display_name: "体验用户", role: "user" };
+export const superadmin = { id: 3, username: "superadmin", display_name: "体验超级管理员", role: "superadmin" };
 export const password = "12345678";
+const mockAccounts = [staff, admin, superadmin];
+const accountById = id => mockAccounts.find(item => item.id === id);
+const canViewAll = user => user?.role === "admin" || user?.role === "superadmin";
 
 const cases = [
   { case_no: "K9001", company_name: "EXAMPLE WEST LLC", owner_id: 1, status: "needs_review", company_state: "CA",
@@ -134,7 +138,7 @@ export function createMockBackend({ quickLogin = false, extraArchiveRows = 0, be
   }
 
   function canView(row, user) {
-    return row && (user.role === "admin" || row.owner_id === user.id);
+    return row && (canViewAll(user) || row.owner_id === user.id);
   }
 
   function finishRecognition(row, task = {}) {
@@ -251,7 +255,7 @@ export function createMockBackend({ quickLogin = false, extraArchiveRows = 0, be
 
   function caseDetail(row) {
     const stored = documents.get(row.case_no) ?? [];
-    const caseData = { ...row, owner_name: row.owner_id === staff.id ? staff.display_name : admin.display_name,
+    const caseData = { ...row, owner_name: accountById(row.owner_id)?.display_name ?? admin.display_name,
       created_at: row.created_at || row.updated_at, ...(row.status === "archived" ? { archived_at: row.updated_at } : {}) };
     if (row.case_no === "Z9002" && !uploadedCases.has(row.case_no)) {
       return withManualReview({ case: caseData, documents: [], fields: [], validations: [], summary: {}, meta: {} });
@@ -310,7 +314,7 @@ export function createMockBackend({ quickLogin = false, extraArchiveRows = 0, be
     let caseNo = number;
     while (!caseNo || (!number && archives.some(item => item.case_no === caseNo))) caseNo = "BOND-DEMO-" + nextArchive++;
     const batch = batches.find(item => item.id === batchId) ?? null;
-    const row = { case_no: caseNo, owner_id: owner, owner_username: owner === staff.id ? staff.username : admin.username,
+    const row = { case_no: caseNo, owner_id: owner, owner_username: accountById(owner)?.username ?? admin.username,
       note, created_at: timestamp, updated_at: timestamp, case_type: caseType, status: "draft", company_name: "", person: "",
       batch_id: batch?.id ?? null, batch_name: batch?.name ?? null };
     archives.unshift(row);
@@ -411,7 +415,7 @@ export function createMockBackend({ quickLogin = false, extraArchiveRows = 0, be
       const note = String(form.get("note") ?? "");
       const requestedBatch = Number(form.get("batch_id") || 0);
       let batch = requestedBatch ? batches.find(item => item.id === requestedBatch
-        && (user.role === "admin" || item.owner_id === user.id)) : null;
+        && (canViewAll(user) || item.owner_id === user.id)) : null;
       if (requestedBatch && !batch) return respond(404, { detail: "批次档案不存在" });
       if (!batch) batch = createCaseBatch(user.id, String(form.get("batch_name") ?? ""), note,
         String(form.get("archive_name") ?? ""));
@@ -445,7 +449,7 @@ export function createMockBackend({ quickLogin = false, extraArchiveRows = 0, be
         if (input.length > 2048) return respond(413, { detail: "请求过大" });
       }
       const payload = JSON.parse(input);
-      const user = [staff, admin].find(item => item.username === payload.username);
+      const user = mockAccounts.find(item => item.username === payload.username);
       if (!user || payload.password !== password) return respond(401, { detail: "用户名或密码错误" });
       const csrf = request.headers.cookie?.split(";").map(value => value.trim())
         .find(value => value.startsWith(csrfName + "="))?.slice(csrfName.length + 1);
@@ -567,12 +571,12 @@ export function createMockBackend({ quickLogin = false, extraArchiveRows = 0, be
         try { payload = JSON.parse(raw || "{}"); } catch { return respond(400, { detail: "请求格式不正确" }); }
       }
       if (jobs.size) for (const row of archives) if (jobs.has(row.case_no)) refreshJobs(row);
-      const visible = archives.filter(row => user.role === "admin" || row.owner_id === user.id);
-      const visibleBatches = batches.filter(batch => user.role === "admin" || batch.owner_id === user.id);
+      const visible = archives.filter(row => canViewAll(user) || row.owner_id === user.id);
+      const visibleBatches = batches.filter(batch => canViewAll(user) || batch.owner_id === user.id);
       const summary = batch => {
         const rows = visible.filter(row => row.batch_id === batch.id);
         const day = new Date(batch.created_at).toLocaleDateString("sv-SE", { timeZone: "Asia/Shanghai" });
-        return { ...batch, day, owner_username: batch.owner_id === staff.id ? staff.username : admin.username,
+        return { ...batch, day, owner_username: accountById(batch.owner_id)?.username ?? admin.username,
           total_cases: rows.length, needs_review: rows.filter(row => row.status === "needs_review").length,
           recognized: rows.filter(row => row.status === "recognized").length,
           draft: rows.filter(row => row.status === "draft").length,
@@ -627,13 +631,13 @@ export function createMockBackend({ quickLogin = false, extraArchiveRows = 0, be
     }
     if (url.pathname === "/api/cases" && request.method === "GET") {
       for (const row of archives) if (jobs.has(row.case_no)) refreshJobs(row);
-      const visible = archives.filter(row => user.role === "admin" || row.owner_id === user.id);
+      const visible = archives.filter(row => canViewAll(user) || row.owner_id === user.id);
       const params = url.searchParams;
       const batchFilter = params.get("batch_id");
       const matches = (field, value) => field.toLowerCase().includes((value || "").trim().toLowerCase());
       const scoped = visible.filter(row =>
         matches(row.case_no, params.get("case_no")) && matches(row.company_name, params.get("company")) &&
-        matches(row.person, params.get("person")) && (user.role !== "admin" || matches(row.owner_username, params.get("owner"))) &&
+        matches(row.person, params.get("person")) && (!canViewAll(user) || matches(row.owner_username, params.get("owner"))) &&
         (!params.get("case_type") || row.case_type === params.get("case_type")) && (params.get("has_errors") !== "1" || row.error_count) &&
         (!params.get("company_state") || row.company_state === params.get("company_state")) &&
         (!params.get("status") || row.status === params.get("status")) &&
@@ -651,7 +655,7 @@ export function createMockBackend({ quickLogin = false, extraArchiveRows = 0, be
     const detail = url.pathname.match(/^\/api\/cases\/([^/]+)$/);
     if (detail && request.method === "GET") {
       const number = decodeURIComponent(detail[1]);
-      const row = archives.find(item => item.case_no === number && (user.role === "admin" || item.owner_id === user.id));
+      const row = archives.find(item => item.case_no === number && (canViewAll(user) || item.owner_id === user.id));
       if (!row) return respond(404, { detail: "档案不存在" });
       refreshJobs(row);
       return respond(200, caseDetail(row));
