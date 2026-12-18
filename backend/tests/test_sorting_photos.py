@@ -73,6 +73,13 @@ class PortraitAssessmentTest(TestCase):
         self.assertFalse(identity["is_portrait"])
         self.assertEqual(identity["reason"], "identity_signals")
 
+    def test_person_photo_detection_uses_imported_cv2_on_haar_fallback(self):
+        import numpy as np
+        with patch.object(sorting_photos, "image_for_face", return_value=np.zeros((20, 20, 3), dtype=np.uint8)), \
+                patch.object(sorting_photos, "_model_directory", return_value=None), \
+                patch.object(sorting_photos, "_haar_dominant_faces", return_value=[(1, 1, 4, 4)]):
+            self.assertTrue(sorting_photos.has_person_photo(Path("portrait.png")))
+
     def test_only_one_dominant_face_counts(self):
         import numpy as np
         image = np.zeros((100, 100, 3), dtype=np.uint8)

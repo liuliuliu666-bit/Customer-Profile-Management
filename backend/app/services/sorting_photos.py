@@ -131,7 +131,7 @@ def has_person_photo(path, model_dir=None):
         import cv2
         image = image_for_face(path)
         directory = _model_directory(model_dir)
-        faces = _yunet_dominant_faces(cv, image, directory) if directory else _haar_dominant_faces(cv, image)
+        faces = _yunet_dominant_faces(cv2, image, directory) if directory else _haar_dominant_faces(cv2, image)
         # 多张明显人脸的照片可能是合照，不直接作为法人单人人像自动归档。
         return len(faces) == 1
     except Exception:
