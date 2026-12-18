@@ -74,16 +74,37 @@ def _yunet_dominant_faces(cv, image, directory):
     return best
 
 
+def _prefer_single_eye_verified_face(faces, eye_counts):
+    """同一朝向多个人脸框时，只保留唯一有眼部证据的主脸；真合照仍返回多个。"""
+    if len(faces) <= 1:
+        return faces
+    verified = [face for face, count in zip(faces, eye_counts) if count >= 1]
+    return verified if len(verified) == 1 else faces
+
+
+def _face_eye_count(gray, face, eyes):
+    x, y, width, height = (int(round(value)) for value in face)
+    crop = gray[max(0, y):max(0, y + int(height * .62)), max(0, x):max(0, x + width)]
+    if crop.size == 0:
+        return 0
+    minimum = max(12, int(width * .08))
+    return len(eyes.detectMultiScale(crop, scaleFactor=1.08, minNeighbors=4, minSize=(minimum, minimum)))
+
+
 def _haar_dominant_faces(cv, image):
     gray = cv.cvtColor(image, cv.COLOR_RGB2GRAY)
     classifier = cv.CascadeClassifier(str(Path(cv.data.haarcascades) / "haarcascade_frontalface_default.xml"))
     if classifier.empty():
         return []
+    eyes = cv.CascadeClassifier(str(Path(cv.data.haarcascades) / "haarcascade_eye.xml"))
     best = []
     for rotation in range(4):
         rotated = cv.equalizeHist(_rotate_image(gray, rotation))
         faces = classifier.detectMultiScale(rotated, scaleFactor=1.08, minNeighbors=5, minSize=(32, 32))
         dominant = _dominant_faces(rotated, faces)
+        if len(dominant) > 1 and not eyes.empty():
+            counts = [_face_eye_count(rotated, face, eyes) for face in dominant]
+            dominant = _prefer_single_eye_verified_face(dominant, counts)
         if dominant and (not best or max(item[2] * item[3] for item in dominant) >
                          max(item[2] * item[3] for item in best)):
             best = dominant

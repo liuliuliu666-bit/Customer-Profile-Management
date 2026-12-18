@@ -80,6 +80,13 @@ class PortraitAssessmentTest(TestCase):
                 patch.object(sorting_photos, "_haar_dominant_faces", return_value=[(1, 1, 4, 4)]):
             self.assertTrue(sorting_photos.has_person_photo(Path("portrait.png")))
 
+    def test_one_eye_verified_face_resolves_haar_false_positive_but_keeps_group(self):
+        faces = [(1, 1, 40, 40), (60, 60, 40, 40)]
+        self.assertEqual(sorting_photos._prefer_single_eye_verified_face(faces, [0, 2]), [faces[1]])
+        self.assertEqual(sorting_photos._prefer_single_eye_verified_face(faces, [2, 0]), [faces[0]])
+        self.assertEqual(sorting_photos._prefer_single_eye_verified_face(faces, [2, 2]), faces)
+        self.assertEqual(sorting_photos._prefer_single_eye_verified_face(faces, [0, 0]), faces)
+
     def test_only_one_dominant_face_counts(self):
         import numpy as np
         image = np.zeros((100, 100, 3), dtype=np.uint8)
