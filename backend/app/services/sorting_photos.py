@@ -74,6 +74,26 @@ def _yunet_dominant_faces(cv, image, directory):
     return best
 
 
+def _face_iou(left, right):
+    ax, ay, aw, ah = left
+    bx, by, bw, bh = right
+    x1, y1 = max(ax, bx), max(ay, by)
+    x2, y2 = min(ax + aw, bx + bw), min(ay + ah, by + bh)
+    overlap = max(0, x2 - x1) * max(0, y2 - y1)
+    union = aw * ah + bw * bh - overlap
+    return overlap / union if overlap and union else 0.0
+
+
+def _merge_overlapping_faces(faces, threshold=.35):
+    """合并同一张脸在相邻尺度产生的重复框，保留面积更大的框。"""
+    kept = []
+    for face in sorted(faces, key=lambda item: item[2] * item[3], reverse=True):
+        if any(_face_iou(face, other) >= threshold for other in kept):
+            continue
+        kept.append(face)
+    return kept
+
+
 def _prefer_single_eye_verified_face(faces, eye_counts):
     """同一朝向多个人脸框时，只保留唯一有眼部证据的主脸；真合照仍返回多个。"""
     if len(faces) <= 1:
@@ -103,16 +123,24 @@ def _haar_dominant_faces(cv, image):
         return []
     eyes = cv.CascadeClassifier(str(Path(cv.data.haarcascades) / "haarcascade_eye.xml"))
     best = []
+    best_score = None
     for rotation in range(4):
         rotated = cv.equalizeHist(_rotate_image(gray, rotation))
         faces = _detect_haar_faces(classifier, rotated)
-        dominant = _dominant_faces(rotated, faces)
-        if len(dominant) > 1 and not eyes.empty():
-            counts = [_face_eye_count(rotated, face, eyes) for face in dominant]
-            dominant = _prefer_single_eye_verified_face(dominant, counts)
-        if dominant and (not best or max(item[2] * item[3] for item in dominant) >
-                         max(item[2] * item[3] for item in best)):
-            best = dominant
+        dominant = _merge_overlapping_faces(_dominant_faces(rotated, faces))
+        if not dominant:
+            continue
+        counts = ([_face_eye_count(rotated, face, eyes) for face in dominant]
+                  if not eyes.empty() else [0] * len(dominant))
+        selected = _prefer_single_eye_verified_face(dominant, counts)
+        area = max(item[2] * item[3] for item in selected)
+        if len(selected) == 1:
+            index = dominant.index(selected[0])
+            score = (1, min(counts[index], 2), area, -rotation)
+        else:
+            score = (0, sum(1 for count in counts if count), area, -rotation)
+        if best_score is None or score > best_score:
+            best, best_score = selected, score
     return best
 
 

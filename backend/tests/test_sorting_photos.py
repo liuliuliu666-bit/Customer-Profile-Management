@@ -93,6 +93,13 @@ class PortraitAssessmentTest(TestCase):
                 patch.object(sorting_photos, "_haar_dominant_faces", return_value=[(1, 1, 4, 4)]):
             self.assertTrue(sorting_photos.has_person_photo(Path("portrait.png")))
 
+    def test_overlapping_same_face_boxes_are_merged_before_group_check(self):
+        faces = [(10, 10, 100, 100), (18, 12, 102, 104), (320, 200, 100, 100)]
+        merged = sorting_photos._merge_overlapping_faces(faces)
+        self.assertEqual(len(merged), 2)
+        self.assertIn((18, 12, 102, 104), merged)
+        self.assertNotIn((10, 10, 100, 100), merged)
+
     def test_one_eye_verified_face_resolves_haar_false_positive_but_keeps_group(self):
         faces = [(1, 1, 40, 40), (60, 60, 40, 40)]
         self.assertEqual(sorting_photos._prefer_single_eye_verified_face(faces, [0, 2]), [faces[1]])
