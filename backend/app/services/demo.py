@@ -439,9 +439,9 @@ def classify_and_extract(rows, name):
 
 
 def scan(source, classifier=None):
-    from rapidocr_onnxruntime import RapidOCR
+    from backend.app.services.ocr_runtime import create_ocr
 
-    ocr = RapidOCR(intra_op_num_threads=2, inter_op_num_threads=2)
+    ocr = create_ocr(intra_op_num_threads=2, inter_op_num_threads=2)
     documents = []
     paths = sorted(path for path in source.rglob("*") if path.is_file() and
                    not path.is_symlink() and path.resolve().is_relative_to(source) and

@@ -209,8 +209,8 @@ def build_release(args):
                 "packages": {
                     name: package_version(name)
                     for name in (
-                        "PyMuPDF", "Pillow", "numpy", "rapidocr-onnxruntime",
-                        "onnxruntime", "zxing-cpp", "opencv-python", "playwright",
+                        "PyMuPDF", "Pillow", "numpy", "rapidocr",
+                        "onnxruntime", "zxing-cpp", "opencv-python-headless", "playwright",
                     )
                 },
             },

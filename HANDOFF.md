@@ -3,7 +3,7 @@
 > 负责人离职完整交接见 [`docs/PROJECT-HANDOFF-20261201.md`](docs/PROJECT-HANDOFF-20261201.md)。接手先阅读该文件和未提交 WIP 快照。
 > 新 GPT 会话直接按 [`docs/AI-SESSION-HANDOFF.md`](docs/AI-SESSION-HANDOFF.md) 开场。
 
-## 2026-12-18 GLM-5.3-Flash 视觉补读接入
+## 2026-12-18 GLM-5.3-Flash 与 PP-OCRv6 识别增强
 
 - 泛化 OpenAI 兼容视觉配置：新增 `BOND_VISION_*`，保留 `BOND_SORT_QWEN_*` 兼容；支持
   Cephalon `/user-center/v1` 基地址自动补 `/chat/completions`，并在白名单中允许 `cephalon.cloud`。
@@ -13,6 +13,9 @@
   `company.filing_date` 和公司地址；支持 `BOND_VISION_VERIFY_FIELDS` 显式交叉核验。高置信本地值与模型
   不一致时保留本地值、记录未采纳候选并增加复核提醒；模型缓存按端点+模型隔离，裁图提高到最高
   3 倍渲染和 JPEG 85。
+- 本地 OCR 升级到 `rapidocr==3.10.1`（内置 PP-OCRv6 small ONNX 模型），通过统一适配器保持旧
+  `(hits, elapsed)` 协议；旧环境缺少新版包时回退 `rapidocr-onnxruntime` / PP-OCRv4，
+  `BOND_OCR_ENGINE=rapidocr3|legacy` 可强制选择。requirements 改用 headless OpenCV 避免依赖冲突。
 - RapidOCR 前增加保持几何的预处理：小图在像素预算内最高放大 3 倍、低对比度 CLAHE+亮度归一化、
   模糊图轻度锐化；空白图跳过，增强后无文本时回退原图，证据归一化坐标不变。
 - 回归覆盖通用配置与旧 Qwen 兼容、GLM 本地字段提示、千分比坐标归一化、公司字段补读和冲突保护；

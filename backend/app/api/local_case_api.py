@@ -39,6 +39,7 @@ from backend.app.permissions import has_permission, require_permission, require_
 from backend.app.services import address_evidence
 from backend.app.services import image_reading
 from backend.app.services import role_policy
+from backend.app.services.ocr_runtime import create_ocr
 from backend.app.storage import address_reviews, case_batches, local_case_store as cases, smarty_batches
 from backend.app.storage import case_packages
 from backend.app.storage.sorting_store import SortingStore
@@ -1034,10 +1035,9 @@ def main():
         workers, threads = worker_settings()
 
         def make_ocr():
-            # 延迟导入：本机 OCR 原生扩展偶发 DLL 故障时仍可启动查看既有档案，
+            # 延迟初始化：本机 OCR 原生扩展偶发 DLL 故障时仍可启动查看既有档案，
             # 新上传会以 file_ocr_failed 呈现，恢复依赖后重启即可。
-            from rapidocr_onnxruntime import RapidOCR
-            return RapidOCR(intra_op_num_threads=threads, inter_op_num_threads=threads)
+            return create_ocr(intra_op_num_threads=threads, inter_op_num_threads=threads)
 
         try:
             ocr = make_ocr()
@@ -1076,7 +1076,7 @@ def main():
                 print("视觉模型配置不可用，继续使用本机规则。", file=sys.stderr)
             address_evidence.configure_vision(vision)
             server.sorting = SortingStore(
-                store, lambda: RapidOCR(intra_op_num_threads=2, inter_op_num_threads=2),
+                store, lambda: create_ocr(intra_op_num_threads=2, inter_op_num_threads=2),
                 SortingVision(root / "sorting", vision) if vision else None)
             if os.environ.get("BOND_LOCAL_AGENT_ENABLED") == "1":
                 try:

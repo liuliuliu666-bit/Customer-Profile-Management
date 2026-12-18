@@ -8,7 +8,7 @@ from unittest.mock import patch
 import random
 
 from PIL import Image
-from rapidocr_onnxruntime import RapidOCR
+from backend.app.services.ocr_runtime import create_ocr
 import zxingcpp
 
 from backend.app.storage.local_case_store import Store
@@ -71,7 +71,7 @@ class SortingExceptionHoldout(TestCase):
             cases = Store(Path(directory))
             cases.add_account("synthetic-owner", "synthetic-password")
             actor, _ = cases.login("synthetic-owner", "synthetic-password")
-            store = SortingStore(cases, lambda: RapidOCR(intra_op_num_threads=2, inter_op_num_threads=2))
+            store = SortingStore(cases, lambda: create_ocr(intra_op_num_threads=2, inter_op_num_threads=2))
             self.addCleanup(store.worker.shutdown)
             files, expected = {}, {}
             for index, (key, group, ext, data) in enumerate(fixtures):

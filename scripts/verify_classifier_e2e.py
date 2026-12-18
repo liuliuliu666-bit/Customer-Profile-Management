@@ -14,8 +14,8 @@ from backend.app.services import sheet_image_classifier
 
 
 def make_ocr():
-    from rapidocr_onnxruntime import RapidOCR
-    return RapidOCR(intra_op_num_threads=2, inter_op_num_threads=2)
+    from backend.app.services.ocr_runtime import create_ocr
+    return create_ocr(intra_op_num_threads=2, inter_op_num_threads=2)
 
 # 预期：2026121001 是错位档案（街景列放 Smarty、查重列放街景照片），
 # 分类器应如实识别截图真实内容，与列名矛盾即为判定正确。

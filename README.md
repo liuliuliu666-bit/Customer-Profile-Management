@@ -123,7 +123,7 @@ git diff --check
 - 2026-12-04 的最终 5183 受控部署、真实页面验收、备份和回滚制品见
   [5183 部署报告](docs/DEPLOYMENT-5183-20261204.md)。
 - SQLite、原件及证据需要成套备份。生产数据目录默认示例为 `/srv/bond-data`，由 API 和 Worker 共用。恢复时核验完整性、数据库和原件摘要，保留相对路径。参考 [存储与恢复手册](docs/deployment-storage-handoff.md)。
-- 按需要使用 [配置模板](config-examples/) 配置 Smarty 和 Qwen，在有效授权下启用相应外部服务。本地 OCR 在本机运行，地址外站及可选视觉补读按配置连接外部服务。真实库、原件、密钥和浏览器资料留在授权环境。
+- 按需要使用 [配置模板](config-examples/) 配置 Smarty 和 GLM/Qwen 视觉服务，在有效授权下启用相应外部服务。本地 OCR 在本机运行，地址外站及可选视觉补读按配置连接外部服务。真实库、原件、密钥和浏览器资料留在授权环境。
 - 地址 Worker 状态可看 `GET /api/address-evidence/health`。匿名调用需要会话的接口返回 401 属于正常鉴权；403 需核对用户权限或配置的 Origin；507 先查存储余量。Chrome 调试端口仅用于回环或受控转发。
 
 ## 常用 API

@@ -5,7 +5,7 @@ from backend.tests.tempdir import temporary_directory
 from unittest import TestCase
 from unittest.mock import patch
 
-from rapidocr_onnxruntime import RapidOCR
+from backend.app.services.ocr_runtime import create_ocr
 
 from backend.app.agents.recognition import Candidate, Evidence, Finding, ReviewAgents
 from backend.app.storage import local_case_store as cases
@@ -561,7 +561,7 @@ class PassportMrzLayoutTest(TestCase):
 class LocalRecognitionTest(TestCase):
     @classmethod
     def setUpClass(cls):
-        cls.ocr = RapidOCR(intra_op_num_threads=2, inter_op_num_threads=2)
+        cls.ocr = create_ocr(intra_op_num_threads=2, inter_op_num_threads=2)
 
     def setUp(self):
         directory = self.enter_temp_directory()

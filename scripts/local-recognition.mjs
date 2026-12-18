@@ -51,7 +51,7 @@ const visionKeys = [
   "BOND_SORT_QWEN_ENDPOINT", "BOND_SORT_QWEN_EXTRA_HOSTS", "BOND_SORT_QWEN_TIMEOUT",
   "BOND_SORT_QWEN_MAX_PAGES", "BOND_SORT_QWEN_MAX_TOKENS",
   "BOND_LOCAL_AGENT_ENABLED", "BOND_LOCAL_AGENT_MAX_CALLS", "BOND_LOCAL_AGENT_TIMEOUT",
-  "BOND_LOCAL_AGENT_VERIFY_FIELDS",
+  "BOND_LOCAL_AGENT_VERIFY_FIELDS", "BOND_OCR_ENGINE",
 ];
 for (const key of visionKeys) {
   if (!acceptance && backendEnv[key] === undefined && localEnv[key] !== undefined) {
