@@ -42,8 +42,12 @@ _AAMVA_SIGNAL = re.compile(r"^(?:[12](?=[A-Z])|3[ .:]?DOB|4[ .]?[Aab](?=[A-Z])|4
 STATE_ID_HINT = re.compile(r"护照|驾照|驾驶证|证件|passport|driver.?licen|identification|cdl", re.I)
 SIDE_BACK_HINT = re.compile(r"反面|背面|封底|(?:^|[\s_.-])back(?:[\s_.-]|$)", re.I)
 SIDE_FRONT_HINT = re.compile(r"正面|(?:^|[\s_.-])(?:front|driver)(?:[\s_.-]|$)|_01(?:\D|$)", re.I)
-PASSPORT_FILENAME = re.compile(r"护照|passport", re.I)
-PASSPORT_MRZ = re.compile(r"P<USA[A-Z<]{39}|[A-Z0-9<]{10}USA\d{7}[MFX<]\d{7}[A-Z0-9<]{16}")
+PASSPORT_FILENAME = re.compile(r"护照|passport|passeport|pasaporte", re.I)
+PASSPORT_MRZ = re.compile(r"P<[A-Z]{3}[A-Z<]{39}|[A-Z0-9<]{10}[A-Z]{3}\d{7}[MFX<]\d{7}[A-Z0-9<]{16}")
+PASSPORT_SUPPORT = re.compile(
+    r"SIGNATURE\s*OF\s*BEARER|UNITED\s*STATES\s*OF\s*A(?:M|W)ERICA|"
+    r"\b(?:SURNAME|GIVEN\s*NAMES?|DATE\s*OF\s*(?:BIRTH|ISSUE|EXPIR(?:Y|ATION))|PASSPORT\s*NO)\b",
+    re.I)
 BACK_STRONG = re.compile(r"\b(?:RESTRICTIONS?|ENDORSEMENTS?|ORGAN DONOR|AAMVA|CORRECTIVE LENSES)\b", re.I)
 BACK_WEAK = re.compile(r"\b(?:EMERGENCY CONTACT|MEDICAL INFORMATION|ROADSIDE ASSISTANCE|"
                        r"ALLERGIC REACTION|DIRECTIVE TO PHYSICIAN)\b", re.I)
@@ -226,14 +230,26 @@ def classify(rows, filename, *, evidence_only=False):
         return word, [ref]
 
     passport_title = marker(demo.PASSPORT)
-    passport_mrz = next((row for row in rows if PASSPORT_MRZ.fullmatch(re.sub(r"\s+", "", body(row.text)))), None)
+    passport_mrz = None
+    # 缺少标题时只采信首页 MRZ，避免把第二页的零散机读区片段拼成护照。
+    for row in (item for item in rows if item.page == 1):
+        token = re.sub(r"\s+", "", body(row.text))
+        if len(token) == 43 and re.fullmatch(
+                r"[A-Z0-9<]{10}[A-Z]{3}\d{7}[MFX<]\d{7}[A-Z0-9<]{15}", token):
+            token += "<"
+        if PASSPORT_MRZ.fullmatch(token):
+            passport_mrz = row
+            break
     passport_hint = bool(PASSPORT_FILENAME.search(filename or ""))
+    page_text = " ".join(body(row.text) for row in top)
     if not passport_title and (
             (passport_hint and (found := demo.literal(demo.PASSPORT, top)))
             or (demo.literal(r"SIGNATURE\s+OF\s+BEARER", top)
                 and (found := demo.literal(demo.PASSPORT, top)))):
         passport_title = found
-    passport = passport_title or (passport_mrz and passport_hint and ("MRZ", [passport_mrz]))
+    passport = passport_title or (
+        passport_mrz and (passport_hint or PASSPORT_SUPPORT.search(page_text)) and ("MRZ", [passport_mrz])
+    )
     driver = marker(demo.DRIVER) or marker(STATE_ID)
     side, side_refs, side_conflict = license_side(rows, filename, evidence_only=evidence_only)
     blank_passport_back = passport_hint and SIDE_BACK_HINT.search(filename or "") and not rows
@@ -270,7 +286,7 @@ def classify(rows, filename, *, evidence_only=False):
             kind = "license"
         values = demo.identity_candidates(kind, passport or driver, rows)
         if kind == "passport":
-            issuing = demo.literal(r"UNITED STATES OF AMERICA|\bP<USA[A-Z<]{5,}", top)
+            issuing = demo.literal(r"UNITED\s*STATES\s*OF\s*A(?:M|W)ERICA|\bP<USA[A-Z<]{5,}", top)
             if not issuing:
                 # 机读区行带 OCR 空格且常在页面底部（前 30 行截断之外）：
                 # 去空白后在整个首页范围内找机读区行首。

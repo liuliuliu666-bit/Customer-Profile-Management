@@ -138,7 +138,7 @@ def late_passport_front(rows, today):
     if any(re.search(rf"{demo.DRIVER}|{intake_rules.STATE_ID}", intake_rules.body(row.text), re.I)
            for row in front):
         return None
-    title = demo.literal(r"\bPASSPORT\b", front)
+    title = demo.literal(demo.PASSPORT, front)
     if not title:
         return None
     checks = {}

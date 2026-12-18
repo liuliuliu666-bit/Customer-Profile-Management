@@ -384,6 +384,35 @@ class PassportMrzLayoutTest(TestCase):
             _, _, documents = result(isolated)
             self.assertNotEqual(documents[1]["doc_type"], "passport")
 
+    def test_ocr_truncated_and_multilingual_passport_titles_classify_without_mrz(self):
+        for title in ("ASSPORT", "ASSEPORT", "PASAPORTE"):
+            with self.subTest(title=title):
+                rows = [
+                    recognition.demo.Region(title, 1, 1),
+                    recognition.demo.Region("SURNAME", 1, 2),
+                    recognition.demo.Region("GIVEN NAMES", 1, 3),
+                    recognition.demo.Region("DATE OF ISSUE", 1, 4),
+                    recognition.demo.Region("04 JAN 2024", 1, 5),
+                    recognition.demo.Region("DATE OF EXPIRY", 1, 6),
+                    recognition.demo.Region("04 MAY 2028", 1, 7),
+                ]
+                kind, _, route = recognition.intake_rules.classify(rows, "random-image.png")[:3]
+                self.assertEqual(kind, "passport")
+                self.assertEqual(route.get("side"), "front")
+
+    def test_mrz_line_two_with_passport_support_classifies_without_title(self):
+        number, dob, expiry = "N1234567<", "850104", "280504"
+        line2 = (number + self.checksum(number) + "USA" + dob + self.checksum(dob)
+                 + "F" + expiry + self.checksum(expiry) + "<" * 16)
+        rows = [
+            recognition.demo.Region("UNITED STATES OF AMERICA", 1, 1),
+            recognition.demo.Region("SIGNATURE OF BEARER / SIGNATURE DU TITULAIRE", 1, 2),
+            recognition.demo.Region(line2, 1, 3),
+        ]
+        kind, _, route = recognition.intake_rules.classify(rows, "random-image.png")[:3]
+        self.assertEqual(kind, "passport")
+        self.assertEqual(route["rule"], "passport_us")
+
     def test_non_us_td3_mrz_extracts_number_and_dates(self):
         number = "T12345678"
         dob, expiry = "900214", "350722"

@@ -47,7 +47,8 @@ FILING_DATE = (r"FILE DATE|DATE ?FILED|FILED DATE|DATE OF INITIAL FILING WITH DO
 FILE_NO = r"FILE (?:NO\.?|NUMBER|#)"
 DOB = r"DATE ?OF ?BIRTH|DOB|DBB|BIRTH DATE|出生日期"
 DRIVER_NO = r"(?:DRIVER LICEN[CS]E|LICEN[CS]E|DL|LIC|ID)\s*(?:NO\.?|NUMBER|#)|DAQ|4D|DL"
-PASSPORT_NO = r"PASSPORT ?(?:NO\.?|NUMBER|#)|DOCUMENT NUMBER"
+PASSPORT_NO = (r"(?:P?AS{1,2}P[O0]RT|PASSEP[O0]RT|PASAP[O0]RTE) ?(?:NO\.?|NUMBER|#)|"
+               r"DOCUMENT NUMBER")
 EMAIL = re.compile(r"[A-Z0-9._%+\-]+@[A-Z0-9.\-]+\.[A-Z]{2,}", re.I)
 PHONE = re.compile(r"(?:\+?1[\s.\-]?)?(?:\(\d{3}\)|\d{3})[\s.\-]?\d{3}[\s.\-]?\d{4}")
 ABSENT = re.compile(r"^(?:N\s*/?\s*A|NONE|无)[ .]?$", re.I)

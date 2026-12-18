@@ -23,7 +23,8 @@ LOCAL = ROOT / ".local"
 EXTENSIONS = {".pdf", ".jpg", ".jpeg", ".jfif", ".jpe", ".png", ".gif",
               ".webp", ".bmp", ".tif", ".tiff", ".txt"}
 DRIVER = r"DRIVER\s*(?:['’]?\s*S)?\s*LICEN[CS]E"
-PASSPORT = r"\bPASSPORT\b|\bPASSEPORT\b|\bP<[A-Z]{3}[A-Z<]{5,}"
+PASSPORT = (r"\b(?:P?AS{1,2}P[O0]RT|P?ASSEP[O0]RT|PASAP[O0]RTE)\b|"
+            r"\bP<[A-Z]{3}[A-Z<]{5,}")
 EIN = r"\b[0-9]{2}\s*[-‐–]\s*[0-9]{7}\b"
 LEGAL_NAME = r"[A-Z][A-Z0-9 &.,'’-]{1,90}\b(?:L\.?L\.?C|INC(?:ORPORATED)?|CORP(?:ORATION)?|LTD|LLP)\.?"
 COMPANY_LABEL = r"(?:LIMITED LIABILITY COMPANY NAME|NAME OF (?:THE )?(?:LIMITED LIABILITY COMPANY|CORPORATION|ENTITY)|ENTITY NAME|CORPORATION NAME|LEGAL (?:BUSINESS )?NAME)"
