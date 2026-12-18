@@ -369,16 +369,16 @@ onBeforeUnmount(() => active?.abort());
               <el-button v-if="!append && canCreate" type="primary" plain :disabled="recognitionBusy || !!editing" @click="append = true">追加材料</el-button>
             </div>
             <CaseMaterialForm v-if="append" :key="caseNo" class="bond-append-form" :target="caseNo" @completed="uploaded" @cancel="append = false" />
-            <div v-if="data.case.materials" class="subtle">
-              <p v-if="data.case.materials.state === 'processing'">正在识别，结束后自动复查材料。</p>
+            <div v-if="data.case.materials" class="case-material-alerts" aria-live="polite">
+              <p v-if="data.case.materials.state === 'processing'" class="case-material-alert is-processing">正在识别，结束后自动复查材料。</p>
               <template v-else>
-                <p v-if="data.case.materials.missing.length">缺 {{ data.case.materials.missing.join('、') }}</p>
-                <p v-if="data.case.materials.review.length">{{ data.case.materials.review.join('、') }}</p>
-                <p v-if="data.case.materials.unclassified">{{ data.case.materials.unclassified }} 份材料类型待确认，仍会随包导出。</p>
-                <p v-if="data.case.materials.auto_archive">
-                  <el-tag v-if="data.case.materials.auto_archive.state === 'ready'" type="success" effect="plain">可自动归档</el-tag>
-                  <el-tag v-else-if="data.case.materials.auto_archive.state === 'blocked'" type="danger" effect="plain">自动归档阻断</el-tag>
-                  <el-tag v-else-if="data.case.materials.auto_archive.state === 'review'" type="warning" effect="plain">自动归档前需复核</el-tag>
+                <p v-if="data.case.materials.missing.length" class="case-material-alert is-missing">缺 {{ data.case.materials.missing.join('、') }}</p>
+                <p v-if="data.case.materials.review.length" class="case-material-alert is-review">{{ data.case.materials.review.join('、') }}</p>
+                <p v-if="data.case.materials.unclassified" class="case-material-alert is-unclassified">{{ data.case.materials.unclassified }} 份材料类型待确认，仍会随包导出。</p>
+                <p v-if="data.case.materials.auto_archive" class="case-material-archive-state">
+                  <el-tag v-if="data.case.materials.auto_archive.state === 'ready'" class="case-material-archive-tag" type="success" effect="dark">可自动归档</el-tag>
+                  <el-tag v-else-if="data.case.materials.auto_archive.state === 'blocked'" class="case-material-archive-tag" type="danger" effect="dark">自动归档阻断</el-tag>
+                  <el-tag v-else-if="data.case.materials.auto_archive.state === 'review'" class="case-material-archive-tag" type="warning" effect="dark">自动归档前需复核</el-tag>
                 </p>
               </template>
             </div>

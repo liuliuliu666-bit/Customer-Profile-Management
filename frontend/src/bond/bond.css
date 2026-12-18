@@ -78,6 +78,14 @@ h1, h2, p { margin: 0; }
 .case-full-row { grid-column: 1 / -1; }
 .case-review-grid { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 320px); gap: 16px; align-items: start; }
 .case-review-grid > * { min-width: 0; }
+.case-material-alerts { display: grid; gap: 8px; margin: 12px 0 4px; }
+.case-material-alert { padding: 8px 11px; border-left: 4px solid; border-radius: 6px; font-size: 15px; font-weight: 700; line-height: 1.5; }
+.case-material-alert.is-processing { color: #1d4ed8; background: #eff6ff; border-color: #2563eb; }
+.case-material-alert.is-missing { color: #b91c1c; background: #fef2f2; border-color: #dc2626; }
+.case-material-alert.is-review { color: #c2410c; background: #fff7ed; border-color: #f97316; }
+.case-material-alert.is-unclassified { color: #be185d; background: #fff1f6; border-color: #ec4899; }
+.case-material-archive-state { margin-top: 2px; }
+.case-material-archive-tag { height: 28px; padding: 0 10px; font-weight: 700; letter-spacing: .02em; }
 .case-source-list { padding: 0; margin: 0; list-style: none; }
 .case-source-list li { display: grid; gap: 4px; padding: 10px 0; border-top: 1px solid var(--el-border-color-lighter); overflow-wrap: anywhere; }
 .case-source-list strong { font-size: 14px; }
