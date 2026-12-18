@@ -62,16 +62,29 @@ class PortraitAssessmentTest(TestCase):
 
     def test_dense_text_and_identity_signals_do_not_become_portrait(self):
         with patch.object(sorting_photos, "has_person_photo", return_value=True):
-            dense = sorting_photos.portrait_assessment(
+            background = sorting_photos.portrait_assessment(
                 Path("random.jpg"), "random.jpg",
                 [SimpleNamespace(text=f"LINE {index}", page=1, location=index) for index in range(1, 7)])
+            dense = sorting_photos.portrait_assessment(
+                Path("random.jpg"), "random.jpg",
+                [SimpleNamespace(text=f"LINE {index}", page=1, location=index) for index in range(1, 14)])
             identity = sorting_photos.portrait_assessment(
                 Path("photo.jpg"), "photo.jpg",
                 [SimpleNamespace(text="SOCIAL SECURITY NUMBER", page=1, location=1)])
+        self.assertTrue(background["is_portrait"])
         self.assertFalse(dense["is_portrait"])
         self.assertEqual(dense["reason"], "text_density")
         self.assertFalse(identity["is_portrait"])
         self.assertEqual(identity["reason"], "identity_signals")
+
+    def test_haar_detection_uses_finer_scale_for_small_or_tilted_faces(self):
+        calls = []
+        class FakeClassifier:
+            def detectMultiScale(self, _image, **kwargs):
+                calls.append(kwargs)
+                return []
+        sorting_photos._detect_haar_faces(FakeClassifier(), None)
+        self.assertEqual(calls, [{"scaleFactor": 1.05, "minNeighbors": 4, "minSize": (24, 24)}])
 
     def test_person_photo_detection_uses_imported_cv2_on_haar_fallback(self):
         import numpy as np

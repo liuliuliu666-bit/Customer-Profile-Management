@@ -41,7 +41,7 @@ def _dominant_faces(image, boxes):
     result = []
     for box in boxes:
         x, y, face_width, face_height = [float(value) for value in box[:4]]
-        if min(face_width, face_height) < 32 or face_width * face_height < area * FACE_AREA_RATIO:
+        if min(face_width, face_height) < 24 or face_width * face_height < area * FACE_AREA_RATIO:
             continue
         result.append((max(0.0, x), max(0.0, y), face_width, face_height))
     return result
@@ -91,6 +91,11 @@ def _face_eye_count(gray, face, eyes):
     return len(eyes.detectMultiScale(crop, scaleFactor=1.08, minNeighbors=4, minSize=(minimum, minimum)))
 
 
+def _detect_haar_faces(classifier, gray):
+    """使用较细步长保留小尺寸/斜向人像，尺寸占比仍由主脸过滤兜底。"""
+    return classifier.detectMultiScale(gray, scaleFactor=1.05, minNeighbors=4, minSize=(24, 24))
+
+
 def _haar_dominant_faces(cv, image):
     gray = cv.cvtColor(image, cv.COLOR_RGB2GRAY)
     classifier = cv.CascadeClassifier(str(Path(cv.data.haarcascades) / "haarcascade_frontalface_default.xml"))
@@ -100,7 +105,7 @@ def _haar_dominant_faces(cv, image):
     best = []
     for rotation in range(4):
         rotated = cv.equalizeHist(_rotate_image(gray, rotation))
-        faces = classifier.detectMultiScale(rotated, scaleFactor=1.08, minNeighbors=5, minSize=(32, 32))
+        faces = _detect_haar_faces(classifier, rotated)
         dominant = _dominant_faces(rotated, faces)
         if len(dominant) > 1 and not eyes.empty():
             counts = [_face_eye_count(rotated, face, eyes) for face in dominant]
@@ -187,7 +192,7 @@ def portrait_assessment(path, filename, rows, *, allow_unlabelled_text=True, mod
         return reject("license_side")
     if lines and not explicit_label:
         # 允许背景或水印带少量文字；大段正文、表单词仍交由正文分类链路。
-        if len(lines) > 5 or len(text) > 220 or DOCUMENT_TEXT.search(text):
+        if len(lines) > 12 or len(text) > 400 or DOCUMENT_TEXT.search(text):
             return reject("text_density")
     if not has_person_photo(path, model_dir):
         return reject("no_dominant_face")
