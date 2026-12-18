@@ -1,5 +1,14 @@
 # Pure Admin 本地识别
 
+## 自动分类与归档判定（2026-12-18）
+
+- 单档和材料分拣共用 `sorting_photos.portrait_assessment()`：随机文件名的人像只要本机检测到一张主脸、正文不超过 5 行/220 字符且没有证件或表单信号，即可自动归为 `person_photo`；证件标题、MRZ、AAMVA、SSN/税号表单信号始终优先。检测优先使用 `.local/face-models/face_detection_yunet_2023mar.onnx`，未部署时回退 OpenCV Haar；多张明显近景脸、远景小人脸或大段正文不会自动归为法人照片。
+- 护照 TD3 行二允许末尾少一个填充符；号码、出生日期和到期日的数字栏对常见 OCR 数字/字母混淆按校验位修复，只有校验通过的候选才输出。护照机读姓名支持 OCR 空格和常见字符混淆。
+- SSN 归属在唯一主档证件前提下要求出生日期精确一致，姓名支持 OCR 容错后的词集合或 0.90 以上相似度；结果写入 `person_link_basis` 和 `person_link_confidence`。多证件、出生日期不一致或姓名不足相似时仍保留归属待确认。
+- 人像在唯一证件和完整人员信息成立后自动建立人员归属，并记录 `unique_case_identity` 依据；多证件不自动归。地址比较优先使用 EIN 主地址，忽略不同通讯地址；登记地址按章程、登记回执、信息声明的同一主体候选汇总，冲突或多候选仍判 `review`。
+- 公司地址表截图在识别结束后按截图正文复核：表格列名写“街景”但正文为 `Found 0 companies`、`Search Google` 等查询结果时改归查重并留下 `sheet_image_content_reclassified` 提示；截图只作辅助材料，不替代正文地址判定。
+- 材料核对新增 `materials.auto_archive`，状态为 `processing`、`blocked`、`review` 或 `ready`；只有必交材料齐全、无未分类/归属待核、地址已核、无错误校验和高风险复核提醒时才为 `ready`。详情与列表显示“可自动归档/自动归档前需复核/自动归档阻断”。
+
 
 ## 扩展材料格式与验收对账
 

@@ -20,7 +20,8 @@ import uuid
 from backend.app import audit as audit_log, storage_guard
 from backend.app.permissions import case_scope, effective_permissions, has_permission
 from backend.app.services import (
-    address_scheduler, case_requirements, local_recognition as recognition, role_policy,
+    address_scheduler, case_requirements, demo, local_recognition as recognition, role_policy,
+    sorting_attachments,
 )
 
 # Increment only when a schema change requires a migration checkpoint. Store startup
@@ -739,10 +740,12 @@ class Store:
             documents.append(item)
         active = db.execute("SELECT 1 FROM jobs WHERE case_no=? AND status IN ('queued','running')",
                             (case["case_no"],)).fetchone()
+        filing_kinds = {"articles", "registration", "statement"}
         relations = {doc.get("address_relation") for doc in documents
-                     if doc.get("doc_type") in ("articles", "ein_notice") and doc.get("address_relation")}
+                     if doc.get("doc_type") in filing_kinds | {"ein_notice"} and doc.get("address_relation")}
         address = next(iter(relations)) if len(relations) == 1 else "review"
-        if not {"articles", "ein_notice"} <= {doc.get("doc_type") for doc in documents if doc["role"] == "primary"}:
+        primary_kinds = {doc.get("doc_type") for doc in documents if doc["role"] == "primary"}
+        if "ein_notice" not in primary_kinds or not filing_kinds.intersection(primary_kinds):
             address = "review"
         manual_address = db.execute("SELECT manual_status FROM address_reviews WHERE case_no=?",
                                     (case["case_no"],)).fetchone()
@@ -798,7 +801,7 @@ class Store:
                        required_present=counts["required_present"], required_total=counts["required_total"],
                        required_not_present=counts["required_not_present"],
                        error_count=counts["errors"], warn_count=counts["warnings"],
-                       materials=case_requirements.summarize(documents, active, address))
+                       materials=case_requirements.summarize(documents, active, address, validations))
         detail = {"case": summary, "fields": fields, "documents": documents, "validations": validations,
                   "summary": counts, "meta": {"doc_types": recognition.TYPES},
                   "sheet_images": [dict(row) for row in db.execute(
@@ -1074,6 +1077,33 @@ class Store:
             # Persist a safe result. Exception text may contain names, paths or OCR snippets.
             self.finish_failed(job, timing, "识别或结果存储失败，可重试同一档案")
 
+    def review_sheet_images(self, number, ocr):
+        """按截图内容复核地址表截图类型，返回更新后的类型变更。"""
+        if ocr is None:
+            return {}
+        with self.db() as db:
+            images = [dict(row) for row in db.execute(
+                """SELECT position,kind,filename FROM case_sheet_images
+                   WHERE case_no=? AND kind IN ('smarty','street_view','duplicate_check')""", (number,))]
+        changes = {}
+        for image in images:
+            path = self.sheet_image_dir(number) / image["filename"]
+            try:
+                raw = recognition.read_original(path, ocr, lambda *_: None)
+            except Exception:
+                continue
+            rows = [demo.Region(text, page, loc if isinstance(loc, int) else tuple(loc))
+                    for text, page, loc in raw["rows"]]
+            kind, basis = sorting_attachments.sheet_image_kind(rows, image["kind"])
+            if kind != image["kind"]:
+                changes[image["position"]] = (image["kind"], kind, basis)
+        if changes:
+            with self.db(write=True) as db:
+                for position, (_, kind, _) in changes.items():
+                    db.execute("""UPDATE case_sheet_images SET kind=?
+                                  WHERE case_no=? AND position=?""", (kind, number, position))
+        return changes
+
     def process(self, job, number, timing, ocr=None):
         ocr = ocr if ocr is not None else self.ocr
         with self.db() as db:
@@ -1132,6 +1162,13 @@ class Store:
         self.progress(job, "extract", 85, "正在提取字段、定位原件并检查证据")
         started = time.perf_counter()
         fields, checks, documents = recognition.extract_case(docs, texts, read_errors=read_errors, originals=self.originals, ocr=ocr)
+        sheet_changes = self.review_sheet_images(number, ocr)
+        labels = {"smarty": "地址查验", "street_view": "地址街景", "duplicate_check": "查重"}
+        for position, (before, after, _) in sorted(sheet_changes.items()):
+            checks.append(recognition.issue(
+                "sheet_image_content_reclassified",
+                f"公司地址表截图第 {position} 张列名为{labels.get(before, before)}，"
+                f"正文显示为{labels.get(after, after)}，已按内容归类"))
         timing["extract_ms"] = (time.perf_counter() - started) * 1000
         payload = {"fields": fields, "checks": checks, "documents": documents}
         if self.agents is not None:

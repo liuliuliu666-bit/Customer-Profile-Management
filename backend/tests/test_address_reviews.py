@@ -42,6 +42,21 @@ class AddressReviewTest(TestCase):
             unit = self.make(store, owner, filing="100 SAMPLE STREET APT 2")
             self.assertEqual(address_reviews.detail(store, unit, owner)["item"]["auto_status"], "different")
 
+    def test_statement_information_can_be_the_authoritative_filing_address(self):
+        with temporary_directory() as directory:
+            store, owner, _, _ = self.store(directory)
+            statement = (b"CALIFORNIA SECRETARY OF STATE\nSTATEMENT OF INFORMATION\nENTITY NAME: ADDRESS SAMPLE LLC\n"
+                         b"PRINCIPAL ADDRESS: 100 SAMPLE STREET\nSAMPLE CITY, CA 90000")
+            ein = (b"INTERNAL REVENUE SERVICE\nEIN: 99-0012345\nTAXPAYER NAME: ADDRESS SAMPLE LLC\n"
+                   b"100 SAMPLE ST\nSAMPLE CITY, CA 90000")
+            created = store.store_upload(owner, [("ein.txt", ein), ("statement.txt", statement)], kind="client")
+            store.recognize(store.claim())
+            detail = address_reviews.detail(store, created["case"]["case_no"], owner)
+            self.assertEqual(detail["item"]["auto_status"], "same")
+            self.assertIsNotNone(detail["ein"])
+            self.assertIsNotNone(detail["filing"])
+            self.assertEqual(detail["missing"], [])
+
     def test_historical_fields_without_required_still_list(self):
         with temporary_directory() as directory:
             store, owner, _, _ = self.store(directory)

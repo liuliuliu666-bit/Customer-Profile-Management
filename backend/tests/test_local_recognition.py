@@ -10,7 +10,7 @@ from backend.app.services.ocr_runtime import create_ocr
 from backend.app.agents.recognition import Candidate, Evidence, Finding, ReviewAgents
 from backend.app.storage import local_case_store as cases
 from backend.app.services import local_recognition as recognition
-from backend.app.services import sorting_identity
+from backend.app.services import sorting_attachments, sorting_identity
 from backend.tests.generate_recognition_fixtures import create_fixtures
 
 
@@ -412,6 +412,20 @@ class PassportMrzLayoutTest(TestCase):
             rows[:3] + rows[4:], date(2026, 12, 3))
         self.assertIsNone(routing["state"])
         self.assertNotIn("jurisdiction", candidates)
+
+    def test_mrz_ocr_confusions_are_repaired_only_with_valid_checksums(self):
+        number, dob, expiry = "N1234567<", "850104", "280504"
+        line2 = number + self.checksum(number) + "USA" + dob + self.checksum(dob) \
+            + "F" + expiry + self.checksum(expiry) + "<" * 16
+        corrupted = line2.replace("N1234567<", "N123456T<").replace("850104", "85O104").replace("280504", "28O5O4")
+        fields = {key: value for key, value, _ in recognition.case_core_fields.passport_mrz(
+            [recognition.demo.Region(corrupted, 1, 1)], date(2026, 11, 27))}
+        self.assertEqual(fields["id_number"], "N1234567")
+        self.assertEqual(fields["dob"], "1985-01-04")
+        self.assertEqual(fields["expiry"], "2028-05-04")
+        broken = corrupted[:9] + "0" + corrupted[10:]
+        self.assertNotIn("id_number", {key for key, _, _ in recognition.case_core_fields.passport_mrz(
+            [recognition.demo.Region(broken, 1, 1)], date(2026, 11, 27))})
 
     def test_truncated_first_line_still_reads_dates_and_number(self):
         rows = self.passport_rows()
@@ -1199,6 +1213,21 @@ class AttachmentTypeRulesTest(TestCase):
         self.assertEqual(readings["kind"], "street_view")
 
 
+class SheetImageContentTest(TestCase):
+    def test_search_result_screenshot_overrides_misleading_street_column(self):
+        rows = [recognition.demo.Region("Found 0 companies", 1, 1),
+                recognition.demo.Region("Advanced Options", 1, 2),
+                recognition.demo.Region("Search Google for 75545 Highway 111", 1, 3)]
+        self.assertEqual(sorting_attachments.sheet_image_kind(rows, "street_view"),
+                         ("duplicate_check", "content_search_capture"))
+
+    def test_real_street_view_text_keeps_street_view(self):
+        rows = [recognition.demo.Region("Google Maps", 1, 1),
+                recognition.demo.Region("Street View", 1, 2)]
+        self.assertEqual(sorting_attachments.sheet_image_kind(rows, "street_view")[0], "street_view")
+        self.assertEqual(sorting_attachments.sheet_image_kind(rows, "duplicate_check")[0], "street_view")
+
+
 class LabelledPortraitTest(TestCase):
     def test_real_portrait_evidence_can_override_text_without_overriding_identity(self):
         from backend.app.services import sorting_photos
@@ -1206,7 +1235,8 @@ class LabelledPortraitTest(TestCase):
         fixtures = [
             ("法人照片.jpg", [], "person_photo"),
             ("法人照片.jpg", ["SAMPLE WATERMARK"], "person_photo"),
-            ("unmarked.jpg", ["SAMPLE WATERMARK"], "other"),
+            ("unmarked.jpg", ["SAMPLE WATERMARK"], "person_photo"),
+            ("unmarked.jpg", ["SAMPLE WATERMARK", "LINE 2", "LINE 3", "LINE 4", "LINE 5", "LINE 6"], "other"),
             ("法人照片.jpg", ["CALIFORNIA DRIVER LICENSE", "DL D1234567", "DOB 03/04/1988"], "license"),
             ("法人照片.jpg", ["4dDLN D1234567"], "other"),
             ("法人照片.jpg", ["RESTRICTIONS: NONE", "ENDORSEMENTS: NONE"], "license_back"),
@@ -1339,6 +1369,23 @@ class LicenseBackPairingTest(TestCase):
         self.assertTrue(documents[10]["person_link"])
         self.assertTrue(documents[11]["person_link"])
         self.assertNotIn("license_pair", documents[9])
+
+    def test_ssn_fuzzy_name_match_records_basis_without_widening_date_match(self):
+        extras = [
+            {"id": 10, "filename": "SAMPLE LLC——ssn.txt", "path": "ssn.txt",
+             "lines": ["FULL NAME: AVERY SAMQLE", "DOB 03/04/1988", "SSN 123-45-6789"]},
+        ]
+        _, _, documents = self.run_case(status="not_read", extras=extras)
+        self.assertTrue(documents[10]["person_link"])
+        self.assertEqual(documents[10]["person_link_basis"], "fuzzy_person_match")
+        self.assertGreater(documents[10]["person_link_confidence"], .85)
+        bad_dob = [
+            {"id": 10, "filename": "SAMPLE LLC——ssn.txt", "path": "ssn.txt",
+             "lines": ["FULL NAME: AVERY SAMPLE", "DOB 03/05/1988", "SSN 123-45-6789"]},
+        ]
+        _, _, documents = self.run_case(status="not_read", extras=bad_dob)
+        self.assertFalse(documents[10]["person_link"])
+        self.assertEqual(documents[10]["person_link_basis"], "dob_mismatch")
 
     def test_sparse_empty_back_does_not_create_front_date_errors(self):
         _, checks, documents = self.run_case(status="not_read", back_rows=[])

@@ -248,6 +248,20 @@ def classify(rows, kind, filename=""):
     return kind
 
 
+def sheet_image_kind(rows, fallback):
+    """按截图正文复核表格列名；列名只作无法辨认时的回退。"""
+    text = " ".join(rules.body(row.text) for row in rows)
+    if re.search(r"FOUND\s*0\s+COMPANIES|NO\s+COMPANIES\s+FOUND|SEARCH\s+GOOGLE|"
+                 r"ADVANCED\s+OPTIONS|INCLUDE\s+INACTIVE|BUSINESS\s+SEARCH|ENTITY\s+SEARCH", text, re.I):
+        return "duplicate_check", "content_search_capture"
+    if re.search(r"VALID\s+ADDRESS|ANALYZED\s+OUTPUT|RAW\s+OUTPUT|USPS\s+DATA|"
+                 r"DELIVERY\s+POINT|\bRDI\b|SMARTY", text, re.I):
+        return "smarty", "content_address_check"
+    if re.search(r"STREET\s+VIEW|GOOGLE\s+MAPS|MAP\s+DATA|IMAGERY|GOOGLE\s+EARTH|PANORAMA", text, re.I):
+        return "street_view", "content_street_view"
+    return fallback, "column_fallback"
+
+
 def address_text(text):
     """解开房产链接中的显式地址片段；普通 OCR 文字保持标点和原有词边界。"""
     value = unquote(text)
@@ -339,7 +353,7 @@ def person_record(rows):
     names, dates = {}, {}
     for row in rows:
         text = rules.body(row.text)
-        value = re.fullmatch(r"(?:(?:FULL NAME|NAME|姓名)\s*[:：]?\s*)?([A-Z][A-Z'’\-]+(?: [A-Z][A-Z'’\-]+){1,4})", text)
+        value = re.fullmatch(r"(?:(?:FULL NAME|NAME|姓名)\s*[:：]?\s*)?([A-Z0-9][A-Z0-9'’\-]+(?: [A-Z0-9][A-Z0-9'’\-]+){1,4})", text)
         if value and not re.search(r"ADDRESS|DATE|SOCIAL SECURITY|REPORT|SSN|NUMBER|SEARCH", text):
             names[value[1]] = row
         result = re.fullmatch(r"(" + demo.DATE_TOKEN + ")", text) or re.match(
@@ -348,7 +362,7 @@ def person_record(rows):
             dates[found[0]] = row
     if len(rows) >= 3 and all(isinstance(row.location, int) for row in rows[:3]) and dates:
         first, last = (rules.body(row.text) for row in rows[:2])
-        if re.fullmatch(r"[A-Z][A-Z' -]{1,45}", first) and re.fullmatch(r"[A-Z][A-Z'-]{1,25}", last):
+        if re.fullmatch(r"[A-Z0-9][A-Z0-9' -]{1,45}", first) and re.fullmatch(r"[A-Z0-9][A-Z0-9'-]{1,25}", last):
             if any(row.location == rows[2].location for row in dates.values()):
                 return first + " " + last, rows[:2], dates
     if len(names) == 1:

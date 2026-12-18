@@ -35,6 +35,9 @@ def _config(db):
     return smarty.SmartyConfig.from_env(env)
 
 
+FILING_KINDS = ("articles", "registration", "statement")
+
+
 def _config_state(db):
     try:
         config = _config(db)
@@ -47,18 +50,18 @@ def _auto(document_relations, active):
     if active:
         return "unprocessed", "识别中"
     types = {kind for kind, _ in document_relations}
-    if not {"ein_notice", "articles"} <= types:
-        return "review", "缺少可比较的 EIN 地址或章程主要办公地址"
+    if "ein_notice" not in types or not types.intersection(FILING_KINDS):
+        return "review", "缺少可比较的 EIN 地址或登记材料主要办公地址"
     relations = [value for _, value in document_relations if value]
     if not relations:
-        return "review", "缺少可比较的 EIN 地址或章程主要办公地址"
+        return "review", "缺少可比较的 EIN 地址或登记材料主要办公地址"
     if len(set(relations)) > 1:
-        return "review", "EIN 与章程地址关系不一致"
+        return "review", "EIN 与登记材料地址关系不一致"
     value = relations[0]
     if value == "same":
-        return "same", "EIN 与章程规范地址一致"
+        return "same", "EIN 与登记材料规范地址一致"
     if value == "different":
-        return "different", "EIN 与章程规范地址明确不同"
+        return "different", "EIN 与登记材料规范地址明确不同"
     return "review", "地址缺侧、多候选或主体不稳"
 
 
@@ -95,7 +98,7 @@ def _item(store, db, row, config_state):
     documents = detail["documents"]
     active = detail["case"]["materials"]["state"] == "processing"
     relations = [(doc.get("doc_type"), doc.get("address_relation")) for doc in documents
-                 if doc.get("doc_type") in ("ein_notice", "articles")]
+                 if doc.get("doc_type") in ("ein_notice", *FILING_KINDS)]
     auto, reason = _auto(relations, active)
     saved = db.execute("SELECT * FROM address_reviews WHERE case_no=?", (row["case_no"],)).fetchone()
     external = db.execute("SELECT * FROM smarty_receipts WHERE case_no=? ORDER BY id DESC LIMIT 1",
@@ -167,13 +170,13 @@ def list_reviews(store, user, query, *, all_results=False):
             "limit": limit, "offset": offset, "counts": counts}
 
 
-def _address_source(fields, kind):
+def _address_source(fields, document_ids):
     for key in ("company.principal_address", "company.mailing_address", "company.address"):
         field = next((value for value in fields if value["key"] == key and value.get("value")), None)
         if not field:
             continue
         source = next((source for source in field.get("sources", [])
-                       if source.get("document_id") in {doc_id for doc_id, _ in kind}), None)
+                       if source.get("document_id") in document_ids), None)
         if source:
             return {"value": field["value"], "field_key": key,
                     "confidence": source.get("confidence"), "page": source.get("page"),
@@ -220,13 +223,14 @@ def detail(store, number, user):
         _, config_state = _config_state(db)
         summary = _item(store, db, row, config_state)
     by_kind = {kind: {doc["id"] for doc in result["documents"] if doc.get("doc_type") == kind}
-               for kind in ("ein_notice", "articles")}
+               for kind in ("ein_notice", *FILING_KINDS)}
     fields = result["fields"]
-    ein = _address_source(fields, [("ein_notice", by_kind["ein_notice"])])
-    filing = _address_source(fields, [("articles", by_kind["articles"])])
+    filing_ids = set().union(*(by_kind[kind] for kind in FILING_KINDS))
+    ein = _address_source(fields, by_kind["ein_notice"])
+    filing = _address_source(fields, filing_ids)
     with store.db() as db:
         ein = ein or _fallback_address(db, by_kind["ein_notice"])
-        filing = filing or _fallback_address(db, by_kind["articles"])
+        filing = filing or _fallback_address(db, sorted(filing_ids))
         external = db.execute("SELECT * FROM smarty_receipts WHERE case_no=? ORDER BY id DESC LIMIT 1",
                               (number,)).fetchone()
         config, config_state = _config_state(db)
@@ -241,10 +245,10 @@ def detail(store, number, user):
         missing.append("缺少 EIN 税号信")
     elif not ein:
         missing.append("EIN 地址未定位")
-    if not by_kind["articles"]:
-        missing.append("缺少公司章程")
+    if not filing_ids:
+        missing.append("缺少公司章程或登记材料")
     elif not filing:
-        missing.append("章程主要办公地址未定位")
+        missing.append("登记材料主要办公地址未定位")
     return {"item": summary, "ein": ein, "filing": filing, "missing": missing,
             "address_options": options, "external": _receipt(external),
             "configured": config_state == "valid", "config_state": config_state,
@@ -263,7 +267,7 @@ def save(store, number, user, body):
         detail_data = store.detail_from(db, row)
         active = detail_data["case"]["materials"]["state"] == "processing"
         relations = [(doc.get("doc_type"), doc.get("address_relation")) for doc in detail_data["documents"]
-                     if doc.get("doc_type") in ("ein_notice", "articles")]
+                     if doc.get("doc_type") in ("ein_notice", *FILING_KINDS)]
         auto, _ = _auto(relations, active)
         latest = db.execute("SELECT id FROM smarty_receipts WHERE case_no=? ORDER BY id DESC LIMIT 1",
                             (number,)).fetchone()

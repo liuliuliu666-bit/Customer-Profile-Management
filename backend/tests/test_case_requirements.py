@@ -1,9 +1,10 @@
 """缺件列表与详情共用的规则测试，使用合成材料补传和类型修正。"""
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from types import SimpleNamespace
 from unittest import TestCase
 
-from backend.app.services import case_requirements
+from backend.app.services import case_requirements, demo
 from backend.app.storage import case_packages
 from backend.app.storage.local_case_store import Store
 
@@ -74,3 +75,102 @@ class CaseRequirements(TestCase):
         notice = case_requirements.summarize(
             [*base, {"doc_type": "application_notice", "role": "primary"}], False, "same")["missing"]
         self.assertNotIn("申请通知书", notice)
+
+
+class SheetImageReview(TestCase):
+    def test_misleading_street_screenshot_is_reclassified_by_content(self):
+        from PIL import Image
+
+        with TemporaryDirectory() as tmp:
+            store = Store(Path(tmp))
+            store.add_account("tester", "synth-sheet-review")
+            user, _ = store.login("tester", "synth-sheet-review")
+            created = store.store_upload(user, [("memo.txt", b"synthetic memo")], kind="client")
+            number = created["case"]["case_no"]
+            path = store.sheet_image_dir(number) / "street-view.png"
+            path.parent.mkdir(parents=True, exist_ok=True)
+            image = Image.new("RGB", (240, 120), "white")
+            image.paste("black", (20, 20, 200, 90))
+            image.save(path)
+            with store.db(write=True) as db:
+                db.execute("""INSERT INTO case_sheet_images(case_no,position,kind,filename,sha256)
+                              VALUES (?,?,?,?,?)""", (number, 1, "street_view", path.name, "0" * 64))
+
+            def ocr(_):
+                return [([(20, 20), (200, 20), (200, 60), (20, 60)], "Found 0 companies", .99)], 1
+
+            changes = store.review_sheet_images(number, ocr)
+            self.assertEqual(changes[1][1], "duplicate_check")
+            self.assertEqual(store.detail(number, user)["sheet_images"][0]["kind"], "duplicate_check")
+
+
+class AutomaticArchiveRules(TestCase):
+    def complete_materials(self):
+        return [
+            {"doc_type": "license", "role": "primary"},
+            {"doc_type": "license_back", "role": "primary", "license_pair": True},
+            {"doc_type": "application_notice", "role": "primary"},
+            {"doc_type": "ein_notice", "role": "primary"},
+            {"doc_type": "ssn_record", "role": "primary", "person_link": True,
+             "person_link_basis": "exact_person_match"},
+            {"doc_type": "person_photo", "role": "primary", "person_link": True},
+        ]
+
+    def test_complete_case_is_auto_archive_ready(self):
+        materials = case_requirements.summarize(self.complete_materials(), False, "same")
+        self.assertEqual(materials["state"], "complete")
+        self.assertTrue(materials["auto_archive"]["ready"])
+        self.assertEqual(materials["auto_archive"]["state"], "ready")
+        # 本地文件间地址已确认时，通用的“未发起外部地址查询”提示不应阻断自动归档。
+        with_address_warning = case_requirements.summarize(
+            self.complete_materials(), False, "same",
+            [{"code": "address_pending", "status": "warn"}])
+        self.assertTrue(with_address_warning["auto_archive"]["ready"])
+
+    def test_missing_material_or_validation_error_blocks_auto_archive(self):
+        materials = case_requirements.summarize(self.complete_materials()[:-1], False, "same")
+        self.assertEqual(materials["auto_archive"]["state"], "blocked")
+        self.assertFalse(materials["auto_archive"]["ready"])
+        materials = case_requirements.summarize(
+            self.complete_materials(), False, "same",
+            [{"code": "identity_conflict", "status": "error"}])
+        self.assertEqual(materials["auto_archive"]["state"], "blocked")
+        self.assertIn("identity_conflict", materials["auto_archive"]["reasons"])
+
+    def test_pending_material_links_keep_case_in_review(self):
+        materials = self.complete_materials()
+        materials[4]["person_link"] = False
+        result = case_requirements.summarize(materials, False, "same")
+        self.assertEqual(result["auto_archive"]["state"], "review")
+        self.assertFalse(result["auto_archive"]["ready"])
+
+    def test_person_match_normalizes_ocr_name_but_requires_exact_dob(self):
+        rows = [SimpleNamespace(text="FULL NAME: AVERY SAMQLE", page=1, location=1),
+                SimpleNamespace(text="DOB 03/04/1988", page=1, location=2)]
+        detail = case_requirements.person_match_detail(rows, "AVERY SAMPLE", "1988-03-04")
+        self.assertTrue(detail["matched"])
+        self.assertEqual(detail["reason"], "fuzzy_person_match")
+        self.assertFalse(case_requirements.person_match_detail(rows, "AVERY SAMPLE", "1988-03-05")["matched"])
+
+    def test_address_uses_principal_over_different_mailing(self):
+        ein_rows = [
+            demo.Region("INTERNAL REVENUE SERVICE", 1, 1),
+            demo.Region("TAXPAYER NAME: EXAMPLE LLC", 1, 2),
+            demo.Region("PRINCIPAL ADDRESS: 100 SAMPLE STREET", 1, 3),
+            demo.Region("SAMPLE CITY, CA 90000", 1, 4),
+            demo.Region("MAILING ADDRESS: 900 OTHER ROAD", 1, 5),
+            demo.Region("OTHER CITY, CA 90001", 1, 6),
+        ]
+        article_rows = [
+            demo.Region("ARTICLES OF ORGANIZATION", 1, 1),
+            demo.Region("ENTITY NAME: EXAMPLE LLC", 1, 2),
+            demo.Region("PRINCIPAL ADDRESS: 100 SAMPLE STREET", 1, 3),
+            demo.Region("SAMPLE CITY, CA 90000", 1, 4),
+        ]
+        companies = [
+            ({"id": 1}, "ein_notice", {"company": ("EXAMPLE LLC", []), "ein": ("12-3456789", [])},
+             {"rule": "federal_ein", "reason": "federal_scope"}),
+            ({"id": 2}, "articles", {"company": ("EXAMPLE LLC", [])},
+             {"rule": "company_ca", "reason": "filing_header"}),
+        ]
+        self.assertEqual(case_requirements.compare_addresses(companies, {1: ein_rows, 2: article_rows}, False), "same")

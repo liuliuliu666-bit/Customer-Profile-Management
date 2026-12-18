@@ -14,7 +14,7 @@ from backend.app.services import case_core_fields, case_requirements, demo, fiel
 from backend.app.services.extractors import legacy_identity
 from backend.app.services.image_reading import ProcessingLimit, UnreadableOriginal
 from backend.app.services.office_reading import OFFICE_MIME, read_office_lines
-from backend.app.services.sorting_photos import portrait_material
+from backend.app.services.sorting_photos import PORTRAIT_LABEL, portrait_material
 
 MAX_PAGES = 20
 MAX_PDF_PAGES = 50
@@ -164,6 +164,17 @@ def late_passport_front(rows, today):
     return None
 
 
+def face_model_directory(originals):
+    """定位仓库 .local/face-models；未部署时由 portrait_material 回退 Haar。"""
+    if originals is None:
+        return None
+    base = Path(originals).resolve()
+    for candidate in (base.parent.parent / "face-models", base.parent / "face-models"):
+        if candidate.is_dir():
+            return candidate
+    return None
+
+
 def extract_case(materials, texts, today=None, *, read_errors=None, originals=None, ocr=None, cache_backfill=False):
     """仅使用可定位的正文聚合已支持字段。ocr 供名区粘连时的有界局部重读。
 
@@ -177,6 +188,8 @@ cache_backfill 仅用于离线历史重算：旧类型只提示核对范围，�
     checks, document_results, companies, identities = [], {}, [], []
     name_rereads = {}
     rows_by_id, classification, backs = {}, {}, []
+    classification_evidence = {}
+    face_models = face_model_directory(originals)
     subject_conflict = False
     name_truncated = []
     for doc in materials:
@@ -263,8 +276,20 @@ cache_backfill 仅用于离线历史重算：旧类型只提示核对范围，�
             if back["kind"] == "license_back":
                 kind = "license_back"
                 backs.append((doc, back))
-            elif not cache_backfill and kind == "other" and path is not None and portrait_material(path, doc["filename"], rows):
+            elif (not cache_backfill and kind in ("other", "image_unclassified") and path is not None
+                  and portrait_material(path, doc["filename"], rows, allow_unlabelled_text=True,
+                                        model_dir=face_models)):
                 kind = "person_photo"
+                explicit = bool(PORTRAIT_LABEL.search(doc["filename"] or ""))
+                basis = ["single_dominant_face", "no_identity_signals"]
+                if explicit:
+                    basis.insert(0, "explicit_filename")
+                else:
+                    basis.append("short_background_text" if rows else "no_text")
+                classification_evidence[doc["id"]] = {
+                    "classification_basis": basis,
+                    "classification_confidence": .95 if explicit else .86 if rows else .90,
+                }
         if kind in intake_rules.CORPORATE:
             subject, _, conflicts = sorting_subject.subject_values(rows, kind)
             legacy_name = fields.get("company")
@@ -289,6 +314,8 @@ cache_backfill 仅用于离线历史重算：旧类型只提示核对范围，�
         document_results[doc["id"]] = {"doc_type": kind, "engine": " + ".join(dict.fromkeys(raw["pages"])),
                                        "page_count": len(raw["pages"]),
                                        "ocr_status": "no_fields" if rows else "no_text"}
+        if doc["id"] in classification_evidence:
+            document_results[doc["id"]].update(classification_evidence[doc["id"]])
         if kind == "passport":
             document_results[doc["id"]]["passport_side"] = routing.get("side") or (
                 "back" if subtype == "passport_back" else "front")
@@ -814,7 +841,7 @@ cache_backfill 仅用于离线历史重算：旧类型只提示核对范围，�
     accepted = {field["key"]: field["value"] for field in results}
     relation = case_requirements.compare_addresses(companies, rows_by_id, conflict)
     for doc, kind, _, _ in companies:
-        if kind in ("ein_notice", "articles"):
+        if kind in ("ein_notice", "articles", "registration", "statement"):
             document_results[doc["id"]]["address_relation"] = relation
     for doc_id, meta in document_results.items():
         kind, fields, _ = classification.get(doc_id, ("other", {}, {}))
@@ -825,10 +852,13 @@ cache_backfill 仅用于离线历史重算：旧类型只提示核对范围，�
         if doc_id in paired:
             meta["license_pair"] = True
         if meta.get("doc_type") == "ssn_record" and (identity_owner or len(identities) == 1):
-            meta["person_link"] = case_requirements.person_match(
+            detail = case_requirements.person_match_detail(
                 rows_by_id.get(doc_id, []),
                 identity_owner[0] if identity_owner else accepted["officer.name"],
                 identity_owner[1] if identity_owner else accepted["person.dob"])
+            meta["person_link"] = detail["matched"]
+            meta["person_link_basis"] = detail["reason"]
+            meta["person_link_confidence"] = detail["confidence"]
             if identity_owner:
                 meta["person_link_sources"] = source_rows([
                     (identity_owner[2], "", identity_owner[3])
@@ -837,6 +867,8 @@ cache_backfill 仅用于离线历史重算：旧类型只提示核对范围，�
               (identity_owner or (accepted["officer.name"] and accepted["person.dob"]))):
             # 同一档案只有一份唯一正面且该证件已与完整机读姓名配对时，照片可沿证件归属。
             meta["person_link"] = True
+            meta["person_link_basis"] = "unique_case_identity"
+            meta["person_link_confidence"] = .92
             if identity_owner:
                 meta["person_link_sources"] = source_rows([
                     (identity_owner[2], "", identity_owner[3])

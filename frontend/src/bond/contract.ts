@@ -156,7 +156,13 @@ export interface CaseSummary {
   updated_at?: string;
   deleted_at?: number;
   display_no?: string;
-  materials?: { state: "processing" | "review" | "complete"; missing: string[]; review: string[]; unclassified: number };
+  materials?: {
+    state: "processing" | "review" | "complete";
+    missing: string[];
+    review: string[];
+    unclassified: number;
+    auto_archive?: { state: "processing" | "blocked" | "review" | "ready"; ready: boolean; reasons: string[] };
+  };
 }
 
 export interface CaseDocument {
@@ -165,6 +171,10 @@ export interface CaseDocument {
   doc_type?: string;
   reviewed_type?: string | null;
   person_link?: boolean;
+  person_link_basis?: string;
+  person_link_confidence?: number;
+  classification_basis?: string[];
+  classification_confidence?: number;
   other_subject?: boolean;
   role?: string;
   engine?: string;

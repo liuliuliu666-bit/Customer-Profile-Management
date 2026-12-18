@@ -1,5 +1,6 @@
 """本机人物照片分类和同批证件照比对。仅保存结论和位置，特征留在内存。"""
 import json
+import os
 import re
 from functools import lru_cache
 from pathlib import Path
@@ -7,13 +8,95 @@ from pathlib import Path
 IMAGE_TYPES = {".jpg", ".jpeg", ".jfif", ".jpe", ".png", ".webp", ".bmp", ".tif", ".tiff"}
 MIN_SCORE = 0.60
 MIN_MARGIN = 0.12
+FACE_DETECTOR_MODEL = "face_detection_yunet_2023mar.onnx"
+FACE_AREA_RATIO = .04
+PORTRAIT_LABEL = re.compile(r"法人照片|人像|证件照|照片|photo_|selfie", re.I)
+# 照片背景、水印可以带少量文字；出现整份证件或业务表单的证据时仍让正文规则优先。
+DOCUMENT_TEXT = re.compile(
+    r"\b(?:INVOICE|RECEIPT|STATEMENT|AGREEMENT|CONTRACT|CERTIFICATE|APPLICATION|"
+    r"EMPLOYER\s+IDENTIFICATION|SOCIAL\s+SECURITY|ACCOUNT\s+NUMBER|POLICY|"
+    r"TAX\s+RETURN|W-?2|1040|EIN|SSN|MRZ)\b", re.I)
+
+
+def _model_directory(model_dir=None):
+    """返回本机 YuNet 模型目录；未部署时由 Haar 级联兜底。"""
+    candidates = []
+    if model_dir:
+        candidates.append(Path(model_dir))
+    if configured := os.environ.get("BOND_FACE_MODELS"):
+        candidates.append(Path(configured))
+    cwd = Path.cwd()
+    candidates.extend((cwd / ".local" / "face-models", cwd / "face-models"))
+    for directory in candidates:
+        detector = directory / FACE_DETECTOR_MODEL
+        if detector.is_file() and not detector.is_symlink():
+            return directory
+    return None
+
+
+def _dominant_faces(image, boxes):
+    """只保留占画面明显比例的近景脸，避免街景小人脸触发人物照片。"""
+    height, width = image.shape[:2]
+    area = max(1, width * height)
+    result = []
+    for box in boxes:
+        x, y, face_width, face_height = [float(value) for value in box[:4]]
+        if min(face_width, face_height) < 32 or face_width * face_height < area * FACE_AREA_RATIO:
+            continue
+        result.append((max(0.0, x), max(0.0, y), face_width, face_height))
+    return result
+
+
+def _rotate_image(image, rotation):
+    import numpy as np
+    return np.ascontiguousarray(np.rot90(image, rotation))
+
+
+def _yunet_dominant_faces(cv, image, directory):
+    detector = cv.FaceDetectorYN.create(
+        str(directory / FACE_DETECTOR_MODEL), "", (320, 320), .65, .3, 5000)
+    bgr = cv.cvtColor(image, cv.COLOR_RGB2BGR)
+    best = []
+    for rotation in range(4):
+        rotated = _rotate_image(bgr, rotation)
+        height, width = rotated.shape[:2]
+        detector.setInputSize((width, height))
+        try:
+            _, faces = detector.detect(rotated)
+        except Exception:
+            continue
+        if faces is None or not len(faces):
+            continue
+        dominant = _dominant_faces(rotated, faces)
+        if dominant and (not best or max(item[2] * item[3] for item in dominant) >
+                         max(item[2] * item[3] for item in best)):
+            best = dominant
+    return best
+
+
+def _haar_dominant_faces(cv, image):
+    gray = cv.cvtColor(image, cv.COLOR_RGB2GRAY)
+    classifier = cv.CascadeClassifier(str(Path(cv.data.haarcascades) / "haarcascade_frontalface_default.xml"))
+    if classifier.empty():
+        return []
+    best = []
+    for rotation in range(4):
+        rotated = cv.equalizeHist(_rotate_image(gray, rotation))
+        faces = classifier.detectMultiScale(rotated, scaleFactor=1.08, minNeighbors=5, minSize=(32, 32))
+        dominant = _dominant_faces(rotated, faces)
+        if dominant and (not best or max(item[2] * item[3] for item in dominant) >
+                         max(item[2] * item[3] for item in best)):
+            best = dominant
+    return best
 
 
 @lru_cache(maxsize=1)
 def portrait_capability():
-    """检查 OpenCV 与人物分类所需的本机检测级联。"""
+    """检查 OpenCV 与人物分类所需的本机人脸检测能力。"""
     try:
         import cv2
+        if _model_directory() is not None:
+            return "available"
         classifier = cv2.CascadeClassifier(str(Path(cv2.data.haarcascades) / "haarcascade_frontalface_default.xml"))
         return "unavailable" if classifier.empty() else "available"
     except (ImportError, AttributeError, OSError, RuntimeError):
@@ -23,7 +106,7 @@ def portrait_capability():
 def image_for_face(path, page=1):
     from PIL import Image, ImageOps
     import numpy as np
-    if path.suffix == ".pdf":
+    if path.suffix.lower() == ".pdf":
         import fitz
         with fitz.open(path) as pdf:
             source = pdf[page - 1]
@@ -39,42 +122,74 @@ def image_for_face(path, page=1):
     return np.asarray(image)
 
 
-def has_person_photo(path):
-    """人脸存在检测与身份比对是两项操作；这里只把照片从无正文中分开。"""
+def has_person_photo(path, model_dir=None):
+    """检测单张近景人脸；优先 YuNet，未部署模型时回退 Haar。"""
+    path = Path(path)
     if path.suffix not in IMAGE_TYPES:
         return False
     try:
         import cv2
-        import numpy as np
-        image = cv2.cvtColor(image_for_face(path), cv2.COLOR_RGB2GRAY)
-        detector = cv2.CascadeClassifier(str(Path(cv2.data.haarcascades) / "haarcascade_frontalface_default.xml"))
-        # 缩小后的街景也可能含小人脸。只将占画面明显比例的近景人脸归为人物照片。
-        for rotation in range(4):
-            rotated = cv2.equalizeHist(np.ascontiguousarray(np.rot90(image, rotation)))
-            faces = detector.detectMultiScale(rotated, scaleFactor=1.06, minNeighbors=5, minSize=(32, 32))
-            if any(width * height >= image.size * .04 for _, _, width, height in faces):
-                return True
-        return False
+        image = image_for_face(path)
+        directory = _model_directory(model_dir)
+        faces = _yunet_dominant_faces(cv, image, directory) if directory else _haar_dominant_faces(cv, image)
+        # 多张明显人脸的照片可能是合照，不直接作为法人单人人像自动归档。
+        return len(faces) == 1
     except Exception:
         return False
 
 
-def portrait_material(path, filename, rows, *, allow_unlabelled_text=False):
-    """其余图像以本机人像检测佐证照片。带字的入档照片另须明确文件名。"""
+def portrait_assessment(path, filename, rows, *, allow_unlabelled_text=True, model_dir=None):
+    """返回人物照片结论、依据和置信度；证件和正文信号始终优先单档归类。"""
     from backend.app.services import demo, intake_rules as rules
 
-    if path.suffix.lower() not in IMAGE_TYPES or rules.STATE_ID_HINT.search(filename):
-        return False
-    if (rows and not allow_unlabelled_text
-            and not re.search(r"法人照片|人像|证件照|照片|photo_|selfie", filename or "", re.I)):
-        return False
+    path = Path(path)
+
+    def reject(reason):
+        return {"is_portrait": False, "confidence": 0.0, "basis": [], "reason": reason}
+
+    if path.suffix.lower() not in IMAGE_TYPES:
+        return reject("not_image")
+    if rules.STATE_ID_HINT.search(filename or ""):
+        return reject("identity_filename_hint")
+    explicit_label = bool(PORTRAIT_LABEL.search(filename or ""))
+    if rows and not allow_unlabelled_text and not explicit_label:
+        return reject("unlabelled_text")
     # 即使外部命名为照片，证件标题、机读区、编号栏及侧别证据仍优先复核。
-    text = " ".join(rules.body(row.text) for row in rows)
-    if re.search(rf"(?:{demo.DRIVER}|{demo.PASSPORT}|{rules.STATE_ID}|\bP\s*<\s*[A-Z]{{3}})", text):
-        return False
+    lines = [text for row in rows if (text := rules.body(row.text))]
+    text = " ".join(lines)
+    if re.search(rf"(?:{demo.DRIVER}|{demo.PASSPORT}|{rules.STATE_ID}|\bP\s*<\s*[A-Z]{{3}}|"
+                 r"SOCIAL\s+SECURITY|EMPLOYER\s+IDENTIFICATION)", text):
+        return reject("identity_signals")
     if any(rules._AAMVA_SIGNAL.match(rules.body(row.text)) for row in rows):
-        return False
-    return not rules.license_side(rows, filename, evidence_only=True)[0] and has_person_photo(path)
+        return reject("license_signals")
+    if rules.license_side(rows, filename, evidence_only=True)[0]:
+        return reject("license_side")
+    if lines and not explicit_label:
+        # 允许背景或水印带少量文字；大段正文、表单词仍交由正文分类链路。
+        if len(lines) > 5 or len(text) > 220 or DOCUMENT_TEXT.search(text):
+            return reject("text_density")
+    if not has_person_photo(path, model_dir):
+        return reject("no_dominant_face")
+    basis = ["single_dominant_face", "no_identity_signals"]
+    if explicit_label:
+        basis.insert(0, "explicit_filename")
+    elif lines:
+        basis.append("short_background_text")
+    else:
+        basis.append("no_text")
+    return {
+        "is_portrait": True,
+        "confidence": .95 if explicit_label else .86 if lines else .90,
+        "basis": basis,
+        "reason": "portrait",
+    }
+
+
+def portrait_material(path, filename, rows, *, allow_unlabelled_text=True, model_dir=None):
+    """兼容布尔调用；允许随机文件名的人像在无证件/正文信号时自动归类。"""
+    return portrait_assessment(
+        path, filename, rows, allow_unlabelled_text=allow_unlabelled_text, model_dir=model_dir
+    )["is_portrait"]
 
 
 def approval(root, batch_id):

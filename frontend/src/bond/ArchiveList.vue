@@ -720,6 +720,8 @@ onBeforeUnmount(() => {
               <div v-if="row.materials.missing.length"><el-tag type="danger">缺 {{ row.materials.missing.join('、') }}</el-tag></div>
               <div v-for="item in row.materials.review" :key="item"><el-tag type="warning">{{ item }}</el-tag></div>
               <div v-if="row.materials.unclassified">{{ row.materials.unclassified }} 份材料类型待确认</div>
+              <div v-if="row.materials.auto_archive?.state === 'ready'"><el-tag type="success" effect="plain">自动归档就绪</el-tag></div>
+              <div v-else-if="row.materials.auto_archive?.state === 'blocked'"><el-tag type="danger" effect="plain">自动归档阻断</el-tag></div>
               <span v-if="row.materials.state === 'complete'">材料齐全</span>
               <router-link v-else :data-case-no="row.case_no" :to="detailLink(row.case_no, true)">补传材料</router-link>
             </template>

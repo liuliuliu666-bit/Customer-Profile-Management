@@ -271,11 +271,19 @@ class SortingStore:
                     document = {**item, **material_sorting.readings(item, raw)}
                     document["pages"] = len(raw["pages"])
                     sorting_identity.inspect(document, path)
-                    if document["kind"] in ("other", "image_unclassified") and sorting_photos.portrait_material(
-                            path, item["path"].rsplit("/", 1)[-1], document["rows"], allow_unlabelled_text=True):
-                        document["kind"] = "person_photo"
-                    elif document["kind"] == "other" and path.suffix in sorting_identity.IMAGES and len(raw["rows"]) <= 3:
-                        document["kind"] = "image_unclassified"
+                    if document["kind"] in ("other", "image_unclassified"):
+                        portrait = sorting_photos.portrait_assessment(
+                            path, item["path"].rsplit("/", 1)[-1], document["rows"],
+                            allow_unlabelled_text=True,
+                            model_dir=self.cases.root.parent / "face-models",
+                        )
+                        if portrait["is_portrait"]:
+                            document["kind"] = "person_photo"
+                            document["classification_confidence"] = portrait["confidence"]
+                            document["classification_basis"] = portrait["basis"]
+                        elif document["kind"] == "other" and path.suffix in sorting_identity.IMAGES and len(raw["rows"]) <= 3:
+                            document["kind"] = "image_unclassified"
+                            document["classification_basis"] = ["no_visual_match", "short_or_empty_text"]
                     if aid and document["kind"] in sorting_attachments.ADDRESS_KINDS:
                         address_inputs[document["id"]] = (raw, path)
                     elif aid and document["kind"] in intake_rules.CORPORATE:

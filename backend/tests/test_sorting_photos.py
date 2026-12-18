@@ -1,9 +1,12 @@
 """无生物样例的分拣关系回归，验证已授权范围、竞争候选和人员证据。"""
 from pathlib import Path
 from backend.tests.tempdir import temporary_directory
+from types import SimpleNamespace
 from unittest import TestCase
+from unittest.mock import patch
 import json
 
+from backend.app.services import sorting_photos
 from backend.app.services.sorting_photos import associate_photos, unique_match
 
 
@@ -45,3 +48,37 @@ class SortingPhotosTest(TestCase):
             run()
             self.assertEqual(photo["association"]["proofs"], ["D0002", "D0003"])
             self.assertIn("D0001", groups["C001"]["documents"])
+
+
+class PortraitAssessmentTest(TestCase):
+    def test_random_name_with_short_text_can_be_a_portrait(self):
+        rows = [SimpleNamespace(text="SAMPLE WATERMARK", page=1, location=1)]
+        with patch.object(sorting_photos, "has_person_photo", return_value=True):
+            result = sorting_photos.portrait_assessment(
+                Path("b49c9fc10d8d1a4370.jpg"), "b49c9fc10d8d1a4370.jpg", rows)
+        self.assertTrue(result["is_portrait"])
+        self.assertIn("short_background_text", result["basis"])
+        self.assertGreaterEqual(result["confidence"], .86)
+
+    def test_dense_text_and_identity_signals_do_not_become_portrait(self):
+        with patch.object(sorting_photos, "has_person_photo", return_value=True):
+            dense = sorting_photos.portrait_assessment(
+                Path("random.jpg"), "random.jpg",
+                [SimpleNamespace(text=f"LINE {index}", page=1, location=index) for index in range(1, 7)])
+            identity = sorting_photos.portrait_assessment(
+                Path("photo.jpg"), "photo.jpg",
+                [SimpleNamespace(text="SOCIAL SECURITY NUMBER", page=1, location=1)])
+        self.assertFalse(dense["is_portrait"])
+        self.assertEqual(dense["reason"], "text_density")
+        self.assertFalse(identity["is_portrait"])
+        self.assertEqual(identity["reason"], "identity_signals")
+
+    def test_only_one_dominant_face_counts(self):
+        import numpy as np
+        image = np.zeros((100, 100, 3), dtype=np.uint8)
+        self.assertEqual(len(sorting_photos._dominant_faces(
+            image, [(10, 10, 40, 40)])), 1)
+        self.assertEqual(len(sorting_photos._dominant_faces(
+            image, [(10, 10, 40, 40), (55, 55, 40, 40)])), 2)
+        self.assertEqual(len(sorting_photos._dominant_faces(
+            image, [(10, 10, 10, 10)])), 0)

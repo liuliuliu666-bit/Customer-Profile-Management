@@ -56,6 +56,18 @@ const canEdit = computed(() => can(session.state.user, "case.edit"));
 const canPackage = computed(() => can(session.state.user, "case.package"));
 const canCreate = computed(() => can(session.state.user, "case.create"));
 const checkNames: Record<string, string> = { error: "错误", warn: "警告", info: "提示", pass: "通过" };
+const classificationBasisLabels: Record<string, string> = {
+  single_dominant_face: "单人近景", no_identity_signals: "无证件信号", short_background_text: "含少量背景文字",
+  no_text: "无正文", explicit_filename: "明确命名", portrait_visual: "人像检测"
+};
+const personLinkLabels: Record<string, string> = {
+  exact_person_match: "姓名与出生日期一致", fuzzy_person_match: "姓名 OCR 容错匹配",
+  unique_case_identity: "本档唯一证件", dob_mismatch: "出生日期不一致", name_mismatch: "姓名不一致",
+  identity_fields_missing: "证件姓名或出生日期缺失", ssn_person_record_missing: "SSN 未读出姓名与出生日期"
+};
+function classificationBasis(doc: CaseDocument) {
+  return (doc.classification_basis || []).map(item => classificationBasisLabels[item] || item).join(" · ");
+}
 const documentOCRLabels = {
   processing_limit: "超出处理限制", unreadable: "文件损坏、加密或无法安全解码",
   ocr_failed: "本地 OCR 执行失败", original_changed: "原件缺失或摘要已变化",
@@ -363,6 +375,11 @@ onBeforeUnmount(() => active?.abort());
                 <p v-if="data.case.materials.missing.length">缺 {{ data.case.materials.missing.join('、') }}</p>
                 <p v-if="data.case.materials.review.length">{{ data.case.materials.review.join('、') }}</p>
                 <p v-if="data.case.materials.unclassified">{{ data.case.materials.unclassified }} 份材料类型待确认，仍会随包导出。</p>
+                <p v-if="data.case.materials.auto_archive">
+                  <el-tag v-if="data.case.materials.auto_archive.state === 'ready'" type="success" effect="plain">可自动归档</el-tag>
+                  <el-tag v-else-if="data.case.materials.auto_archive.state === 'blocked'" type="danger" effect="plain">自动归档阻断</el-tag>
+                  <el-tag v-else-if="data.case.materials.auto_archive.state === 'review'" type="warning" effect="plain">自动归档前需复核</el-tag>
+                </p>
               </template>
             </div>
             <DocumentViewer :key="caseNo" ref="viewer" :documents="data.documents || []" />
@@ -389,6 +406,14 @@ onBeforeUnmount(() => active?.abort());
                     {{ [doc.engine, doc.created_at && formatDateTime(doc.created_at)].filter(Boolean).join(" · ") }}
                   </small>
                   <small v-if="doc.ocr_status" class="subtle">{{ documentOCRLabels[doc.ocr_status] }}</small>
+                  <small v-if="doc.classification_confidence != null" class="subtle">
+                    自动分类 {{ Math.round(doc.classification_confidence * 100) }}%
+                    <template v-if="classificationBasis(doc)"> · {{ classificationBasis(doc) }}</template>
+                  </small>
+                  <small v-if="doc.person_link_basis" class="subtle">
+                    人员归属：{{ personLinkLabels[doc.person_link_basis] || doc.person_link_basis }}
+                    <template v-if="doc.person_link_confidence != null">（{{ Math.round(doc.person_link_confidence * 100) }}%）</template>
+                  </small>
                   <el-tag v-if="doc.other_subject" size="small" type="warning" effect="plain">同档其他主体材料</el-tag>
                   <div class="case-document-actions">
                     <select v-if="localRecognition" :value="doc.doc_type || 'other'" :disabled="changingMaterialType"

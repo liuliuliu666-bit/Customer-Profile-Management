@@ -3,6 +3,14 @@
 > 负责人离职完整交接见 [`docs/PROJECT-HANDOFF-20261201.md`](docs/PROJECT-HANDOFF-20261201.md)。接手先阅读该文件和未提交 WIP 快照。
 > 新 GPT 会话直接按 [`docs/AI-SESSION-HANDOFF.md`](docs/AI-SESSION-HANDOFF.md) 开场。
 
+## 2026-12-18 自动识别与归档判定增强
+
+- P0：单档与分拣统一使用 `portrait_assessment()`，随机文件名、≤5 行/220 字符背景文的单人近景可在无证件/表单信号时自动归为 `person_photo`；接入本机 YuNet 权重目录，未部署时回退 Haar，多张明显人脸和大段正文不自动归类。详情与材料列表记录分类置信度、依据和人员归属置信度。
+- P1：护照 TD3 行二支持 OCR 数字/字母混淆的校验位修复、末尾填充符容错和带空格机读姓名；SSN 归属要求唯一证件、出生日期精确一致，姓名支持规范化/相似度容错，并记录 `person_link_basis`/`person_link_confidence`。多证件或日期冲突仍待确认。
+- P2：地址优先比较 EIN 主地址，忽略不同通讯地址；登记地址合并章程、登记回执、信息声明的同主体主要地址，多候选/冲突继续待核；公司地址表截图在识别后按正文复核，`Found 0 companies` 等查询结果改归查重并留提示。
+- P3：`case_requirements.summarize()` 增加 `materials.auto_archive`（`processing`/`blocked`/`review`/`ready`），综合缺件、类型未确认、归属待核、地址、校验错误和高风险提醒判定；列表和详情显示自动归档状态。自动归档仅表示可进入后续归档动作，不改变原件、导出或人工权限边界。
+- 验证：`.venv\Scripts\python.exe -m unittest discover -s backend/tests`（478 项通过）；`pnpm test`（85 项通过）、`pnpm typecheck`、`pnpm build` 通过。真实授权材料与 YuNet 权重仍需在部署环境补跑验收；99 地址表截图的真实 OCR 内容仍需业务确认。
+
 ## 2026-12-18 GLM-5.3-Flash 与 PP-OCRv6 识别增强
 
 - 泛化 OpenAI 兼容视觉配置：新增 `BOND_VISION_*`，保留 `BOND_SORT_QWEN_*` 兼容；支持

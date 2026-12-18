@@ -341,9 +341,12 @@ def label_present(rows, *keywords):
 
 
 def mrz_holder(rows):
-    """护照机读区先姓后名，用“<”分隔；只在完整解析出两段时采用。"""
+    """护照机读区先姓后名，用“<”分隔；支持 OCR 空格和常见数字混淆。"""
+    fixes = str.maketrans({"0": "O", "1": "I", "2": "Z", "5": "S", "6": "G", "7": "T", "8": "B"})
     for row in rows:
-        match = re.search(r"P<[A-Z]{3}([A-Z<]{5,})", row.text.upper())
+        # 机读区在拍摄件中可能被 OCR 拆出空格，先按固定字符集还原，再拆姓/名。
+        token = re.sub(r"\s+", "", row.text.upper()).translate(fixes)
+        match = re.search(r"P<[A-Z]{3}([A-Z<]{5,})", token)
         if not match:
             continue
         parts = match[1].split("<<")

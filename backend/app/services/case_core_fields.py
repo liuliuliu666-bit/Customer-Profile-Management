@@ -578,27 +578,54 @@ def notice_fields(rows):
 
 
 def passport_mrz(rows, today):
-    """沿用旧 TD3 位置和校验位。两项各自通过校验才为相应字段产生候选。"""
+    """沿用旧 TD3 位置和校验位；对常见 OCR 字符混淆做校验位保护的修复。"""
+    digit_fix = {"O": "0", "Q": "0", "D": "0", "I": "1", "L": "1",
+                 "Z": "2", "S": "5", "B": "8", "G": "6", "T": "7"}
+    letter_fix = {"0": "O", "1": "I", "2": "Z", "5": "S", "6": "G", "8": "B", "7": "T"}
+
     def checksum(value):
         total = sum((ord(c) - 55 if c.isalpha() else 0 if c == "<" else int(c)) * (7, 3, 1)[i % 3]
                     for i, c in enumerate(value))
         return str(total % 10)
 
+    def normalize_line2(text):
+        token = re.sub(r"\s+", "", rules.body(text)).upper()
+        # 护照第二行末尾常为填充符；OCR 少读一个末尾 < 时只补齐固定尾位。
+        if len(token) == 43:
+            token += "<"
+        if len(token) != 44:
+            return None
+        chars = list(token)
+        for position in (9, *range(13, 20), *range(21, 28), 42, 43):
+            chars[position] = digit_fix.get(chars[position], chars[position])
+        for position in range(10, 13):
+            chars[position] = letter_fix.get(chars[position], chars[position])
+        token = "".join(chars)
+        return token if re.fullmatch(
+            r"[A-Z0-9<]{10}[A-Z]{3}\d{7}[MFX<0-9]\d{7}[A-Z0-9<]{16}", token) else None
+
     passports = set()
+    normalized_rows = []
     for row in rows:
-        token = re.sub(r"\s+", "", rules.body(row.text))
+        token = re.sub(r"\s+", "", rules.body(row.text)).upper()
         # 行一被 OCR 截断时（实测 44 字符仅读到 32），行二完整且各项校验位自证
         # 也足以确认机读区；出生日期、到期日与号码各自独立校验。
-        if (re.fullmatch(r"P<[A-Z]{3}[A-Z<]{39}", token)
-                or re.fullmatch(r"[A-Z0-9<]{10}[A-Z]{3}\d{7}[MFX<]\d{7}[A-Z0-9<]{16}", token)):
+        line2 = normalize_line2(row.text)
+        if re.fullmatch(r"P<[A-Z]{3}[A-Z<]{39}", token) or line2:
             passports.add(row.page)
-    for row in rows:
-        token = re.sub(r"\s+", "", rules.body(row.text))
-        if row.page not in passports or not re.fullmatch(
-                r"[A-Z0-9<]{10}[A-Z]{3}\d{7}[MFX<]\d{7}[A-Z0-9<]{16}", token):
+        if line2:
+            normalized_rows.append((row, line2))
+    str_fixes = str.maketrans({"O": "0", "Q": "0", "D": "0", "I": "1", "L": "1",
+                               "Z": "2", "S": "5", "B": "8", "G": "6", "T": "7"})
+    for row, token in normalized_rows:
+        if row.page not in passports:
             continue
-        number, dob = token[:9], token[13:19]
-        if checksum(number) == token[9] and (value := normal_value("id_number", number.rstrip("<"))):
+        # 证件号中的字母与数字可能混淆；只接受校验位验证通过的修复候选。
+        raw_number = token[:9]
+        number = next((candidate for candidate in (raw_number, raw_number.translate(str_fixes))
+                       if checksum(candidate) == token[9]), None)
+        dob = token[13:19]
+        if number and (value := normal_value("id_number", number.rstrip("<"))):
             yield "id_number", value, [row]
         if checksum(dob) == token[19]:
             year = today.year // 100 * 100 + int(dob[:2])

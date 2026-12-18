@@ -22,6 +22,12 @@
 
 人物照片不记为 OCR 失败。只有运营在当前批次对应的 `sorting/photo-match-approved.json` 登记批准引用和获准照片／证件摘要（字段 `batch`、`approval_ref`、`photos`、`identities`），并部署本机 YuNet、SFace 权重时，才进行同批本地比对。权重放在 `.local/face-models/`，文件为 `face_detection_yunet_2023mar.onnx`、`face_recognition_sface_2021dec.onnx`。只接受唯一可靠匹配且已存在人员—公司证据的证件，低质量或有竞争的候选保持待关联；人脸特征仅在内存。[OpenCV 本机模型说明](https://legacy-docs.opencv.org/4.x/d0/dd4/tutorial_dnn_face.html)
 
+## 自动分类口径补充（2026-12-18）
+
+- 人物照片分类与单档共用 `portrait_assessment()`，允许随机文件名和少量背景文字进入本机人脸检测；证件/表单信号、多人近景和大段正文优先保留其他类型。YuNet 权重存在时优先使用，否则回退 Haar。
+- SSN 归属按唯一证件、出生日期精确一致和姓名 OCR 容错匹配核验，并向对账记录 `person_link_basis`、`person_link_confidence`；两名以上证件或日不一致仍待确认。
+- 地址表截图在识别阶段按正文复核类型，`Found 0 companies` 等查询结果归为查重而非街景；地址自动结论仍只比较同一公司的权威正文材料。
+
 ## 业务核对清单
 
 | 材料相对路径／ID | 业务期望公司及辨别编号 | 业务期望去向 | 业务依据页或行 | 系统建议／状态 | 人工核对结果 | 备注 |

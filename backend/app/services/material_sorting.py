@@ -6,7 +6,7 @@
 from collections import defaultdict
 import re
 
-from backend.app.services import demo, intake_rules, local_recognition, sorting_attachments, sorting_subject
+from backend.app.services import case_requirements, demo, intake_rules, local_recognition, sorting_attachments, sorting_subject
 
 CORPORATE = intake_rules.CORPORATE
 IDENTITY = intake_rules.IDENTITY
@@ -188,7 +188,7 @@ def group_documents(documents, today):
             continue
         for doc in sources:
             for value, rows in [*doc.get("parties", []), *doc.get("person_rows", [])]:
-                key = sorting_subject.person_key(value)
+                key = case_requirements.person_name_key(value)
                 if len(key) >= 2:
                     people[key].setdefault(group_id, (doc["id"], rows))
 
@@ -219,7 +219,7 @@ def group_documents(documents, today):
             if (refs or field(doc, "registration")) and not matches:
                 doc["review_reason"] = "no_corroboration"
                 continue
-            key = sorting_subject.person_key(holder)
+            key = case_requirements.person_name_key(holder)
             relations = relations_for(key, people)
             choices = set(relations) & matches if matches else set(relations)
             if len(choices) == 1:
@@ -245,7 +245,7 @@ def group_documents(documents, today):
                 doc["review_reason"] = "no_corroboration"
                 continue
             name, note_rows = person
-            relations = relations_for(sorting_subject.person_key(name), people)
+            relations = relations_for(case_requirements.person_name_key(name), people)
             if len(relations) == 1:
                 group_id = next(iter(relations))
                 group = groups[group_id]
@@ -254,8 +254,8 @@ def group_documents(documents, today):
                     attach(doc, group, group_id, "located_person_record_relationship",
                            [proof_id, *(other["id"] for other in documents
                                         if other["kind"] == "contact_note" and other.get("person") and
-                                        sorting_subject.person_key(other["person"][0]) ==
-                                        sorting_subject.person_key(name))])
+                                        case_requirements.person_name_key(other["person"][0]) ==
+                                        case_requirements.person_name_key(name))])
                     doc["association"]["references"] = evidence_rows(proof_id, rows) + evidence_rows(
                         doc["id"], note_rows)
             elif len(relations) > 1:
@@ -351,13 +351,14 @@ def attach_exceptions(documents, groups, sources, people):
                 continue
             name, labels, dates = person
             doc["observations"] = evidence_rows(doc["id"], [*labels, *dates.values()])
-            name_key = sorting_subject.person_key(name)
-            relations = people.get(name_key, {})
+            name_key = case_requirements.person_name_key(name)
+            relations = relations_for(name_key, people) if name_key else {}
             doc["candidates"] = [{"group": group, "basis": "person_name_only",
                                   "evidence": evidence_rows(proof[0], proof[1]) + evidence_rows(doc["id"], labels)}
                                  for group, proof in relations.items()]
-            matches = [front for front in fronts if len(dates) == 1 and front.get("_dob", (None,))[0] in dates
-                       and sorting_subject.person_key(field(front, "holder")) == name_key]
+            matches = [front for front in fronts
+                       if case_requirements.person_match_detail(
+                           doc["rows"], field(front, "holder"), front.get("_dob", (None,))[0])["matched"]]
             if len(matches) != 1 or len(relations) != 1:
                 continue
             front = matches[0]

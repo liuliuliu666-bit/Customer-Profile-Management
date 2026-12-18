@@ -778,7 +778,7 @@ onBeforeUnmount(() => {
 <template>
   <section class="address-page">
     <header class="address-head">
-      <div><h1>地址核验</h1><p>只比较同一公司 EIN 税号信与章程主要办公地址。</p></div>
+      <div><h1>地址核验</h1><p>只比较同一公司 EIN 税号信与章程/登记材料主要办公地址。</p></div>
       <div class="address-head-actions">
         <el-button v-if="canAuto" size="large" class="address-auto-master"
           :type="autoEnabled ? 'danger' : 'primary'"
@@ -1174,7 +1174,7 @@ onBeforeUnmount(() => {
           </section>
           <div class="address-evidence">
             <article v-for="(evidence, index) in selectedEvidence" :key="evidence.document_id + evidence.field_key">
-              <h3>{{ index === 0 ? "EIN 税号信地址" : "章程主要办公地址" }}</h3>
+              <h3>{{ index === 0 ? "EIN 税号信地址" : "登记材料主要办公地址" }}</h3>
               <p>{{ evidence.value }}<small v-if="evidence.confidence"> · 评分 {{ evidence.confidence }}</small></p>
               <div class="address-image">
                 <img :src="pageImage(evidence)" :alt="evidence.value" />
