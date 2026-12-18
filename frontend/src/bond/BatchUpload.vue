@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, ref, shallowRef, watch } from "vue";
 import { maxBatchCases, syntheticBatchFiles, type DirectoryGroup } from "./batch-directory";
+import { containerPreviewNotice, containerStatusLabel } from "./batch-container";
 import { describeRecognitionFailure } from "./batch-errors";
 import { fileIsReady } from "./batch-transfer";
 import { caseDetailPath, caseTypeLabel, formatDateTime } from "./contract";
@@ -12,7 +13,7 @@ import { localRecognition } from "./recognition-mode";
 
 const { available, remote, directory, caseType, note, batchName, archiveName, phase, error, notice, storageNotice, fileErrors, caseErrors, caseIssues, activeFile, activeCase,
   active, working, folders, created, ready, validated, preserveOriginal, extraFolders, selectionWarnings, selectionExclusions, processing, processingFiles, received,
-  sheetFile, sheetReady, sheetParsed, selectSheet,
+  sheetFile, sheetReady, sheetParsed, selectSheet, uploadMode, container, containerFile, containerPreview, selectContainer, setUploadMode, discardContainer, runContainer, confirmContainer,
   restore, selectFiles, selectMaterials, selectGroups, removeDirectory, confirmOriginalFolders, run, pause, cancelPreparation, updateBatch, refreshRecognition, deleteBatch, deleteBatches, reset } = useBatchUpload();
 const demo = import.meta.env.VITE_BOND_DEMO === "1";
 const acceptance = import.meta.env.VITE_BOND_LOCAL_RECOGNITION === "acceptance";
@@ -44,9 +45,10 @@ const dropError = ref("");
 const folderPicker = ref<HTMLInputElement>();
 const parentPicker = ref<HTMLInputElement>();
 const sheetPicker = ref<HTMLInputElement>();
+const containerPicker = ref<HTMLInputElement>();
 const parentSelection = shallowRef<ReturnType<typeof intakeFolders>>();
 const expandedFiles = ref(new Set<string>());
-const compactFiles = computed(() => (remote.value?.total_cases ?? folders.value.length) >= 500);
+const compactFiles = computed(() => (remote.value?.total_cases ?? containerPreview.value?.cases.length ?? folders.value.length) >= 500);
 const headingRef = ref<HTMLElement>();
 const operationRef = ref<HTMLElement>();
 const showJumpControls = ref(false);
@@ -66,12 +68,19 @@ const selected = computed(() => ({
   files: folders.value.reduce((count, group) => count + group.files.length, 0),
   bytes: folders.value.reduce((sum, group) => sum + group.files.reduce((bytes, item) => bytes + item.file.size, 0), 0)
 }));
-const excluded = computed(() => [...selectionExclusions.value, ...directory.value.flatMap(group => group.rejected.map(item => ({
-  path: group.key + "/" + item.relativePath, reason: item.reason
-})))]);
+const excluded = computed(() => [
+  ...(containerPreview.value?.excluded ?? []),
+  ...selectionExclusions.value,
+  ...directory.value.flatMap(group => group.rejected.map(item => ({
+    path: group.key + "/" + item.relativePath, reason: item.reason
+  })))
+]);
+const containerSummary = computed(() => containerPreview.value ? containerPreviewNotice(containerPreview.value) : "");
+const sheetKindLabels: Record<string, string> = { smarty: "地址查验截图", street_view: "街景截图", duplicate_check: "查重截图" };
 const busyText = computed(() => ({
   idle: "", restoring: "正在读取可恢复批次", preparing: "正在整理目录和准备图片",
-  checking: "正在核对文件 SHA-256", uploading: "正在分片上传并逐案创建档案",
+  checking: "正在核对文件 SHA-256",
+  uploading: uploadMode.value === "container" ? "正在分片上传并解析 ZIP 容器" : "正在分片上传并逐案创建档案",
   pausing: "正在同步服务端进度", saving: "正在提交批次操作"
 })[phase.value]);
 const batchLabels: Record<string, string> = { uploading: "可继续上传", failed: "待恢复", completed: "批次已完成", cancelled: "批次已取消", expired: "批次已过期" };
@@ -107,6 +116,40 @@ function chooseSheet(event: Event) {
   const file = input.files?.[0];
   input.value = "";
   selectSheet(file);
+}
+
+function syntheticContainerFile() {
+  return new File(["SYNTHETIC ZIP CONTAINER — mock backend preview"], "BOND合成容器.zip",
+    { type: "application/zip", lastModified: 1 });
+}
+
+function chooseContainer(event: Event) {
+  const input = event.target as HTMLInputElement;
+  const files = Array.from(input.files ?? []);
+  input.value = "";
+  if (!files.length) return;
+  if (files.length !== 1) {
+    dropError.value = "一次只能选择一个 ZIP 容器文件";
+    return;
+  }
+  dropError.value = "";
+  selectContainer(files[0]);
+}
+
+function useContainerSelection(selection: MaterialSelection) {
+  dropError.value = "";
+  if (selection.entries.length !== 1) {
+    dropError.value = "一次只能选择一个 ZIP 容器文件";
+    return;
+  }
+  selectContainer(selection.entries[0]?.file);
+}
+
+function switchUploadMode(mode: "folder" | "container") {
+  dropError.value = "";
+  parentSelection.value = undefined;
+  selectionMode.value = "companies";
+  setUploadMode(mode);
 }
 
 function choose(event: Event) {
@@ -246,27 +289,32 @@ watch(() => remote.value?.token, token => {
         <el-button v-if="remote && localRecognition" :disabled="working" @click="refreshRecognition()">刷新识别状态</el-button>
         <el-button v-if="remote" type="danger" plain :disabled="working" @click="deleteTarget = remote.token; deleteConfirm = true">删除此批次</el-button>
       </div>
-      <p v-if="available.length && !remote" class="subtle">请选择一个批次续传，或选择文件夹准备新批次。</p>
+      <p v-if="available.length && !remote" class="subtle">请选择一个批次续传，或选择上传方式准备新批次。</p>
       <div class="bond-upload-fields">
         <label>公司类型
-          <select v-model="caseType" name="case_type" :disabled="working || !!remote">
+          <select v-model="caseType" name="case_type" :disabled="working || !!remote || Boolean(container)">
             <option disabled value="">请选择</option>
             <option value="own">自有公司</option>
             <option value="client">客户公司</option>
           </select>
         </label>
         <label>批次备注
-          <input v-model="note" :disabled="working || !!remote" maxlength="500" placeholder="选填，随来源目录名一起保存" />
+          <input v-model="note" :disabled="working || !!remote || Boolean(container)" maxlength="500" placeholder="选填，随来源目录名一起保存" />
         </label>
         <label v-if="!remote">首次日期大档案名称
-          <input v-model="archiveName" name="archive_name" maxlength="120" placeholder="当天首次生效，留空使用日期" />
+          <input v-model="archiveName" name="archive_name" maxlength="120" :disabled="working || Boolean(container)" placeholder="当天首次生效，留空使用日期" />
         </label>
         <label v-if="!remote">首次日期批次名称
-          <input v-model="batchName" name="batch_name" maxlength="120" placeholder="当天该类型首次生效，留空自动生成" />
+          <input v-model="batchName" name="batch_name" maxlength="120" :disabled="working || Boolean(container)" placeholder="当天该类型首次生效，留空自动生成" />
         </label>
       </div>
       <p v-if="!remote" class="subtle">客户公司和自有公司会进入当天大档案下的不同子档案；批次名称只对当前公司类型生效。</p>
-      <template v-if="!remote || active">
+      <fieldset v-if="!remote" class="bond-folder-mode" :disabled="working || reading">
+        <legend>上传方式</legend>
+        <label><input type="radio" name="batch-source" value="folder" :checked="uploadMode === 'folder'" :disabled="working || reading" @change="switchUploadMode('folder')" /> 文件夹 + 公司地址表</label>
+        <label><input type="radio" name="batch-source" value="container" :checked="uploadMode === 'container'" :disabled="working || reading" @change="switchUploadMode('container')" /> 单个 ZIP 容器</label>
+      </fieldset>
+      <template v-if="(!remote || active) && uploadMode === 'folder'">
         <fieldset class="bond-folder-mode" :disabled="working || reading">
           <legend>按什么方式分组</legend>
           <label><input v-model="selectionMode" type="radio" name="batch-folder-mode" value="companies" /> 独立公司目录</label>
@@ -301,7 +349,23 @@ watch(() => remote.value?.token, token => {
           <el-button v-if="active" link type="primary" :disabled="working || reading" @click="selectFiles(syntheticBatchFiles(true))">选择修改过的合成批次</el-button>
         </div>
       </template>
-      <label v-if="!remote || active" class="bond-batch-original">
+      <template v-else-if="!remote && uploadMode === 'container'">
+        <div>
+          <MaterialDropArea :disabled="working || reading" label="拖入 ZIP 容器，或点击选择"
+            picker-label="选择 ZIP 容器"
+            hint="一个 ZIP 可包含多家公司目录；上传后先预览分组、重复、损坏和未知项，确认后才创建档案。"
+            @pick="containerPicker?.click()" @selected="useContainerSelection" @error="dropError = $event" @reading="reading = $event">
+            <input ref="containerPicker" type="file" name="batch-container" accept=".zip,application/zip" hidden
+              :disabled="working || reading" @change="chooseContainer" />
+          </MaterialDropArea>
+          <p v-if="containerFile" class="subtle">ZIP 容器：{{ containerFile.name }} · {{ sizeLabel(containerFile.size) }}<template v-if="container"> · {{ containerStatusLabel(container.status) }} · 已接收 {{ sizeLabel(container.uploaded_bytes) }}</template></p>
+          <p v-else class="subtle">外层 ZIP 只做安全展开和预览；识别、归属、地址证据、人工复核与材料包导出继续复用现有链路。</p>
+          <div v-if="demo" class="bond-batch-demo-actions">
+            <el-button link type="primary" :disabled="working || reading" @click="selectContainer(syntheticContainerFile())">使用合成 ZIP 容器</el-button>
+          </div>
+        </div>
+      </template>
+      <label v-if="(!remote && uploadMode === 'folder') || (remote && active)" class="bond-batch-original">
         <input v-model="preserveOriginal" type="checkbox" :disabled="localRecognition || working || !!remote || !!directory.length" /> 原样上传图片
       </label>
       <ul v-if="selectionWarnings.length" class="bond-selection-warnings" aria-label="目录选择提示">
@@ -321,7 +385,7 @@ watch(() => remote.value?.token, token => {
       </ul>
     </div>
 
-    <template v-if="!remote">
+    <template v-if="!remote && uploadMode === 'folder'">
       <section v-for="group in folders" :key="group.key" class="archive-card case-panel bond-batch-group">
         <div class="case-panel-title">
           <div><h2>{{ group.name }}</h2><span class="subtle">{{ group.files.length }} 份 · {{ sizeLabel(group.files.reduce((sum, item) => sum + item.file.size, 0)) }}</span></div>
@@ -333,6 +397,43 @@ watch(() => remote.value?.token, token => {
           <li v-for="(item, index) in group.files" :key="index">
             <span>{{ item.relativePath }}</span>
             <span>{{ item.file.size ? sizeLabel(item.file.size) : "0 B · 空文件，上传后记为待补充" }}</span>
+          </li>
+        </ul>
+      </section>
+    </template>
+
+    <template v-if="!remote && uploadMode === 'container' && containerPreview">
+      <section class="archive-card case-panel bond-batch-group">
+        <div class="case-panel-title">
+          <div><h2>容器解析预览</h2><span class="subtle">{{ containerSummary }}</span></div>
+          <el-tag :type="container?.status === 'problem' ? 'danger' : 'info'">{{ containerStatusLabel(container?.status || "") }}</el-tag>
+        </div>
+        <ul v-if="containerPreview.warnings.length" class="bond-selection-warnings" aria-label="容器预览提示">
+          <li v-for="(warning, index) in containerPreview.warnings" :key="index">{{ warning }}</li>
+        </ul>
+        <p v-if="containerPreview.sheet" class="subtle">公司地址表：{{ containerPreview.sheet.original_name }} · {{ containerPreview.sheet.rows }} 行；将按表格行序建档，并把行内截图随档保存。</p>
+        <p v-else class="subtle">未包含公司地址表：将按公司目录顺序建档；各公司目录里的查重、地址查验、街景截图会同步归档。</p>
+      </section>
+      <section v-for="group in containerPreview.cases" :key="group.folder_key" class="archive-card case-panel bond-batch-group">
+        <div class="case-panel-title">
+          <div><h2>{{ group.folder_name }}</h2><span class="subtle">{{ group.file_count }} 份 · {{ sizeLabel(group.total_bytes) }}</span></div>
+        </div>
+        <el-button v-if="compactFiles" link type="primary" :aria-expanded="expandedFiles.has(group.folder_key)"
+          @click="toggleFiles(group.folder_key)">{{ expandedFiles.has(group.folder_key) ? "收起文件明细" : "查看文件明细" }}</el-button>
+        <ul v-if="!compactFiles || expandedFiles.has(group.folder_key)" class="bond-batch-files">
+          <li v-for="file in group.files" :key="file.token">
+            <span>{{ file.relative_path }}</span>
+            <span>{{ file.status === "problem" ? (file.error || "待补充") : sizeLabel(file.size) }}<template v-if="file.sheet_kind"> · {{ sheetKindLabels[file.sheet_kind] }}</template></span>
+          </li>
+        </ul>
+      </section>
+      <section v-if="containerPreview.duplicates.length" class="archive-card case-panel">
+        <h2>重复内容 <small>{{ containerPreview.duplicates.length }} 组</small></h2>
+        <p class="subtle">这些成员字节相同；导入后仍按原公司归属，同档重复由现有入档流程去重并留回执。</p>
+        <ul class="bond-batch-files">
+          <li v-for="duplicate in containerPreview.duplicates" :key="duplicate.sha256">
+            <span>{{ duplicate.paths.join(" / ") }}</span>
+            <span>SHA-256 {{ duplicate.sha256.slice(0, 12) }}…</span>
           </li>
         </ul>
       </section>
@@ -392,6 +493,10 @@ watch(() => remote.value?.token, token => {
         <span>{{ processing.name }} · {{ processing.doneFiles }} / {{ processing.totalFiles }} 份 · {{ sizeLabel(processing.doneBytes) }} / {{ sizeLabel(processing.totalBytes) }}</span>
         <el-progress :percentage="percent(processing.doneBytes, processing.totalBytes)" />
       </div>
+      <div v-if="!remote && uploadMode === 'container' && container" class="bond-batch-work-progress" aria-label="ZIP 容器上传进度">
+        <span>{{ containerStatusLabel(container.status) }} · 已接收 {{ sizeLabel(container.uploaded_bytes) }} / {{ sizeLabel(container.size) }}</span>
+        <el-progress :percentage="percent(container.uploaded_bytes, container.size)" />
+      </div>
       <p v-if="error" class="bond-batch-error-summary" role="alert">{{ error }}</p>
       <a v-if="error.includes('新标签页')" href="/login" target="_blank" rel="noopener">打开登录页</a>
       <el-alert v-if="notice" :title="notice" type="info" :closable="false" show-icon />
@@ -400,12 +505,13 @@ watch(() => remote.value?.token, token => {
         <p>所选目录多出 {{ extraFolders.length }} 个档案目录。{{ extraFolders.slice(0, 4).join("、") }}</p>
         <el-button :disabled="working" @click="confirmOriginalFolders">确认仅续传原批次目录</el-button>
       </div>
-      <div v-if="!remote && selected.files" class="bond-batch-summary">
+      <div v-if="!remote && uploadMode === 'folder' && selected.files" class="bond-batch-summary">
         拟创建 {{ folders.length }} 个档案 · {{ selected.files }} 份材料 · {{ sizeLabel(selected.bytes) }}
         <span>已选 {{ folders.length }} / {{ maxBatchCases }}</span>
       </div>
       <div v-if="remote" class="bond-batch-summary" aria-label="批次进度">
         <strong>{{ batchLabels[remote.status] || remote.status }}</strong>
+        <span v-if="remote.source === 'container'">ZIP 容器：{{ remote.source_name || "已导入" }} · </span>
         <span>已创建 {{ created }} / {{ remote.total_cases }} 个档案 · 已接收 {{ sizeLabel(received) }} / {{ sizeLabel(remote.total_bytes) }}</span>
       </div>
       <div v-if="remote?.accounting" class="bond-batch-summary" aria-label="批次对账">
@@ -423,19 +529,28 @@ watch(() => remote.value?.token, token => {
                      :to="{ name: 'batch-archives', params: { batchId: String(remote.archive_batch_id) } }">
           查看本批次档案
         </router-link>
-        <p v-if="!remote && directory.length && (!sheetReady || !caseType)" class="subtle" role="note" style="margin-right: auto;">
+        <p v-if="!remote && uploadMode === 'folder' && directory.length && (!sheetReady || !caseType)" class="subtle" role="note" style="margin-right: auto;">
           {{ !caseType
             ? "还差一步：请先在上方「公司类型」下拉框选择类型，才能创建批次。"
             : "还差一份材料：请在上方「公司地址表」窗口选择地址表文件（xlsx 或 xlsm 任选其一），材料目录与地址表都传齐后才能创建批次。" }}
         </p>
-        <el-button v-if="!remote && directory.length" :disabled="working || reading" @click="reset">清空选择</el-button>
+        <p v-if="!remote && uploadMode === 'container' && !caseType" class="subtle" role="note" style="margin-right: auto;">
+          还差一步：请先在上方「公司类型」下拉框选择类型，再上传或确认 ZIP 容器。
+        </p>
+        <el-button v-if="!remote && uploadMode === 'container' && (containerFile || container)" :disabled="working || reading" @click="discardContainer">清空容器</el-button>
+        <el-button v-if="!remote && uploadMode === 'folder' && directory.length" :disabled="working || reading" @click="reset">清空选择</el-button>
         <el-button v-if="processingFiles" @click="cancelPreparation">取消准备或校验</el-button>
         <el-button v-if="phase === 'uploading'" @click="pause">暂停上传</el-button>
         <el-button v-if="active && !working" type="danger" plain @click="cancelConfirm = true">取消批次</el-button>
-        <el-button v-if="(demo || acceptance) && !remote && selected.files" :disabled="!ready || reading" @click="run(true)">上传一个分片后暂停</el-button>
-        <el-button v-if="!remote || active" type="primary" :disabled="!ready || reading" @click="run()">
-          {{ remote ? "继续断点上传" : "创建批次并上传" }}
+        <el-button v-if="(demo || acceptance) && !remote && uploadMode === 'folder' && selected.files" :disabled="!ready || reading" @click="run(true)">上传一个分片后暂停</el-button>
+        <el-button v-if="remote && active" type="primary" :disabled="!ready || reading" @click="run()">
+          {{ remote.source === "container" ? "继续建档并识别" : "继续断点上传" }}
         </el-button>
+        <el-button v-if="!remote && uploadMode === 'folder'" type="primary" :disabled="!ready || reading" @click="run()">创建批次并上传</el-button>
+        <el-button v-if="!remote && uploadMode === 'container' && !containerPreview" type="primary" :disabled="!ready || reading" @click="runContainer()">
+          {{ container?.status === "problem" ? "重新解析 ZIP 容器" : "上传并解析 ZIP 容器" }}
+        </el-button>
+        <el-button v-if="!remote && uploadMode === 'container' && containerPreview" type="primary" :disabled="working || reading" @click="confirmContainer()">确认导入并开始建档</el-button>
       </div>
     </div>
 

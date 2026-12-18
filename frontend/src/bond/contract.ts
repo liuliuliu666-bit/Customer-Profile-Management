@@ -1,4 +1,4 @@
-import type { BatchCaseResult, BatchDetail, BatchFile, BatchManifest, BatchSheet, BatchSummary } from "./batch-types";
+import type { BatchCaseResult, BatchContainer, BatchDetail, BatchFile, BatchManifest, BatchSheet, BatchSummary } from "./batch-types";
 import type { SortingBatch, SortingDelivery, SortingExportInput, SortingOriginal, SortingPlan, SortingSummary } from "./sorting-types";
 
 export interface BondUser {
@@ -1230,6 +1230,44 @@ export function createBondApi(fetcher: typeof fetch = fetch, onUnauthorized = ()
       request<{ batch: BatchDetail }>(batches, post(signal, manifest)),
     getUploadBatch: (batch: string, signal?: AbortSignal) =>
       request<{ batch: BatchDetail }>(batchPath(batch), { signal }),
+    listUploadContainers: (signal?: AbortSignal, includeFinished = false) =>
+      request<{ items: BatchContainer[] }>(batches + "/containers?active_only=" + !includeFinished, { signal }),
+    createUploadContainer: (body: { name: string; size: number; case_type: "own" | "client";
+      note?: string; batch_name?: string; archive_name?: string }, signal?: AbortSignal) =>
+      request<{ container: BatchContainer }>(batches + "/containers", post(signal, body)),
+    getUploadContainer: (token: string, signal?: AbortSignal) =>
+      request<{ container: BatchContainer }>(batches + "/containers/" + encodeURIComponent(token), { signal }),
+    putUploadContainerChunk: async (token: string, index: number, blob: Blob, checksum: string,
+      signal?: AbortSignal) => {
+      const controller = new AbortController();
+      const abort = () => controller.abort(signal?.reason);
+      const timer = setTimeout(() => controller.abort("chunk_timeout"), 10_000);
+      signal?.addEventListener("abort", abort, { once: true });
+      if (signal?.aborted) abort();
+      try {
+        return await request<{ container: BatchContainer }>(
+          batches + "/containers/" + encodeURIComponent(token) + "/chunks/" + index, {
+            method: "PUT", body: blob, signal: controller.signal,
+            headers: { "Content-Type": "application/octet-stream", "X-Chunk-SHA256": checksum }
+          });
+      } catch (error) {
+        if (controller.signal.aborted && !signal?.aborted) {
+          throw new BondHttpError(408, "上传分片超时，正在重试");
+        }
+        throw error;
+      } finally {
+        clearTimeout(timer);
+        signal?.removeEventListener("abort", abort);
+      }
+    },
+    completeUploadContainer: (token: string, signal?: AbortSignal) =>
+      request<{ container: BatchContainer }>(batches + "/containers/" + encodeURIComponent(token) + "/complete", post(signal)),
+    confirmUploadContainer: (token: string, signal?: AbortSignal) =>
+      request<{ batch: BatchDetail }>(batches + "/containers/" + encodeURIComponent(token) + "/confirm", post(signal)),
+    cancelUploadContainer: (token: string, signal?: AbortSignal) =>
+      request<{ container: BatchContainer }>(batches + "/containers/" + encodeURIComponent(token) + "/cancel", post(signal)),
+    deleteUploadContainer: (token: string, signal?: AbortSignal) =>
+      request<{ deleted: boolean }>(batches + "/containers/" + encodeURIComponent(token) + "/delete", post(signal)),
     getUploadFile: (batch: string, file: string, signal?: AbortSignal) =>
       request<{ file: BatchFile }>(filePath(batch, file), { signal }),
     putUploadChunk: async (batch: string, file: string, index: number, blob: Blob, checksum: string,

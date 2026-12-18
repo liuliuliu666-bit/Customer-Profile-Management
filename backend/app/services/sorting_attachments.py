@@ -25,8 +25,16 @@ BACK = re.compile(
     r"DIRECTIVE TO PHYSICIAN|EMERGENCY CONTACT|ALLERGIC REACTION|MEDICAL INFORMATION)\b",
     re.I,
 )
-STREET_FILENAME = re.compile(r"——地址街景\.[^.]+$", re.I)
-REPORT_FILENAME = re.compile(r"——法人信誉报告\.[^.]+$", re.I)
+STREET_FILENAME = re.compile(
+    r"(?:——|[-_ ])?(?:地址)?街景(?:截图)?\.[^.]+$|(?:——|[-_ ])?street[ _-]?view\.[^.]+$", re.I)
+ADDRESS_CHECK_FILENAME = re.compile(
+    r"(?:——|[-_ ])?(?:地址(?:核验|查验|查询|检查|查)|smarty|address[ _-]?check)(?:截图)?\.[^.]+$", re.I)
+DUPLICATE_FILENAME = re.compile(
+    r"(?:——|[-_ ])?(?:公司)?查重(?:截图)?\.[^.]+$|(?:——|[-_ ])?duplicate[ _-]?check\.[^.]+$", re.I)
+PROPERTY_FILENAME = re.compile(
+    r"(?:——|[-_ ])?(?:房产信息|房屋信息|property[ _-]?info)(?:截图)?\.[^.]+$", re.I)
+REPORT_FILENAME = re.compile(
+    r"——(?:法人)?信誉(?:报告)?\.[^.]+$|(?:——|[-_ ])?credit[ _-]?report\.[^.]+$", re.I)
 REPORT_COLUMNS = re.compile(
     r"\b(?:CREDIT (?:SCORE|ACCOUNT|INQUIR|UTILIZATION)|ACCOUNT HISTORY|PUBLIC RECORD|"
     r"PAYMENT HISTORY|COLLECTION|MORTGAGE|STUDENT LOAN)\b", re.I)
@@ -193,6 +201,7 @@ def classify(rows, kind, filename=""):
                      or named_material(filename, REPORT_FILENAME))):
         return "articles"
     if ((re.search(r"BUSINESS\s*ENTITY\s*SEARCH|SEARCH\s+RESULTS|COMPANY\s+NUMBER", first_page, re.I)
+         or named_material(filename, DUPLICATE_FILENAME)
          or re.search(r"businessentitysearch|查重", filename or "", re.I))
             and not LINKS.search(full)):
         return "search_capture"
@@ -221,6 +230,10 @@ def classify(rows, kind, filename=""):
     if (named_material(filename, STREET_FILENAME) and not explicit_other
             and not REPORT_COLUMNS.search(full)):
         return "street_view"
+    if named_material(filename, ADDRESS_CHECK_FILENAME) and not explicit_other:
+        return "address_check"
+    if named_material(filename, PROPERTY_FILENAME) and not explicit_other:
+        return "property_info"
     if (LINKS.search(full) or re.search(r"\b(?:ZILLOW|REDFIN|ZESTIMATE|COUNTY ASSESSOR|PARCEL NUMBER|PROPERTY RECORD)\b|房产估值|房产信息|房屋估值", full)
             or re.search(r"\b(?:BEDS?|BATHS?|SQ ?FT)\b.*\b(?:BEDS?|BATHS?|SQ ?FT)\b|[$][\d,.]+\s*(?:/|PER)\s*(?:SQ\.?\s*FT\.?|SF|MO|MONTH)\b", full)):
         return "property_info"
@@ -260,6 +273,21 @@ def sheet_image_kind(rows, fallback):
     if re.search(r"STREET\s+VIEW|GOOGLE\s+MAPS|MAP\s+DATA|IMAGERY|GOOGLE\s+EARTH|PANORAMA", text, re.I):
         return "street_view", "content_street_view"
     return fallback, "column_fallback"
+
+
+def sheet_kind_from_filename(filename):
+    """从标准文件名推断公司地址表截图类型；无法确定时返回 None。
+
+    仅供导入前预览和表格外独立截图建档使用，识别后仍由正文复核。
+    """
+    value = filename or ""
+    if named_material(value, DUPLICATE_FILENAME):
+        return "duplicate_check"
+    if named_material(value, ADDRESS_CHECK_FILENAME):
+        return "smarty"
+    if named_material(value, STREET_FILENAME):
+        return "street_view"
+    return None
 
 
 def address_text(text):

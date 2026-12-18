@@ -37,7 +37,8 @@ function publicBatch({ owner, cases, ...batch }, includeCases = true, includeFil
   const detailed = cases.map(({ files, ...item }) => {
     const received = files.filter(file => ["uploaded", "finalized"].includes(file.status)).length;
     const mounted = item.case_no ? files.filter(file => file.status === "finalized").length : 0;
-    return { ...item, uploaded_bytes: sum(files, file => file.uploaded_bytes),
+    return { ...item, file_count: files.length, total_bytes: sum(files, file => file.size),
+      uploaded_bytes: sum(files, file => file.uploaded_bytes),
       received_count: received, mounted_count: mounted, dedupe_count: 0,
       ...(includeFiles ? { files: files.map(file => publicFile(file)) } : {}) };
   });
@@ -57,6 +58,40 @@ async function read(request, limit) {
 
 export function mockBatchRoute({ delay, now, createArchive, allowedExtensions, demoFailures = false }) {
   const batches = new Map();
+  const containers = new Map();
+
+  function containerContent(name, tokenValue) {
+    return Buffer.from("Company legal name: CONTAINER SYNTHETIC " + tokenValue.slice(0, 6) + " LLC\n");
+  }
+
+  function containerPreview(container) {
+    const content = containerContent(container.original_name, container.previewToken ?? "preview");
+    const fileToken = container.previewToken ?? token();
+    const folderName = container.original_name.replace(/\.zip$/i, "").replace(/[\\/]+/g, " ").trim() || "待确认公司";
+    const file = { token: fileToken, original_name: "formation.txt", relative_path: "formation.txt",
+      size: content.length, status: "ready", error: null, sha256: sha(content), mime: "text/plain" };
+    return { version: 1, cases: [{ folder_key: folderName, folder_name: folderName, file_count: 1,
+      total_bytes: content.length, files: [file] }], excluded: [], duplicates: [], sheet: null, warnings: [],
+      summary: { companies: 1, files: 1, total_bytes: content.length, problem_files: 0, duplicate_files: 0,
+        ignored_files: 0, has_company_sheet: false, sheet_rows: 0, warnings: 0 } };
+  }
+
+  function publicContainer(container, detailed = false) {
+    const count = Math.max(1, Math.ceil(container.size / chunkSize));
+    const value = { token: container.token, status: container.status, case_type: container.case_type,
+      note: container.note, batch_name: container.batch_name, archive_name: container.archive_name,
+      original_name: container.original_name, size: container.size, error: container.error ?? null,
+      sha256: container.sha256 ?? null, uploaded_bytes: container.uploaded_bytes, uploaded_chunks: container.uploaded_chunks,
+      created_at: container.created_at, expires_at: container.expires_at, chunk_size: chunkSize, chunk_count: count,
+      batch_token: container.batch_token ?? null, imported_at: container.imported_at ?? null };
+    if (detailed) {
+      const indexes = [...container.chunks.keys()].sort((a, b) => a - b);
+      value.completed_chunks = indexes;
+      value.missing_chunks = Array.from({ length: count }, (_, index) => index).filter(index => !container.chunks.has(index));
+    }
+    if (container.preview) value.preview = container.preview;
+    return value;
+  }
   return async (request, respond, user, url) => {
     const path = url.pathname.slice("/api/upload-batches".length).split("/").filter(Boolean).map(decodeURIComponent);
     const send = (status, detail) => respond(status, { detail });
@@ -109,6 +144,88 @@ export function mockBatchRoute({ delay, now, createArchive, allowedExtensions, d
       }
     }
 
+    if (path[0] === "containers") {
+      if (path.length === 1) {
+        if (request.method === "GET") {
+          const activeOnly = url.searchParams.get("active_only") !== "false";
+          return respond(200, { items: [...containers.values()].reverse()
+            .filter(item => visible(item) && (!activeOnly || !["cancelled", "expired", "imported"].includes(item.status)))
+            .map(item => publicContainer(item)) });
+        }
+        if (request.method === "POST") {
+          const body = JSON.parse((await read(request, 64 * 1024))?.toString() || "null") ?? {};
+          if (!["own", "client"].includes(body.case_type)) return send(400, "请选择档案类型：自有公司(own) 或 客户公司(client)");
+          if (typeof body.name !== "string" || !/\.zip$/i.test(body.name) || !Number.isSafeInteger(body.size) || body.size < 1) {
+            return send(400, "请选择一个 ZIP 容器文件");
+          }
+          const item = { token: token(), owner: user.id, status: "uploading", case_type: body.case_type,
+            note: String(body.note || ""), batch_name: String(body.batch_name || ""), archive_name: String(body.archive_name || ""),
+            original_name: body.name, size: body.size, chunks: new Map(), uploaded_bytes: 0, uploaded_chunks: 0,
+            created_at: new Date(now()).toISOString(), expires_at: new Date(now() + 72 * 3600000).toISOString(), previewToken: token() };
+          containers.set(item.token, item);
+          return respond(201, { container: publicContainer(item, true) });
+        }
+      }
+      const item = containers.get(path[1]);
+      if (!visible(item)) return send(404, "容器上传任务不存在");
+      if (path.length === 2 && request.method === "GET") return respond(200, { container: publicContainer(item, true) });
+      if (path[2] === "chunks" && path.length === 4 && request.method === "PUT") {
+        const index = Number(path[3]);
+        const count = Math.max(1, Math.ceil(item.size / chunkSize));
+        if (!Number.isInteger(index) || index < 0 || index >= count) return send(404, "分片序号无效");
+        const expected = Math.min(chunkSize, item.size - index * chunkSize);
+        const bytes = await read(request, expected);
+        if (!bytes || bytes.length !== expected) return send(400, "分片大小不正确");
+        if (sha(bytes) !== request.headers["x-chunk-sha256"]?.toLowerCase()) return send(400, "分片 SHA256 校验失败");
+        if (delay) await wait(delay);
+        if (item.status === "uploading") {
+          item.chunks.set(index, bytes);
+          item.uploaded_chunks = item.chunks.size;
+          item.uploaded_bytes = sum([...item.chunks.values()], part => part.length);
+          if (item.chunks.size === count) item.status = "uploaded";
+        }
+        return respond(200, { container: publicContainer(item, true) });
+      }
+      if (path[2] === "complete" && path.length === 3 && request.method === "POST") {
+        if (item.status === "uploading") return send(409, "ZIP 容器分片尚未上传完整");
+        if (item.status !== "parsed") {
+          item.preview = containerPreview(item);
+          item.status = "parsed";
+        }
+        return respond(200, { container: publicContainer(item, true) });
+      }
+      if (path[2] === "confirm" && path.length === 3 && request.method === "POST") {
+        if (item.status !== "parsed" || !item.preview) return send(409, "请先完成 ZIP 容器解析并确认预览");
+        if (item.batch_token && batches.has(item.batch_token)) return respond(200, { batch: publicBatch(batches.get(item.batch_token)) });
+        const groups = item.preview.cases.map(group => ({
+          token: token(), folder_key: group.folder_key, folder_name: group.folder_name, status: "uploading",
+          files: group.files.map(file => ({ ...file, status: "uploaded",
+            uploaded_bytes: file.size, uploaded_chunks: 1, chunk_size: chunkSize, chunk_count: 1,
+            chunks: new Map(), bytes: containerContent(item.original_name, file.token) }))
+        }));
+        const batchToken = token();
+        const batch = { token: batchToken, owner: item.owner, status: "uploading", case_type: item.case_type,
+          note: item.note, batch_name: item.batch_name, archive_name: item.archive_name,
+          source: "container", source_name: item.original_name,
+          created_at: new Date(now()).toISOString(), expires_at: new Date(now() + 72 * 3600000).toISOString(),
+          total_cases: groups.length, total_files: sum(groups, group => group.files.length),
+          total_bytes: sum(groups, group => sum(group.files, file => file.size)), cases: groups };
+        batches.set(batchToken, batch);
+        item.status = "imported";
+        item.batch_token = batchToken;
+        item.imported_at = new Date(now()).toISOString();
+        return respond(200, { batch: publicBatch(batch) });
+      }
+      if (path[2] === "cancel" && path.length === 3 && request.method === "POST") {
+        item.status = "cancelled";
+        return respond(200, { container: publicContainer(item, true) });
+      }
+      if (path[2] === "delete" && path.length === 3 && request.method === "POST") {
+        containers.delete(item.token);
+        return respond(200, { deleted: true });
+      }
+      return send(404, "ZIP 容器操作不存在");
+    }
     const batch = batches.get(path[0]);
     if (!visible(batch)) return send(404, "批量上传任务不存在");
     if (path.length === 1 && request.method === "GET") {

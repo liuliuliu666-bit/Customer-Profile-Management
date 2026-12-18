@@ -1228,6 +1228,18 @@ class AttachmentTypeRulesTest(TestCase):
             "property_info",
         )
 
+    def test_standalone_address_screenshot_filenames_without_ocr(self):
+        from backend.app.services import sorting_attachments
+
+        self.assertEqual(sorting_attachments.classify([], "other", "样例 LLC——查重.png"), "search_capture")
+        self.assertEqual(sorting_attachments.classify([], "other", "样例 LLC——地址查验.png"), "address_check")
+        self.assertEqual(sorting_attachments.classify([], "other", "样例 LLC——街景.png"), "street_view")
+        self.assertEqual(sorting_attachments.classify([], "other", "样例 LLC——房产信息.png"), "property_info")
+        self.assertEqual(sorting_attachments.sheet_kind_from_filename("样例 LLC——查重.png"), "duplicate_check")
+        self.assertEqual(sorting_attachments.sheet_kind_from_filename("样例 LLC——地址查验.png"), "smarty")
+        self.assertEqual(sorting_attachments.sheet_kind_from_filename("样例 LLC——街景.png"), "street_view")
+        self.assertIsNone(sorting_attachments.sheet_kind_from_filename("样例 LLC——公司章程.pdf"))
+
     def test_nameless_credit_report_is_retained_when_ocr_has_no_rows(self):
         doc = {"id": 1, "role": "primary", "filename": "SAMPLE LLC——法人信誉报告.pdf",
                "path": "report.pdf", "mime": "application/pdf"}

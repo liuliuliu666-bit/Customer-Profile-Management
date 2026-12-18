@@ -4,6 +4,8 @@
 |/sheet[/chunks/{index}|/complete]|/cases/{group}/finalize|/cancel]]]，与前端合成
 mock 的协议一致；分片 PUT 校验 X-Chunk-SHA256，终结返回单档建档结果。
 「公司地址表」与材料目录同批上传：表格解析完成后 finalize 才允许建档。
+ZIP 单文件容器走 /containers 分片上传、解析预览、确认导入三个阶段；确认后
+复用同一套 upload_groups / upload_files 和 finalize 链路。
 归属与配额由存储层统一裁决。
 """
 import re
@@ -15,6 +17,9 @@ PATH = re.compile(r"/api/upload-batches(?:/([a-f0-9]{32})"
                   r"(?:/files/([a-f0-9]{32})(?:/chunks/(\d{1,9})|/complete|/skip)?"
                   r"|/sheet(?:/chunks/(\d{1,9})|/complete)?"
                   r"|/cases/([a-f0-9]{32})/finalize|/cancel|/delete)?)?")
+CONTAINER_PATH = re.compile(
+    r"/api/upload-batches/containers(?:/([a-f0-9]{32})"
+    r"(?:/chunks/(\d{1,9})|/(complete|confirm|cancel|delete))?)?")
 
 
 def dispatch(handler, batches, path, query, user):
@@ -29,6 +34,34 @@ def dispatch(handler, batches, path, query, user):
         raise ApiError(404, "批量上传入口不存在")
     if path == "/api/upload-batches/delete" and method == "POST":
         return handler.json(batches.delete_many(handler.read_json(64 * 1024).get("tokens", []), user))
+    if path == "/api/upload-batches/containers":
+        if method == "GET":
+            active_only = query.get("active_only", "true") != "false"
+            limit = max(1, min(100, int(query.get("limit", 20))))
+            return handler.json(batches.list_containers(user, active_only, limit))
+        if method == "POST":
+            return handler.json({"container": batches.create_container(user, handler.read_json(64 * 1024))}, 201)
+        raise ApiError(404, "ZIP 容器上传入口不存在")
+    container_match = CONTAINER_PATH.fullmatch(path)
+    if container_match:
+        container_token, chunk_index, action = container_match.groups()
+        if container_token is None:
+            raise ApiError(404, "ZIP 容器上传入口不存在")
+        if chunk_index is not None and method == "PUT":
+            data = handler.body(CHUNK_SIZE + 1024)
+            return handler.json(batches.put_container_chunk(
+                container_token, int(chunk_index), data, handler.headers.get("X-Chunk-SHA256"), user))
+        if action == "complete" and method == "POST":
+            return handler.json(batches.complete_container(container_token, user))
+        if action == "confirm" and method == "POST":
+            return handler.json({"batch": batches.confirm_container(container_token, user)})
+        if action == "cancel" and method == "POST":
+            return handler.json({"container": batches.cancel_container(container_token, user)})
+        if action == "delete" and method == "POST":
+            return handler.json(batches.delete_container(container_token, user))
+        if method == "GET":
+            return handler.json({"container": batches.get_container(container_token, user)})
+        raise ApiError(404, "ZIP 容器操作不存在")
     match = PATH.fullmatch(path)
     if not match:
         raise ApiError(404, "批量上传入口不存在")

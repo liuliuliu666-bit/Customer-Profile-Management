@@ -69,6 +69,8 @@ export interface BatchSummary {
   archive_batch_id?: number | null;
   status: string;
   case_type: CaseType;
+  source?: "folder" | "container";
+  source_name?: string;
   note?: string;
   total_cases: number;
   total_files: number;
@@ -120,4 +122,69 @@ export interface BatchCaseResult {
 export interface BatchFileIssue {
   name: string;
   reason: string;
+}
+
+/** ZIP 单文件容器的公共状态；预览接口返回前会保留已接收分片供续传。 */
+export interface BatchContainer {
+  token: string;
+  status: string;
+  case_type: CaseType;
+  note?: string;
+  batch_name?: string;
+  archive_name?: string;
+  original_name: string;
+  size: number;
+  error?: string | null;
+  sha256?: string | null;
+  uploaded_bytes: number;
+  uploaded_chunks: number;
+  created_at?: string;
+  expires_at?: string;
+  chunk_size: number;
+  chunk_count: number;
+  completed_chunks?: number[];
+  missing_chunks?: number[];
+  batch_token?: string | null;
+  imported_at?: string | null;
+  preview?: BatchContainerPreview;
+}
+
+export interface BatchContainerFile {
+  token: string;
+  original_name: string;
+  relative_path: string;
+  size: number;
+  status: "ready" | "problem";
+  error?: string | null;
+  sha256?: string | null;
+  mime?: string;
+  sheet_kind?: "smarty" | "street_view" | "duplicate_check" | null;
+}
+
+export interface BatchContainerCase {
+  folder_key: string;
+  folder_name: string;
+  file_count: number;
+  total_bytes: number;
+  files: BatchContainerFile[];
+}
+
+export interface BatchContainerPreview {
+  version?: number;
+  cases: BatchContainerCase[];
+  excluded: { path: string; reason: string }[];
+  duplicates: { sha256: string; paths: string[] }[];
+  sheet?: { original_name: string; size: number; sha256: string; rows: number } | null;
+  summary: {
+    companies: number;
+    files: number;
+    total_bytes: number;
+    problem_files: number;
+    duplicate_files: number;
+    ignored_files: number;
+    has_company_sheet: boolean;
+    sheet_rows: number;
+    warnings: number;
+  };
+  warnings: string[];
 }

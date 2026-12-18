@@ -3,11 +3,12 @@
 import { computed, inject, onBeforeUnmount, provide, ref, shallowRef, watch, type InjectionKey, type ShallowRef } from "vue";
 import { BondHttpError, type CaseType } from "./contract";
 import { batchManifest, checkNewBatchSize, describeManifestErrors, extraResumeFolders, groupDirectoryFiles, matchResumeBatch, type DirectoryGroup } from "./batch-directory";
+import { containerAsUploadFile, containerPreviewNotice } from "./batch-container";
 import { checkSkippedFile, fileHasIssue, skippableFileReason, uploadBatchFile, verifyBatchFiles } from "./batch-transfer";
 import { describeBatchFailure } from "./batch-errors";
 import { compressMaterial } from "./compress-material";
 import { intakeFolders, mergeIntakeFolders, pathParts, type FolderSelectionMode, type MaterialSelection } from "./material-selection";
-import type { BatchDetail, BatchFile, BatchFileIssue, BatchSummary } from "./batch-types";
+import type { BatchContainer, BatchDetail, BatchFile, BatchFileIssue, BatchSummary } from "./batch-types";
 import { api, session, verifyUploadSession } from "./session";
 import { localRecognition } from "./recognition-mode";
 
@@ -40,6 +41,9 @@ function createBatchUpload() {
   const selectionExclusions = ref<MaterialSelection["excluded"]>([]);
   const processing = ref<{ name: string; doneFiles: number; doneBytes: number; totalFiles: number; totalBytes: number }>();
   const sheetFile = ref<File>();
+  const uploadMode = ref<"folder" | "container">("folder");
+  const container = ref<BatchContainer>();
+  const containerFile = ref<File>();
   const currentUser = session.state.user;
   const epoch = session.state.epoch;
   const storagePrefix = "bond:batch-sha256:v1:" + currentUser?.id + ":" + currentUser?.role + ":";
@@ -50,12 +54,19 @@ function createBatchUpload() {
   const received = computed(() => remote.value?.cases.reduce((sum, group) =>
     sum + (group.files?.reduce((bytes, file) => bytes + file.uploaded_bytes, 0) ?? group.uploaded_bytes), 0) ?? 0);
   const created = computed(() => remote.value?.cases.filter(group => group.status === "queued" && group.case_no).length ?? 0);
-  // 「公司地址表」与材料目录必须都在场才能建档分析；续传时表格已解析则不再要本地文件。
-  const sheetReady = computed(() => remote.value?.sheet?.status === "parsed" || Boolean(sheetFile.value));
-  const sheetParsed = computed(() => remote.value?.sheet?.status === "parsed");
-  const ready = computed(() => !working.value && sheetReady.value && (remote.value
-    ? active.value && validated.value
-    : Boolean(caseType.value && folders.value.length)));
+  const containerPreview = computed(() => container.value?.preview);
+  // 文件夹批次仍要求材料目录与公司地址表齐全；ZIP 容器可自带公司目录和可选地址表，
+  // 确认导入后由服务端先排好分组，再复用同一套逐案建档协议。
+  const sheetReady = computed(() => remote.value?.source === "container"
+    || remote.value?.sheet?.status === "parsed" || Boolean(sheetFile.value));
+  const sheetParsed = computed(() => remote.value?.source === "container"
+    || remote.value?.sheet?.status === "parsed");
+  const ready = computed(() => {
+    if (working.value) return false;
+    if (remote.value) return active.value && (remote.value.source === "container" || validated.value) && sheetReady.value;
+    if (uploadMode.value === "container") return Boolean(caseType.value && containerFile.value);
+    return Boolean(caseType.value && folders.value.length && sheetReady.value);
+  });
   let matched: MatchedFiles = new Map();
   let verifiedDigests: Record<string, string> = {};
   let controller: AbortController | undefined;
@@ -94,6 +105,52 @@ function createBatchUpload() {
     caseIssues.value = {};
   }
 
+  function clearContainer() {
+    container.value = undefined;
+    containerFile.value = undefined;
+  }
+
+  function setUploadMode(mode: "folder" | "container") {
+    if (disposed || working.value || remote.value || mode === uploadMode.value) return;
+    uploadMode.value = mode;
+    error.value = "";
+    notice.value = "";
+    if (mode === "container") forgetFiles();
+    else clearContainer();
+  }
+
+  /** 选择 ZIP 容器：浏览器只做后缀和大小检查，安全展开与公司分组在服务端完成。 */
+  function selectContainer(file: File | undefined) {
+    if (disposed || working.value || remote.value || !file) return;
+    error.value = "";
+    notice.value = "";
+    if (!/\.zip$/i.test(file.name)) {
+      error.value = "单文件容器请选择 ZIP 文件（.zip）";
+      return;
+    }
+    if (!file.size) {
+      error.value = "ZIP 文件为空，请重新选择";
+      return;
+    }
+    uploadMode.value = "container";
+    forgetFiles();
+    container.value = undefined;
+    containerFile.value = file;
+  }
+
+  async function discardContainer() {
+    if (disposed || working.value || remote.value) return;
+    const token = container.value?.token;
+    if (token) {
+      try {
+        await api.deleteUploadContainer(token);
+      } catch { /* 服务端仍会按 TTL 清理；本地先解除选择 */ }
+    }
+    clearContainer();
+    error.value = "";
+    notice.value = token ? "已清除 ZIP 容器解析结果，未创建任何档案。" : "";
+  }
+
   /** 选择「公司地址表」xlsx/xlsm：与材料目录并排的第二个上传口。 */
   function selectSheet(file: File | undefined) {
     if (disposed || working.value || sheetParsed.value) return;
@@ -109,6 +166,8 @@ function createBatchUpload() {
   function reset() {
     if (disposed || working.value) return;
     forgetFiles();
+    clearContainer();
+    uploadMode.value = "folder";
     remote.value = undefined;
     caseType.value = "";
     note.value = "";
@@ -170,6 +229,16 @@ function createBatchUpload() {
         const response = await api.listUploadBatches(operation.signal, localRecognition);
         if (!isCurrent(operation)) return;
         available.value = response.items;
+        const containers = await api.listUploadContainers(operation.signal).catch(() => ({ items: [] as BatchContainer[] }));
+        if (!isCurrent(operation)) return;
+        const parsed = containers.items.find(item => item.status === "parsed");
+        if (parsed && !remote.value && !container.value) {
+          const { container: detail } = await api.getUploadContainer(parsed.token, operation.signal);
+          if (!isCurrent(operation)) return;
+          uploadMode.value = "container";
+          container.value = detail;
+          notice.value = "已恢复上次 ZIP 容器解析预览，确认后即可导入。";
+        }
         listed = true;
         return;
       }
@@ -178,8 +247,16 @@ function createBatchUpload() {
       forgetFiles();
       applyRemote(batch);
       preserveOriginal.value = readRecovery(batch).preserveOriginal === true;
-      if (isActive(batch)) notice.value = "请重新选择原目录，核对后可继续上传。";
-      else if (batch.status === "expired") {
+      if (batch.source === "container") {
+        uploadMode.value = "container";
+        validated.value = true;
+        clearContainer();
+        if (isActive(batch)) notice.value = "ZIP 容器材料已导入，点击继续创建档案并排队识别。";
+      } else {
+        uploadMode.value = "folder";
+        if (isActive(batch)) notice.value = "请重新选择原目录，核对后可继续上传。";
+      }
+      if (batch.status === "expired") {
         error.value = "该批次已过期，已完成分片已清理；所选目录仍保留，可重新创建批次。";
       }
     } catch (failure) {
@@ -336,7 +413,14 @@ function createBatchUpload() {
   /** 上传「公司地址表」并等待解析：档案编号顺序与导出截图都依赖它。 */
   async function uploadSheet(token: string, operation: AbortController) {
     const sheet = remote.value?.sheet;
-    if (!sheet || sheet.status === "parsed") return;
+    if (!sheet) {
+      if (remote.value?.source === "container") return;
+      throw new Error("请先选择「公司地址表」（xlsx 或 xlsm 任选其一），两份材料齐全后才能开始分析");
+    }
+    if (sheet.status === "parsed") return;
+    if (remote.value?.source === "container") {
+      throw new Error("容器内公司地址表尚未完成解析，请重新解析 ZIP");
+    }
     const local = sheetFile.value;
     if (!local) throw new Error("请先选择「公司地址表」（xlsx 或 xlsm 任选其一），两份材料齐全后才能开始分析");
     if (local.size !== sheet.size) throw new Error("公司地址表文件与批次登记的大小不一致，请重新选择");
@@ -380,6 +464,111 @@ function createBatchUpload() {
     } finally {
       if (isCurrent(operation)) activeFile.value = "";
     }
+  }
+
+  /** 上传并解析 ZIP 容器；确认前只生成预览，不创建公司档案。 */
+  async function runContainer() {
+    if (disposed || working.value || uploadMode.value !== "container" || !containerFile.value || !caseType.value) return;
+    const operation = begin("uploading");
+    const signal = operation.signal;
+    const local = containerFile.value;
+    const selectedType = caseType.value;
+    error.value = "";
+    notice.value = "";
+    try {
+      await verifyUploadSession(signal);
+      if (!isCurrent(operation)) return;
+      let state = container.value;
+      if (!state || ["cancelled", "expired", "imported"].includes(state.status)) {
+        const created = await api.createUploadContainer({
+          name: local.name, size: local.size, case_type: selectedType,
+          note: note.value.trim(), batch_name: batchName.value.trim(), archive_name: archiveName.value.trim()
+        }, signal);
+        if (!isCurrent(operation)) return;
+        state = created.container;
+        container.value = state;
+      }
+      const containerToken = state.token;
+      const client = {
+        getUploadFile: async (_batch: string, _file: string, requestSignal?: AbortSignal) => {
+          const { container: fresh } = await api.getUploadContainer(containerToken, requestSignal);
+          if (isCurrent(operation)) container.value = fresh;
+          return { file: containerAsUploadFile(fresh) };
+        },
+        putUploadChunk: async (_batch: string, _file: string, index: number, blob: Blob, checksum: string,
+          requestSignal?: AbortSignal) => {
+          const { container: fresh } = await api.putUploadContainerChunk(containerToken, index, blob, checksum, requestSignal);
+          if (isCurrent(operation)) container.value = fresh;
+          return { file: containerAsUploadFile(fresh) };
+        },
+        completeUploadFile: async (_batch: string, _file: string, requestSignal?: AbortSignal) => {
+          const { container: fresh } = await api.completeUploadContainer(containerToken, requestSignal);
+          if (isCurrent(operation)) container.value = fresh;
+          return { file: containerAsUploadFile(fresh) };
+        }
+      };
+      if (state.status !== "parsed") {
+        await uploadBatchFile(client, containerToken, containerAsUploadFile(state), local, {
+          signal, concurrency: 6, progress(loaded) {
+            if (isCurrent(operation) && container.value) container.value.uploaded_bytes = loaded;
+          }
+        });
+        if (!isCurrent(operation)) return;
+        // 最后一个分片由服务端就地合并为 uploaded；再调用 complete 做 ZIP 安全展开和分组预览。
+        if (container.value?.status !== "parsed") {
+          const { container: parsed } = await api.completeUploadContainer(containerToken, signal);
+          if (!isCurrent(operation)) return;
+          container.value = parsed;
+        }
+      }
+      if (container.value?.status !== "parsed" || !container.value.preview) {
+        throw new Error(container.value?.error || "ZIP 容器未完成解析，请检查文件后重试");
+      }
+      notice.value = "容器解析完成：" + containerPreviewNotice(container.value.preview);
+    } catch (failure) {
+      if (!isCurrent(operation)) return;
+      if (!signal.aborted) {
+        error.value = message(failure);
+        if (container.value?.token) {
+          try {
+            const { container: fresh } = await api.getUploadContainer(container.value.token);
+            if (isCurrent(operation)) container.value = fresh;
+          } catch { /* 保留当前预览，错误详情已在上方展示 */ }
+        }
+      } else {
+        notice.value = "ZIP 上传已暂停，已接收分片会保留。";
+      }
+    } finally {
+      end(operation);
+    }
+  }
+
+  /** 确认容器预览后创建上传批次，再恒用原有逐案建档/识别链路。 */
+  async function confirmContainer() {
+    if (disposed || working.value || !container.value || container.value.status !== "parsed") return;
+    const operation = begin("saving");
+    const signal = operation.signal;
+    error.value = "";
+    notice.value = "";
+    let imported = false;
+    try {
+      await verifyUploadSession(signal);
+      if (!isCurrent(operation)) return;
+      const { batch } = await api.confirmUploadContainer(container.value.token, signal);
+      if (!isCurrent(operation)) return;
+      forgetFiles();
+      clearContainer();
+      uploadMode.value = "container";
+      applyRemote(batch);
+      validated.value = true;
+      notice.value = "ZIP 容器已导入，正在创建公司档案并排队识别。";
+      imported = true;
+    } catch (failure) {
+      if (isCurrent(operation) && !signal.aborted) error.value = message(failure);
+    } finally {
+      end(operation);
+    }
+    if (imported) await run();
   }
 
   async function run(stopAtChunk = false) {
@@ -432,7 +621,8 @@ function createBatchUpload() {
         delete caseErrors.value[groupToken];
         // 单家公司失败只记入该公司的错误并继续其余公司；批次丢失才整体暂停。
         try {
-          const pendingFiles = (group.files ?? []).filter(file => !fileHasIssue(file));
+          const pendingFiles = (group.files ?? []).filter(file =>
+            !fileHasIssue(file) && file.status !== "uploaded" && file.status !== "finalized");
           let cursor = 0;
           let groupFailure: unknown;
           async function uploadFile(file: BatchFile) {
@@ -673,6 +863,7 @@ function createBatchUpload() {
   return { available, remote, directory, caseType, note, batchName, archiveName, phase, error, notice, storageNotice, fileErrors, caseErrors, caseIssues, activeFile, activeCase,
     active, working, folders, created, ready, validated, preserveOriginal, extraFolders, selectionWarnings, selectionExclusions,
     processing, processingFiles, received, sheetFile, sheetReady, sheetParsed, selectSheet,
+    uploadMode, container, containerFile, containerPreview, selectContainer, setUploadMode, discardContainer, runContainer, confirmContainer,
     restore, selectFiles, selectMaterials, selectGroups, removeDirectory,
     confirmOriginalFolders, run, pause, cancelPreparation, updateBatch, refreshRecognition, deleteBatch, deleteBatches, reset, releasePage, dispose };
 }

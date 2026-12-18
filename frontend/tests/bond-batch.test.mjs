@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import { once } from "node:events";
 import { createBondApi } from "../src/bond/contract.ts";
 import { batchManifest, checkNewBatchSize, describeManifestErrors, extraResumeFolders, groupDirectoryFiles, matchResumeBatch, maxBatchCases, syntheticBatchFiles } from "../src/bond/batch-directory.ts";
+import { containerAsUploadFile, containerPreviewNotice } from "../src/bond/batch-container.ts";
 import { describeBatchFailure, describeRecognitionFailure } from "../src/bond/batch-errors.ts";
 import { checkSkippedFile, fileDigest, sha256Hex, skippableFileReason, uploadBatchFile, verifyBatchFiles } from "../src/bond/batch-transfer.ts";
 import { folderLimitMessage, proposeFolderRange } from "../src/bond/folder-range.ts";
@@ -303,4 +304,70 @@ test("bounded transport retries and digest progress can be cancelled without a p
     assert.equal(bytes, local.size);
     controller.abort();
   }), { name: "AbortError" });
+});
+
+
+test("container upload state adapts to chunk protocol and preview notice", () => {
+  const base = { token: "container", status: "uploading", case_type: "own", original_name: "11.4.zip",
+    size: 256, uploaded_bytes: 128, uploaded_chunks: 1, chunk_size: 128, chunk_count: 2,
+    completed_chunks: [0], missing_chunks: [1], expires_at: "2026-12-21T00:00:00Z" };
+  const uploading = containerAsUploadFile(base);
+  assert.equal(uploading.status, "uploading");
+  assert.deepEqual(uploading.missing_chunks, [1]);
+  assert.equal(containerAsUploadFile({ ...base, status: "uploaded" }).status, "uploaded");
+  assert.equal(containerAsUploadFile({ ...base, status: "parsed", missing_chunks: [] }).status, "uploaded");
+  assert.equal(containerAsUploadFile({ ...base, status: "problem", error: "坏包" }).status, "problem");
+  const preview = {
+    cases: [], excluded: [], duplicates: [], warnings: [],
+    summary: { companies: 18, files: 216, total_bytes: 2048, problem_files: 1,
+      duplicate_files: 2, ignored_files: 3, has_company_sheet: false, sheet_rows: 0, warnings: 0 }
+  };
+  assert.equal(containerPreviewNotice(preview),
+    "18 家公司 · 216 份材料 · 未包含公司地址表 · 1 份待补充 · 2 份重复内容 · 3 项已排除");
+});
+
+
+test("container API uploads chunks previews and confirms into the existing finalize pipeline", async () => {
+  const server = createMockBackend({ batchDelay: 0 });
+  server.listen(0, "127.0.0.1");
+  await once(server, "listening");
+  const base = "http://127.0.0.1:" + server.address().port;
+  try {
+    const login = await fetch(base + "/api/auth/login", { method: "POST",
+      headers: { "Content-Type": "application/json" }, body: JSON.stringify({ username: admin.username, password }) });
+    assert.equal(login.status, 200);
+    const cookie = login.headers.get("set-cookie").split(";", 1)[0];
+    const owner = createBondApi((path, options) => {
+      const headers = new Headers(options.headers);
+      headers.set("Cookie", cookie);
+      return fetch(base + path, { ...options, headers });
+    });
+    const local = new Blob(["synthetic container bytes"]);
+    const { container } = await owner.createUploadContainer({
+      name: "11.4.zip", size: local.size, case_type: "own", note: "容器回归"
+    });
+    assert.equal(container.status, "uploading");
+    const part = local.slice(0, container.chunk_size);
+    const uploaded = await owner.putUploadContainerChunk(container.token, 0, part, await sha256Hex(part));
+    assert.equal(uploaded.container.status, local.size <= container.chunk_size ? "uploaded" : "uploading");
+    if (uploaded.container.status !== "uploaded") {
+      const tail = local.slice(container.chunk_size);
+      assert.equal((await owner.putUploadContainerChunk(container.token, 1, tail, await sha256Hex(tail))).container.status, "uploaded");
+    }
+    const parsed = await owner.completeUploadContainer(container.token);
+    assert.equal(parsed.container.status, "parsed");
+    assert.equal(parsed.container.preview.summary.companies, 1);
+    const { batch } = await owner.confirmUploadContainer(container.token);
+    assert.equal(batch.source, "container");
+    assert.equal(batch.source_name, "11.4.zip");
+    assert.equal(batch.cases[0].files[0].status, "uploaded");
+    const receipt = await owner.finalizeUploadCase(batch.token, batch.cases[0].token);
+    assert.equal(receipt.status, "queued");
+    assert.ok(receipt.case_no);
+    const refreshed = await owner.getUploadBatch(batch.token);
+    assert.equal(refreshed.batch.cases[0].case_no, receipt.case_no);
+    assert.equal(refreshed.batch.status, "completed");
+  } finally {
+    await new Promise(resolve => { server.close(resolve); server.closeAllConnections(); });
+  }
 });

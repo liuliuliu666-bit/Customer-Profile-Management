@@ -1,10 +1,12 @@
-"""真实批量入档的批次存储：分片接收、完整性校验与逐案终结。
+"""真实批量入档的批次存储：目录分片、ZIP 容器预览与逐案终结。
 
 批次、公司组和文件状态存单档 Store 同库的 SQLite 表，分片与合并文件落
-在 Store 根目录的 upload-batches/ 下。终结时把一家公司已合并的材料交给
-Store.store_upload 建档并排队单档识别（复用既有 Worker、字段提取和证据
-定位）。终结回执、档案和任务同事务提交，提交后才清理临时数据。过期、
-取消和写入共用同一把锁，重启只清理已提交或已作废的数据。
+在 Store 根目录的 upload-batches/ 下。ZIP 容器先安全展开到隔离 staging，
+用户确认后转换成同一套上传组/文件并在原有 finalize 中建档；不另建识别链路。
+终结时把一家公司已合并的材料交给 Store.store_upload 建档并排队单档识别
+（复用既有 Worker、字段提取和证据定位）。终结回执、档案和任务同事务提交，
+提交后才清理临时数据。过期、取消和写入共用同一把锁，重启只清理已提交或
+已作废的数据。
 """
 from functools import wraps
 from hashlib import sha256
@@ -24,14 +26,16 @@ from datetime import datetime, timezone
 from backend.app import storage_guard
 from backend.app.permissions import batch_scope
 from backend.app.services import company_sheet, local_recognition as recognition
-from backend.app.services import sheet_image_classifier
-from backend.app.storage import case_batches, local_case_store
+from backend.app.services import sheet_image_classifier, sorting_attachments
+from backend.app.storage import case_batches, container_archive, local_case_store
 from backend.app.storage.local_case_store import ApiError, MAX_FILES, MAX_TOTAL, iso_now, upload_file_limit
 
 CHUNK_SIZE = 8 * 1024**2          # 分片大小由服务端定义，前端按回执自适应。
 MAX_BATCH_CASES = 500             # 与 frontend/src/bond/batch-limits.json 一致。
 MAX_BATCH_FILES = 20000
 BATCH_TTL = 72 * 3600
+CONTAINER_TTL = 72 * 3600
+CONTAINER_ACTIVE = ("uploading", "uploaded", "parsed")
 ACTIVE_BATCH = ("uploading",)
 READY = ("uploaded", "finalized", "problem", "skipped", "missing")
 ISSUE = ("problem", "skipped", "missing")
@@ -62,6 +66,15 @@ def atomic_bytes(path, data):
     staging.replace(path)
 
 
+def file_sha256(path):
+    """流式计算大文件摘要，避免把外层 ZIP 整体读入内存。"""
+    digest = sha256()
+    with Path(path).open("rb") as source:
+        while block := source.read(1024 * 1024):
+            digest.update(block)
+    return digest.hexdigest()
+
+
 class UploadBatchStore:
     def __init__(self, store):
         self.cases = store
@@ -74,6 +87,7 @@ class UploadBatchStore:
             db.executescript("""CREATE TABLE IF NOT EXISTS upload_batches (
                 token TEXT PRIMARY KEY, owner_id INTEGER NOT NULL REFERENCES accounts(id),
                 case_type TEXT NOT NULL, note TEXT NOT NULL DEFAULT '', status TEXT NOT NULL,
+                source TEXT NOT NULL DEFAULT 'folder', source_name TEXT NOT NULL DEFAULT '',
                 created_at TEXT NOT NULL, expires_at REAL NOT NULL,
                 archive_batch_id INTEGER REFERENCES case_batches(id));
                 CREATE TABLE IF NOT EXISTS upload_groups (
@@ -94,13 +108,28 @@ class UploadBatchStore:
                 batch_token TEXT NOT NULL REFERENCES upload_batches(token) ON DELETE CASCADE,
                 original_name TEXT NOT NULL, size INTEGER NOT NULL, status TEXT NOT NULL,
                 error TEXT, sha256 TEXT,
-                uploaded_bytes INTEGER NOT NULL DEFAULT 0, uploaded_chunks INTEGER NOT NULL DEFAULT 0);""")
+                uploaded_bytes INTEGER NOT NULL DEFAULT 0, uploaded_chunks INTEGER NOT NULL DEFAULT 0);
+                CREATE TABLE IF NOT EXISTS upload_containers (
+                token TEXT PRIMARY KEY, owner_id INTEGER NOT NULL REFERENCES accounts(id),
+                case_type TEXT NOT NULL, note TEXT NOT NULL DEFAULT '',
+                batch_name TEXT NOT NULL DEFAULT '', archive_name TEXT NOT NULL DEFAULT '',
+                original_name TEXT NOT NULL, size INTEGER NOT NULL, status TEXT NOT NULL,
+                error TEXT, sha256 TEXT,
+                uploaded_bytes INTEGER NOT NULL DEFAULT 0, uploaded_chunks INTEGER NOT NULL DEFAULT 0,
+                created_at TEXT NOT NULL, expires_at REAL NOT NULL,
+                batch_token TEXT, preview_json TEXT, imported_at TEXT);
+                CREATE INDEX IF NOT EXISTS upload_containers_owner
+                ON upload_containers(owner_id, created_at);""")
         with self.cases.db(write=True) as db:
             columns = {row["name"] for row in db.execute("PRAGMA table_info(upload_batches)")}
             if "number_base" not in columns:
                 db.execute("ALTER TABLE upload_batches ADD COLUMN number_base INTEGER NOT NULL DEFAULT 0")
             if "archive_batch_id" not in columns:
                 db.execute("ALTER TABLE upload_batches ADD COLUMN archive_batch_id INTEGER REFERENCES case_batches(id)")
+            if "source" not in columns:
+                db.execute("ALTER TABLE upload_batches ADD COLUMN source TEXT NOT NULL DEFAULT 'folder'")
+            if "source_name" not in columns:
+                db.execute("ALTER TABLE upload_batches ADD COLUMN source_name TEXT NOT NULL DEFAULT ''")
         with self.cases.db() as db:
             closed = [row["token"] for row in db.execute(
                 "SELECT token FROM upload_batches WHERE status IN ('completed','cancelled','expired')")]
@@ -208,7 +237,8 @@ class UploadBatchStore:
                                     FROM upload_files f JOIN upload_groups g ON g.token=f.group_token
                                     WHERE g.batch_token=?""", (batch["token"],batch["token"])).fetchone()
         detail = {key: batch[key] for key in (
-            "token", "status", "case_type", "note", "created_at", "archive_batch_id")}
+            "token", "status", "case_type", "note", "source", "source_name",
+            "created_at", "archive_batch_id")}
         detail["expires_at"] = _iso(batch["expires_at"])
         detail.update(total_cases=counts["groups"], total_files=counts["files"], total_bytes=counts["total"],
                       uploaded_bytes=counts["uploaded"])
@@ -397,6 +427,425 @@ class UploadBatchStore:
                                [(file["token"], group_token, file["name"], file["path"], file["size"],
                                  file["status"], file["error"]) for file in files])
         return self.get(batch_token, user)
+
+    # ---- 单文件 ZIP 容器 -----------------------------------------------------
+
+    def _container_directory(self, container_token):
+        return self.root / "containers" / container_token
+
+    def _read_container(self, token_value, user):
+        scope, params = batch_scope(user, "owner_id", "owner")
+        with self.cases.db() as db:
+            row = db.execute(
+                f"SELECT * FROM upload_containers WHERE token=? AND ({scope})",
+                [token_value, *params],
+            ).fetchone()
+        if row is None:
+            raise ApiError(404, "容器上传任务不存在")
+        container = dict(row)
+        if container["status"] in CONTAINER_ACTIVE and container["expires_at"] < time.time():
+            with self.cases.db(write=True) as db:
+                db.execute("UPDATE upload_containers SET status='expired' WHERE token=? AND status IN ('uploading','uploaded','parsed')",
+                           (token_value,))
+            container["status"] = "expired"
+            with contextlib.suppress(OSError):
+                self._discard_container(token_value)
+        return container
+
+    def public_container(self, row, detailed=False):
+        container = {key: row[key] for key in (
+            "token", "status", "case_type", "note", "batch_name", "archive_name",
+            "original_name", "size", "error", "sha256", "uploaded_bytes", "uploaded_chunks",
+            "created_at", "batch_token", "imported_at")}
+        container["expires_at"] = _iso(row["expires_at"])
+        container.update(chunk_size=CHUNK_SIZE, chunk_count=chunk_count(row["size"]))
+        if detailed:
+            directory = self._container_directory(row["token"])
+            if (directory / "complete.zip").exists() or row["status"] in ("uploaded", "parsed", "imported"):
+                indexes = list(range(container["chunk_count"]))
+            else:
+                chunks = directory / "chunks"
+                indexes = sorted(int(path.name.split(".")[0]) for path in chunks.glob("*.chunk")) if chunks.exists() else []
+            container.update(completed_chunks=indexes,
+                             missing_chunks=[index for index in range(container["chunk_count"]) if index not in indexes])
+        if row["preview_json"] and row["status"] in ("parsed", "imported"):
+            with contextlib.suppress(ValueError, TypeError):
+                container["preview"] = json.loads(row["preview_json"])
+        return container
+
+    def create_container(self, user, body):
+        case_type = body.get("case_type")
+        if case_type not in ("own", "client"):
+            raise ApiError(400, "请选择档案类型：自有公司(own) 或 客户公司(client)")
+        note = body.get("note") or ""
+        batch_name = body.get("batch_name") or ""
+        archive_name = body.get("archive_name") or ""
+        if (not isinstance(note, str) or len(note) > 500
+                or not isinstance(batch_name, str) or len(batch_name) > 120
+                or not isinstance(archive_name, str) or len(archive_name) > 120):
+            raise ApiError(400, "批次备注或名称超限")
+        original_name = body.get("name", body.get("original_name"))
+        size = body.get("size")
+        clean_name = original_name.strip() if isinstance(original_name, str) else ""
+        if (not clean_name or "/" in clean_name or "\\" in clean_name
+                or len(clean_name) > 240 or Path(clean_name).suffix.lower() != ".zip"
+                or any(ord(char) < 32 or ord(char) == 127 for char in clean_name)):
+            raise ApiError(400, "请选择一个 ZIP 容器文件")
+        if type(size) is not int or not 0 < size <= container_archive.MAX_ARCHIVE_BYTES:
+            raise ApiError(400, f"ZIP 容器大小需在 1 B 至 {container_archive.MAX_ARCHIVE_BYTES // 1024**3} GiB 之间")
+        container_token = token()
+        with self.cases.db(write=True) as db:
+            db.execute("""INSERT INTO upload_containers(token,owner_id,case_type,note,batch_name,archive_name,
+                                                       original_name,size,status,created_at,expires_at)
+                          VALUES (?,?,?,?,?,?,?,?, 'uploading', ?, ?)""",
+                       (container_token, user["id"], case_type, note, batch_name, archive_name,
+                        clean_name, size, iso_now(), time.time() + CONTAINER_TTL))
+        return self.get_container(container_token, user)
+
+    @serialized
+    def get_container(self, container_token, user):
+        return self.public_container(self._read_container(container_token, user), detailed=True)
+
+    @serialized
+    def list_containers(self, user, active_only=True, limit=20):
+        scope, params = batch_scope(user, "owner_id", "owner")
+        with self.cases.db() as db:
+            rows = db.execute(f"SELECT * FROM upload_containers WHERE {scope} ORDER BY created_at DESC, token",
+                              params).fetchall()
+        items = []
+        now = time.time()
+        for row in rows:
+            item = dict(row)
+            if item["status"] in CONTAINER_ACTIVE and item["expires_at"] < now:
+                with self.cases.db(write=True) as db:
+                    db.execute("UPDATE upload_containers SET status='expired' WHERE token=? AND status IN ('uploading','uploaded','parsed')",
+                               (item["token"],))
+                with contextlib.suppress(OSError):
+                    self._discard_container(item["token"])
+                item["status"] = "expired"
+            if active_only and item["status"] not in CONTAINER_ACTIVE:
+                continue
+            items.append(self.public_container(item, detailed=False))
+            if len(items) >= max(1, limit):
+                break
+        return {"items": items}
+
+    def _merge_container_chunks(self, directory, chunks, size, verified=None):
+        """按块合并 ZIP，避免把整包读入内存；返回整包 SHA-256。"""
+        indexes = sorted(int(path.name.split(".")[0]) for path in chunks)
+        target = directory / "complete.zip"
+        if len(indexes) == 1 and verified:
+            os.replace(directory / "chunks" / f"{indexes[0]:08d}.chunk", target)
+            return verified
+        digest = sha256()
+        total = 0
+        with target.open("wb") as output:
+            for index in indexes:
+                data = (directory / "chunks" / f"{index:08d}.chunk").read_bytes()
+                total += len(data)
+                if total > size:
+                    target.unlink(missing_ok=True)
+                    raise ApiError(409, "ZIP 容器合并大小不一致，请重新上传")
+                digest.update(data)
+                output.write(data)
+        if total != size:
+            target.unlink(missing_ok=True)
+            raise ApiError(409, "ZIP 容器合并大小不一致，请重新上传")
+        return digest.hexdigest()
+
+    @serialized
+    def put_container_chunk(self, container_token, index, data, checksum, user):
+        container = self._read_container(container_token, user)
+        if container["status"] in ("uploaded", "parsed", "imported"):
+            if type(index) is not int or index < 0 or index >= chunk_count(container["size"]):
+                raise ApiError(404, "分片序号无效")
+            expected = min(CHUNK_SIZE, container["size"] - index * CHUNK_SIZE)
+            if len(data) != expected:
+                raise ApiError(400, "分片大小不正确")
+            if sha256(data).hexdigest() != (checksum or "").lower():
+                raise ApiError(400, "分片 SHA256 校验失败")
+            complete = self._container_directory(container_token) / "complete.zip"
+            if complete.exists():
+                with complete.open("rb") as source:
+                    source.seek(index * CHUNK_SIZE)
+                    if source.read(len(data)) == data:
+                        return {"container": self.public_container(self._read_container(container_token, user), detailed=True)}
+            raise ApiError(409, "容器已接收分片与本次内容不符，请重新上传")
+        if container["status"] != "uploading":
+            raise ApiError(409, "容器当前状态不允许继续上传")
+        if type(index) is not int or index < 0 or index >= chunk_count(container["size"]):
+            raise ApiError(404, "分片序号无效")
+        expected = min(CHUNK_SIZE, container["size"] - index * CHUNK_SIZE)
+        if len(data) != expected:
+            raise ApiError(400, "分片大小不正确")
+        if sha256(data).hexdigest() != (checksum or "").lower():
+            raise ApiError(400, "分片 SHA256 校验失败")
+        directory = self._container_directory(container_token)
+        chunk = directory / "chunks" / f"{index:08d}.chunk"
+        if chunk.exists() and chunk.read_bytes() != data:
+            raise ApiError(409, "已接收分片与本次内容不符，请重新上传")
+        if not chunk.exists():
+            storage_guard.ensure_capacity(self.cases.root, len(data))
+            chunk.parent.mkdir(parents=True, exist_ok=True)
+            atomic_bytes(chunk, data)
+            storage_guard.reserve(self.cases.root, len(data))
+        chunks = list(chunk.parent.glob("*.chunk"))
+        digest = None
+        if len(chunks) == chunk_count(container["size"]):
+            digest = self._merge_container_chunks(directory, chunks, container["size"],
+                                                   verified=(checksum or "").lower())
+        with self.cases.db(write=True) as db:
+            if digest:
+                db.execute("""UPDATE upload_containers SET status='uploaded', sha256=?, uploaded_bytes=?,
+                              uploaded_chunks=? WHERE token=?""",
+                           (digest, container["size"], chunk_count(container["size"]), container_token))
+            else:
+                db.execute("UPDATE upload_containers SET uploaded_bytes=?, uploaded_chunks=? WHERE token=?",
+                           (sum(path.stat().st_size for path in chunks), len(chunks), container_token))
+        if digest:
+            for path in chunks:
+                with contextlib.suppress(OSError):
+                    path.unlink()
+        return {"container": self.public_container(self._read_container(container_token, user), detailed=True)}
+
+    def _prepare_container_sheet(self, staging):
+        """把已解析的地址表写成与现有批次一致的 rows.json + media 目录。"""
+        sheet = staging / "sheet"
+        source = sheet / "source.xlsx"
+        data = source.read_bytes()
+        try:
+            rows = company_sheet.parse(data)
+        except company_sheet.SheetError as error:
+            raise container_archive.ContainerError("公司地址表解析失败：" + str(error)) from None
+        cache_path = self.root / "sheet-classification.json"
+        cache = {}
+        if cache_path.exists():
+            with contextlib.suppress(OSError, ValueError):
+                cache = json.loads(cache_path.read_text(encoding="utf-8"))
+        sheet_image_classifier.verify_rows(self.cases.ocr, rows, cache)
+        with contextlib.suppress(OSError):
+            atomic_bytes(cache_path, json.dumps(cache, ensure_ascii=False).encode("utf-8"))
+        media = sheet / "media"
+        media.mkdir(exist_ok=True)
+        manifest = []
+        for row in rows:
+            images = {}
+            for kind, (member, blob) in row.images.items():
+                filename = f"row{row.index:03d}-{kind}{PurePosixPath(member).suffix.lower()}"
+                storage_guard.ensure_capacity(self.cases.root, len(blob))
+                atomic_bytes(media / filename, blob)
+                storage_guard.reserve(self.cases.root, len(blob))
+                images[kind] = {"file": filename, "sha256": row.image_digests[kind]}
+            manifest.append({"index": row.index, "company": row.company,
+                             "officer": row.officer, "images": images,
+                             "credit_score": row.credit_score, "address": row.address,
+                             "phone": row.phone, "email": row.email, "password": row.password,
+                             "state_password": row.state_password,
+                             "price": row.price, "agent": row.agent,
+                             "warnings": row.warnings})
+        atomic_bytes(sheet / "rows.json", json.dumps(manifest, ensure_ascii=False).encode("utf-8"))
+        return manifest
+
+    @serialized
+    def complete_container(self, container_token, user):
+        container = self._read_container(container_token, user)
+        if container["status"] in ("parsed", "imported"):
+            return {"container": self.public_container(container, detailed=True)}
+        if container["status"] not in ("uploading", "uploaded", "problem"):
+            raise ApiError(409, "容器当前状态不允许解析")
+        directory = self._container_directory(container_token)
+        complete = directory / "complete.zip"
+        archive_digest = container.get("sha256")
+        if complete.exists() and not archive_digest:
+            archive_digest = file_sha256(complete)
+        if not complete.exists():
+            chunks = list((directory / "chunks").glob("*.chunk")) if (directory / "chunks").exists() else []
+            if len(chunks) != chunk_count(container["size"]):
+                raise ApiError(409, "ZIP 容器分片尚未上传完整")
+            archive_digest = self._merge_container_chunks(directory, chunks, container["size"])
+            with self.cases.db(write=True) as db:
+                db.execute("UPDATE upload_containers SET status='uploaded', sha256=?, uploaded_bytes=?, uploaded_chunks=? WHERE token=?",
+                           (archive_digest, container["size"], chunk_count(container["size"]), container_token))
+            for path in chunks:
+                with contextlib.suppress(OSError):
+                    path.unlink()
+        staging = directory / "staging"
+        try:
+            preview = container_archive.prepare_archive(
+                complete, staging, allowed_extensions=set(recognition.MIME),
+                ensure_capacity=lambda incoming: storage_guard.ensure_capacity(self.cases.root, incoming),
+                reserve=lambda incoming: storage_guard.reserve(self.cases.root, incoming))
+            if preview.get("sheet"):
+                sheet_manifest = self._prepare_container_sheet(staging)
+                row_count = len(sheet_manifest)
+                preview["sheet"]["rows"] = row_count
+                preview["summary"]["sheet_rows"] = row_count
+                unmatched = [case["folder_name"] for case in preview.get("cases", [])
+                             if self._match_sheet_row(sheet_manifest, case["folder_name"]) is None]
+                if unmatched:
+                    raise container_archive.ContainerError(
+                        "以下公司目录未匹配公司地址表：" + "、".join(unmatched[:5])
+                        + (" 等" if len(unmatched) > 5 else "")
+                        + "。请核对 ZIP 内目录名与地址表，或移除地址表后重试")
+            atomic_bytes(staging / "manifest.json", json.dumps(preview, ensure_ascii=False).encode("utf-8"))
+            with self.cases.db(write=True) as db:
+                db.execute("""UPDATE upload_containers SET status='parsed', error=NULL, sha256=?,
+                              uploaded_bytes=?, uploaded_chunks=?, preview_json=? WHERE token=?""",
+                           (archive_digest, container["size"],
+                            chunk_count(container["size"]), json.dumps(preview, ensure_ascii=False), container_token))
+        except container_archive.ContainerError as error:
+            with contextlib.suppress(OSError):
+                shutil.rmtree(staging)
+            with self.cases.db(write=True) as db:
+                db.execute("UPDATE upload_containers SET status='problem', error=? WHERE token=?", (str(error), container_token))
+            raise ApiError(422, str(error)) from None
+        except ApiError as error:
+            with contextlib.suppress(OSError):
+                shutil.rmtree(staging)
+            with self.cases.db(write=True) as db:
+                db.execute("UPDATE upload_containers SET status='problem', error=? WHERE token=?", (error.detail, container_token))
+            raise
+        except Exception:
+            with contextlib.suppress(OSError):
+                shutil.rmtree(staging)
+            with self.cases.db(write=True) as db:
+                db.execute("UPDATE upload_containers SET status='problem', error=? WHERE token=?", ("ZIP 容器解析失败，请检查压缩包后重试", container_token))
+            raise ApiError(422, "ZIP 容器解析失败，请检查压缩包后重试") from None
+        return {"container": self.get_container(container_token, user)}
+
+    def _create_container_batch(self, container, preview, batch_token):
+        with self.cases.db() as db:
+            existing = db.execute("SELECT token FROM upload_batches WHERE token=?", (batch_token,)).fetchone()
+        if existing:
+            return
+        with self.cases.db(write=True) as db:
+            archive_batch_id = case_batches.create(
+                db, {"id": container["owner_id"]}, container["batch_name"], container["note"],
+                archive_name=container["archive_name"], case_type=container["case_type"])
+            day = local_case_store.beijing_day(datetime.now(timezone.utc))
+            used = [int(row["case_no"][8:]) for row in db.execute(
+                "SELECT case_no FROM cases WHERE case_no >= ? AND case_no < ?",
+                (day + "00", day + ":")) if re.fullmatch(r"[0-9]{2,4}", row["case_no"][8:])]
+            base = max(used, default=0)
+            db.execute("""INSERT INTO upload_batches(token,owner_id,case_type,note,status,source,source_name,
+                                                     created_at,expires_at,number_base,archive_batch_id)
+                          VALUES (?,?,?,?, 'uploading', 'container', ?, ?, ?, ?, ?)""",
+                       (batch_token, container["owner_id"], container["case_type"], container["note"],
+                        container["original_name"], iso_now(), time.time() + BATCH_TTL, base, archive_batch_id))
+            sheet = preview.get("sheet")
+            if sheet:
+                db.execute("""INSERT INTO upload_sheets(token,batch_token,original_name,size,status)
+                              VALUES (?,?,?,?,'uploading')""",
+                           (token(), batch_token, sheet["original_name"], sheet["size"]))
+            for case in preview.get("cases", []):
+                group_token = token()
+                db.execute("""INSERT INTO upload_groups(token,batch_token,folder_key,folder_name,status)
+                              VALUES (?,?,?,?, 'uploading')""",
+                           (group_token, batch_token, case["folder_key"], case["folder_name"]))
+                db.executemany("""INSERT INTO upload_files(token,group_token,original_name,relative_path,size,status,error,sha256)
+                                  VALUES (?,?,?,?,?,?,?,?)""",
+                               [(file["token"], group_token, file["original_name"], file["relative_path"],
+                                 file["size"], "problem" if file["status"] == "problem" else "pending",
+                                 file.get("error"), file.get("sha256")) for file in case["files"]])
+
+    def _hydrate_container_batch(self, container_token, container, preview, batch_token):
+        staging = self._container_directory(container_token) / "staging"
+        with self.cases.db() as db:
+            rows = db.execute("""SELECT f.token, f.status FROM upload_files f
+                                 JOIN upload_groups g ON g.token=f.group_token
+                                 WHERE g.batch_token=?""", (batch_token,)).fetchall()
+        status_by_token = {row["token"]: row["status"] for row in rows}
+        moved = []
+        for case in preview.get("cases", []):
+            for file in case["files"]:
+                if file["status"] == "problem":
+                    continue
+                file_token = file["token"]
+                if status_by_token.get(file_token) in ("uploaded", "finalized"):
+                    continue
+                source = staging / "members" / f"{file_token}.data"
+                target = self.root / batch_token / file_token / "complete.data"
+                if not target.exists():
+                    if not source.exists():
+                        raise ApiError(409, "容器成员解压缓存缺失，请重新解析 ZIP")
+                    target.parent.mkdir(parents=True, exist_ok=True)
+                    os.replace(source, target)
+                actual = file_sha256(target)
+                if actual != file.get("sha256"):
+                    raise ApiError(409, "容器成员摘要变化，请重新解析 ZIP")
+                moved.append((file_token, actual, file["size"]))
+        if moved:
+            with self.cases.db(write=True) as db:
+                for file_token, digest, size in moved:
+                    db.execute("""UPDATE upload_files SET status='uploaded', sha256=?, uploaded_bytes=?, uploaded_chunks=?
+                                  WHERE token=? AND status='pending'""",
+                               (digest, size, chunk_count(size), file_token))
+        sheet = preview.get("sheet")
+        if sheet:
+            source_sheet = staging / "sheet"
+            target_sheet = self._sheet_directory(batch_token)
+            if not target_sheet.exists():
+                if not source_sheet.exists():
+                    raise ApiError(409, "容器内公司地址表解析结果缺失，请重新解析 ZIP")
+                source_sheet.replace(target_sheet)
+            if not (target_sheet / "rows.json").exists():
+                raise ApiError(409, "容器内公司地址表解析结果缺失，请重新解析 ZIP")
+            with self.cases.db(write=True) as db:
+                db.execute("""UPDATE upload_sheets SET status='parsed', error=NULL, sha256=?, uploaded_bytes=?, uploaded_chunks=?
+                              WHERE batch_token=?""",
+                           (sheet["sha256"], sheet["size"], chunk_count(sheet["size"]), batch_token))
+
+    @serialized
+    def confirm_container(self, container_token, user):
+        container = self._read_container(container_token, user)
+        if container["status"] == "imported" and container["batch_token"]:
+            return self.get(container["batch_token"], user)
+        if container["status"] != "parsed":
+            raise ApiError(409, "请先完成 ZIP 容器解析并确认预览")
+        staging = self._container_directory(container_token) / "staging"
+        manifest_path = staging / "manifest.json"
+        try:
+            preview = json.loads(manifest_path.read_bytes())
+        except (OSError, ValueError):
+            raise ApiError(409, "容器解析预览已缺失，请重新上传 ZIP") from None
+        batch_token = container["batch_token"]
+        if not batch_token:
+            batch_token = token()
+            with self.cases.db(write=True) as db:
+                db.execute("UPDATE upload_containers SET batch_token=? WHERE token=?", (batch_token, container_token))
+        self._create_container_batch(container, preview, batch_token)
+        self._hydrate_container_batch(container_token, container, preview, batch_token)
+        with self.cases.db(write=True) as db:
+            db.execute("UPDATE upload_containers SET status='imported', imported_at=? WHERE token=?",
+                       (iso_now(), container_token))
+        with contextlib.suppress(OSError):
+            self._discard_container(container_token)
+        return self.get(batch_token, user)
+
+    @serialized
+    def cancel_container(self, container_token, user):
+        container = self._read_container(container_token, user)
+        if container["status"] == "imported":
+            raise ApiError(409, "已导入批次的容器不能取消")
+        with self.cases.db(write=True) as db:
+            db.execute("UPDATE upload_containers SET status='cancelled' WHERE token=?", (container["token"],))
+        with contextlib.suppress(OSError):
+            self._discard_container(container["token"])
+        return self.get_container(container["token"], user)
+
+    @serialized
+    def delete_container(self, container_token, user):
+        container = self._read_container(container_token, user)
+        with self.cases.db(write=True) as db:
+            db.execute("DELETE FROM upload_containers WHERE token=?", (container["token"],))
+        with contextlib.suppress(OSError):
+            self._discard_container(container["token"])
+        return {"deleted": True}
+
+    def _discard_container(self, container_token):
+        directory = self.root / "containers" / container_token
+        if directory.exists():
+            shutil.rmtree(directory)
 
     # ---- 分片接收 -------------------------------------------------------------
 
@@ -687,15 +1136,22 @@ class UploadBatchStore:
 
     @staticmethod
     def _match_sheet_row(rows, folder_name):
-        """目录名按法人名（其次公司名）对齐表格行；破折号前缀目录也能命中。"""
-        key = company_sheet.normalize_name(folder_name or "")
+        """目录名按法人名（其次公司名）对齐表格行；兼容日期序号前缀和破折号。"""
+        keys = [company_sheet.normalize_name(folder_name or "")]
+        stripped = re.sub(r"^\d{8,12}[\s._-]*", "", folder_name or "")
+        if stripped and stripped != folder_name:
+            keys.append(company_sheet.normalize_name(stripped))
         officers, companies = {}, {}
         for row in rows:
             if row.get("officer"):
                 officers.setdefault(company_sheet.normalize_name(row["officer"]), row)
             if row.get("company"):
                 companies.setdefault(company_sheet.normalize_name(row["company"]), row)
-        return officers.get(key) or companies.get(key)
+        for key in keys:
+            hit = officers.get(key) or companies.get(key)
+            if hit is not None:
+                return hit
+        return None
 
     def _materialize_sheet_images(self, batch_token, group_token, case_no):
         """把暂存的表格截图移交档案目录；终结回执丢失重试时也保持幂等。"""
@@ -762,26 +1218,49 @@ class UploadBatchStore:
         good = [file for file in files if file["status"] == "uploaded"]
         if not good:
             raise ApiError(409, "该公司没有可入库的材料（全部为空或已跳过），请补充后重试")
-        # 建档前先定位「公司地址表」行：行序决定档案编号顺序，行内四张截图随档导出。
-        sheet_rows = self._require_parsed_sheet(batch["token"])
-        sheet_entry = self._match_sheet_row(sheet_rows, group["folder_name"])
-        if sheet_entry is None:
-            raise ApiError(409, "公司地址表中没有匹配「" + group["folder_name"] +
-                           "」的行（按法人名或公司名对齐），请核对目录名与地址表后重试")
+        # 普通文件夹批次必须上传公司地址表；ZIP 容器可没有地址表，此时按公司
+        # 目录顺序排号，并把公司目录内的查重/地址查验/街景截图补作档案截图。
+        is_container = batch.get("source") == "container"
+        has_sheet = self._sheet_row(batch["token"]) is not None
+        sheet_entry = None
+        if not is_container or has_sheet:
+            sheet_rows = self._require_parsed_sheet(batch["token"])
+            sheet_entry = self._match_sheet_row(sheet_rows, group["folder_name"])
+            if sheet_entry is None:
+                raise ApiError(409, "公司地址表中没有匹配「" + group["folder_name"] +
+                               "」的行（按法人名或公司名对齐），请核对目录名与地址表后重试")
         sheet_images = []
         stage = self._sheet_directory(batch["token"]) / ("stage-" + group_token)
         stage.mkdir(parents=True, exist_ok=True)
-        for kind, image in sheet_entry["images"].items():
-            data = (self._sheet_directory(batch["token"]) / "media" / image["file"]).read_bytes()
-            if sha256(data).hexdigest() != image["sha256"]:
-                raise ApiError(409, "公司地址表截图「" + image["file"] + "」摘要不一致，请重新上传地址表")
-            name = SHEET_IMAGE_LABELS[kind] + PurePosixPath(image["file"]).suffix.lower()
-            atomic_bytes(stage / name, data)
-            sheet_images.append((kind, name, image["sha256"]))
+        if sheet_entry is not None:
+            for kind, image in sheet_entry["images"].items():
+                data = (self._sheet_directory(batch["token"]) / "media" / image["file"]).read_bytes()
+                if sha256(data).hexdigest() != image["sha256"]:
+                    raise ApiError(409, "公司地址表截图「" + image["file"] + "」摘要不一致，请重新上传地址表")
+                name = SHEET_IMAGE_LABELS[kind] + PurePosixPath(image["file"]).suffix.lower()
+                atomic_bytes(stage / name, data)
+                sheet_images.append((kind, name, image["sha256"]))
+        if is_container:
+            present_kinds = {kind for kind, _, _ in sheet_images}
+            for file in good:
+                suffix = PurePosixPath(file["original_name"]).suffix.lower()
+                if suffix not in container_archive.IMAGE_SUFFIXES:
+                    continue
+                kind = sorting_attachments.sheet_kind_from_filename(file["original_name"])
+                if not kind or kind in present_kinds:
+                    continue
+                data = (self.root / batch_token / file["token"] / "complete.data").read_bytes()
+                if sha256(data).hexdigest() != file["sha256"]:
+                    raise ApiError(409, "截图材料摘要变化，请重新核对该公司文件")
+                name = SHEET_IMAGE_LABELS[kind] + suffix
+                atomic_bytes(stage / name, data)
+                sheet_images.append((kind, name, file["sha256"]))
+                present_kinds.add(kind)
         # 列自适应解析的告警（列漂移回退、缺图等）写进档案备注，提醒人工核对截图。
-        sheet_warnings = "；".join(sheet_entry.get("warnings") or [])
+        sheet_warnings = "；".join((sheet_entry or {}).get("warnings") or [])
+        source_note = ("来源容器：" + batch.get("source_name", "") + "；" if is_container and batch.get("source_name") else "")
         note = "；".join(filter(None, [
-            batch["note"], "来源文件夹：" + group["folder_name"],
+            batch["note"], source_note + "来源文件夹：" + group["folder_name"],
             issues and "资料问题：" + "、".join(f"{item['name']}（{item['reason']}）" for item in issues),
             sheet_warnings and "地址表告警：" + sheet_warnings]))[:3000]
         materials = []
@@ -794,17 +1273,28 @@ class UploadBatchStore:
             if sha256(data).hexdigest() != file["sha256"]:
                 raise ApiError(409, "已接收材料摘要变化，请重新核对该公司文件")
             materials.append((file["original_name"], data))
+        if sheet_entry is not None:
+            number_hint = batch["number_base"] + sheet_entry["index"] + 1
+        else:
+            with self.cases.db() as db:
+                ordinal = db.execute(
+                    """SELECT COUNT(*) FROM upload_groups
+                       WHERE batch_token=? AND rowid < (SELECT rowid FROM upload_groups WHERE token=?)""",
+                    (batch_token, group_token)).fetchone()[0]
+            number_hint = batch["number_base"] + ordinal + 1
+
         def link(db, number):
             self._link(db, batch_token, group_token, number)
-            self.cases.attach_company_sheet(db, number, sheet_images,
-                                            str(sheet_entry.get("credit_score") or ""),
-                                            contact=sheet_entry)
+            if sheet_entry is not None or sheet_images:
+                self.cases.attach_company_sheet(db, number, sheet_images,
+                                                str((sheet_entry or {}).get("credit_score") or ""),
+                                                contact=sheet_entry)
 
         result = self.cases.store_upload(
             {**user, "id": batch["owner_id"]}, materials, kind=batch["case_type"], note=note,
             batch_group=group_token, link_batch=link,
             batch_id=batch["archive_batch_id"],
-            number_hint=batch["number_base"] + sheet_entry["index"] + 1,
+            number_hint=number_hint,
             source_paths=[file["relative_path"] for file in good],
             rejected=[(file["original_name"], file["relative_path"], file["error"]) for file in files if file["status"] in ISSUE])
         # 截图先暂存在批次目录，建档成功后移交档案目录；失败重试走 queued 分支补移交。
@@ -813,7 +1303,7 @@ class UploadBatchStore:
         self._clean_finalized(batch_token, good)
         # 地址表告警（列漂移回退、截图疑似错位）单独回执，前端在该公司行里展示。
         sheet_alerts = [{"name": "地址表", "reason": warning}
-                        for warning in sheet_entry.get("warnings") or []]
+                        for warning in (sheet_entry or {}).get("warnings") or []]
         return self._receipt(result["case"]["case_no"], issues + sheet_alerts, result["job"])
 
     @staticmethod

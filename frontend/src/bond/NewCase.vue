@@ -27,7 +27,7 @@ function created(result: CaseUploadResult) {
     </header>
     <nav class="bond-intake-modes" aria-label="入档模式">
       <router-link :to="{ name: 'new-case' }" :aria-current="mode === 'single' ? 'page' : undefined">单档案上传</router-link>
-      <router-link :to="{ name: 'batch-upload' }" :aria-current="mode === 'batch' ? 'page' : undefined">批量文件夹上传</router-link>
+      <router-link :to="{ name: 'batch-upload' }" :aria-current="mode === 'batch' ? 'page' : undefined">批量上传（文件夹 / ZIP）</router-link>
     </nav>
     <div class="bond-intake-grid">
       <div class="bond-intake-main">
@@ -39,7 +39,7 @@ function created(result: CaseUploadResult) {
       </div>
       <aside class="bond-intake-aside" aria-label="上传帮助">
         <section class="archive-card case-panel">
-          <h2>{{ mode === "single" ? "建议上传" : "整理公司文件夹" }}</h2>
+          <h2>{{ mode === "single" ? "建议上传" : "整理公司目录与 ZIP" }}</h2>
           <ol v-if="mode === 'single'">
             <li>公司注册文件（Articles / Certificate）</li>
             <li>EIN 税号信（CP575 / CP575G）</li>
@@ -49,13 +49,13 @@ function created(result: CaseUploadResult) {
           <ol v-else>
             <li>每家公司使用一个文件夹，保留内部子目录。</li>
             <li>可同时拖入多个公司目录，也可逐个添加。</li>
-            <li>如果选择上级文件夹，切换到「含多家公司的上级目录」。</li>
+            <li>如果只有单个压缩包，使用「单个 ZIP 容器」；ZIP 内按公司目录分组，根层可选公司地址表。</li>
           </ol>
         </section>
         <section class="archive-card case-panel">
           <h2>{{ mode === "single" ? "识别与校验" : "上传和续传" }}</h2>
           <p class="subtle">{{ mode === "single" ? "提交后在档案详情核对字段和来源。缺件或有冲突的材料可转人工复核。"
-            : "在后台切换页面可继续上传。刷新或关闭标签页后，重新选择原目录可续传。" }}</p>
+            : "文件夹批次在后台切换页面可继续上传，刷新后重新选择原目录可续传；ZIP 容器先给出解析预览，确认后才建档和识别。" }}</p>
         </section>
       </aside>
     </div>
