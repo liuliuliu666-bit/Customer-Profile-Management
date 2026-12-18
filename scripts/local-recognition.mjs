@@ -11,17 +11,19 @@ import { createStaticProxyServer } from "./serve-production.mjs";
 const workspace = resolve(frontendRoot, "..");
 const acceptance = process.argv.includes("--acceptance");
 // 真实识别读取本机配置，终端变量优先。密钥只注入后端子进程。
-const privateConfig = resolve(workspace, ".local/qwen.env");
+const privateConfigs = [resolve(workspace, ".local/qwen.env"), resolve(workspace, ".local/glm.env")];
 const smartyConfig = resolve(workspace, ".local/smarty.env");
 let localEnv = {};
 let smartyLocal = {};
 if (!acceptance) {
-  try {
-    localEnv = parseEnv(readFileSync(privateConfig, "utf8"));
-  } catch (error) {
-    if (error.code !== "ENOENT") {
-      console.error("无法读取 .local/qwen.env，请检查文件权限。");
-      process.exit(1);
+  for (const privateConfig of privateConfigs) {
+    try {
+      localEnv = { ...localEnv, ...parseEnv(readFileSync(privateConfig, "utf8")) };
+    } catch (error) {
+      if (error.code !== "ENOENT") {
+        console.error("无法读取视觉模型配置文件，请检查 .local/qwen.env 或 .local/glm.env 的权限。");
+        process.exit(1);
+      }
     }
   }
   try {
@@ -41,8 +43,17 @@ if (backendEnv.BOND_STORAGE_LIMIT_GB === undefined && backendEnv.BOND_STORAGE_LI
 if (backendEnv.BOND_BROWSER_HEADLESS === undefined) backendEnv.BOND_BROWSER_HEADLESS = "0";
 backendEnv.BOND_EVIDENCE_WORKER_MODE = "subprocess";
 if (!backendEnv.BOND_BROWSER_DEBUG_PORT) backendEnv.BOND_BROWSER_DEBUG_PORT = "9223";
-for (const name of ["ENABLED", "API_KEY", "MODEL", "ENDPOINT", "TIMEOUT", "MAX_PAGES"]) {
-  const key = "BOND_SORT_QWEN_" + name;
+const visionKeys = [
+  "BOND_VISION_ENABLED", "BOND_VISION_API_KEY", "BOND_VISION_MODEL", "BOND_VISION_ENDPOINT",
+  "BOND_VISION_EXTRA_HOSTS", "BOND_VISION_TIMEOUT", "BOND_VISION_MAX_PAGES",
+  "BOND_VISION_MAX_TOKENS", "BOND_VISION_VERIFY_FIELDS",
+  "BOND_SORT_QWEN_ENABLED", "BOND_SORT_QWEN_API_KEY", "BOND_SORT_QWEN_MODEL",
+  "BOND_SORT_QWEN_ENDPOINT", "BOND_SORT_QWEN_EXTRA_HOSTS", "BOND_SORT_QWEN_TIMEOUT",
+  "BOND_SORT_QWEN_MAX_PAGES", "BOND_SORT_QWEN_MAX_TOKENS",
+  "BOND_LOCAL_AGENT_ENABLED", "BOND_LOCAL_AGENT_MAX_CALLS", "BOND_LOCAL_AGENT_TIMEOUT",
+  "BOND_LOCAL_AGENT_VERIFY_FIELDS",
+];
+for (const key of visionKeys) {
   if (!acceptance && backendEnv[key] === undefined && localEnv[key] !== undefined) {
     backendEnv[key] = localEnv[key];
   }

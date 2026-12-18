@@ -32,7 +32,7 @@ import uuid
 from backend.app.paths import WORKSPACE as ROOT
 from backend.app import accounts, audit, dashboard, login_limiter
 from backend.app.origin_policy import configured_origins, origin_allowed
-from backend.app.agents.field_review import FieldReviewer
+from backend.app.agents.field_review import FieldReviewer, parse_verify_fields
 from backend.app.agents.qwen_sorting import Config as QwenConfig, QwenVision, SortingVision
 from backend.app.api import sorting_routes, upload_batch_routes
 from backend.app.permissions import has_permission, require_permission, require_superadmin
@@ -1070,25 +1070,36 @@ def main():
             if server.image_decoder["image_decoder"] != "ok":
                 print("图片解码组件不可用（Pillow/cv2）；入口将拒绝启动。", file=sys.stderr)
             try:
-                qwen = QwenConfig.from_env()
+                vision = QwenConfig.from_env()
             except ValueError:
-                qwen = None
-                print("Qwen 分拣配置不可用，继续使用本机规则。", file=sys.stderr)
-            address_evidence.configure_vision(qwen)
+                vision = None
+                print("视觉模型配置不可用，继续使用本机规则。", file=sys.stderr)
+            address_evidence.configure_vision(vision)
             server.sorting = SortingStore(
                 store, lambda: RapidOCR(intra_op_num_threads=2, inter_op_num_threads=2),
-                SortingVision(root / "sorting", qwen) if qwen else None)
+                SortingVision(root / "sorting", vision) if vision else None)
             if os.environ.get("BOND_LOCAL_AGENT_ENABLED") == "1":
                 try:
-                    vision = QwenConfig.from_env(force=True)
-                    if vision:
-                        vision = replace(vision, timeout=min(vision.timeout, 5))
-                        calls = max(1, min(4, int(os.environ.get("BOND_LOCAL_AGENT_MAX_CALLS", "4"))))
-                        store.agents = FieldReviewer(QwenVision(vision), directory=root / "agent-cache",
-                                                     calls=calls, timeout=min(vision.timeout, 6))
-                        print("字段级 Agent 已启用 · 每档最多 " + str(calls) + " 次", file=sys.stderr)
+                    agent_vision = QwenConfig.from_env(force=True)
+                    if agent_vision:
+                        default_timeout = min(agent_vision.timeout, 45.0)
+                        agent_timeout = max(1.0, min(60.0, float(
+                            os.environ.get("BOND_LOCAL_AGENT_TIMEOUT", str(default_timeout)))))
+                        agent_vision = replace(
+                            agent_vision, timeout=min(agent_vision.timeout, agent_timeout),
+                            max_tokens=min(agent_vision.max_tokens, 1500))
+                        calls = max(1, min(8, int(os.environ.get("BOND_LOCAL_AGENT_MAX_CALLS", "4"))))
+                        verify_fields = parse_verify_fields(
+                            os.environ.get("BOND_VISION_VERIFY_FIELDS")
+                            or os.environ.get("BOND_LOCAL_AGENT_VERIFY_FIELDS", ""))
+                        store.agents = FieldReviewer(
+                            QwenVision(agent_vision), directory=root / "agent-cache",
+                            calls=calls, timeout=agent_vision.timeout, verify_fields=verify_fields)
+                        suffix = " · 交叉核验 " + str(len(verify_fields)) + " 个字段" if verify_fields else ""
+                        print("字段级视觉复核已启用 · 每档最多 " + str(calls) + " 次" + suffix,
+                              file=sys.stderr)
                 except (ValueError, TypeError):
-                    print("字段级 Agent 配置无效，继续纯本地。", file=sys.stderr)
+                    print("字段级视觉复核配置无效，继续纯本地。", file=sys.stderr)
             server.batches = UploadBatchStore(store)
             server.allowed_origins = configured_origins(
                 frontend_port,

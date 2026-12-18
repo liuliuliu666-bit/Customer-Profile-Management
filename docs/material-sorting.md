@@ -46,11 +46,40 @@
 
 已有批次可点「纯本地重跑」生成可比较的新批次。新的批次不会继承原复核、命名和导出决定；原版本和资料保留。「待处理例外」同时显示待确认和识别失败。每家公司可从「查看主体依据」核对锚点，核对纳入与待确认清单后点「导出」打开目录选择。
 
+## 可选 OpenAI 兼容视觉补读（GLM-5.3-Flash）
+
+同一套 `VisionProvider` 现在支持 OpenAI 兼容的视觉端点，推荐配置见下：
+
+```env
+BOND_VISION_ENABLED=1
+BOND_VISION_ENDPOINT=https://cephalon.cloud/user-center/v1
+BOND_VISION_MODEL=glm-5.3-flash
+BOND_VISION_API_KEY=由部署环境注入
+BOND_VISION_EXTRA_HOSTS=cephalon.cloud
+BOND_VISION_TIMEOUT=45
+BOND_VISION_MAX_TOKENS=4000
+BOND_LOCAL_AGENT_ENABLED=1
+BOND_LOCAL_AGENT_MAX_CALLS=4
+BOND_LOCAL_AGENT_TIMEOUT=45
+BOND_VISION_VERIFY_FIELDS=company.name,company.ein
+```
+
+- 本机可放在被 Git 忽略的 `.local/glm.env`，启动器只把 `BOND_VISION_*` 和
+  `BOND_LOCAL_AGENT_*` 注入后端子进程；旧的 `.local/qwen.env` 和 `BOND_SORT_QWEN_*` 继续兼容。
+- 字段级视觉复核默认只在本地低置信、冲突、缺失或异常日期时触发；`BOND_VISION_VERIFY_FIELDS`
+  可显式指定需要交叉核验的高价值字段，当前覆盖 `company.name`、`company.ein`、`company.state`、
+  `company.registration_no`、`company.filing_date` 和公司地址字段。
+- 模型只接收异常字段或公司登记页面的局部裁图，不接收原件目录、原始 PDF、整批材料或 OCR 缓存；
+  返回的字段值必须通过格式校验、坐标白名单和现有阈值决策。高置信本地公司在模型给出不同值时，
+  保留本地值并登记未采纳候选和复核提醒，不让单次外部模型结果静默覆盖档案。
+- `glm-5.3-flashx` 在 Cephalon 模型列表中是纯语言模型；需要图片输入时使用
+  `glm-5.3-flash`。密钥不得提交到 Git，暴露在聊天或日志中的密钥应及时更换。
+
 ## 可选 Qwen 补读
 
 默认关闭。仅在公司批准**单页脱敏图**并由本机运营登记后，可从原批次选择「用获准脱敏页补读」。采用已有 `VisionProvider`，只收白名单字段、角色和归一化区域，保留本机字段与人工决定。识别为护照或其他身份证件的材料不进入该途径。服务不会上传原件目录、整个批次、原始 PDF、原始税务文件、OCR 原文或从浏览器取得密钥。
 
-- 本机启动 5183 可在仓库的 `.local/qwen.env` 设置 `BOND_SORT_QWEN_ENABLED=1` 和 `BOND_SORT_QWEN_API_KEY=`，Key 写在等号后。此文件由 Git 忽略，启动器只把其中的 Qwen 配置交给识别后端。已有的终端环境变量优先，修改后用新终端重启 `pnpm.cmd local:recognition`。部署时也可由服务直接注入环境变量。可选参数为 `BOND_SORT_QWEN_MODEL`（默认 `qwen-vl-ocr-2025-11-20`）、`BOND_SORT_QWEN_ENDPOINT`（批准的供应商 HTTPS 地址）、`BOND_SORT_QWEN_TIMEOUT`（默认 8 秒）和 `BOND_SORT_QWEN_MAX_PAGES`（默认 3 页，最多 10 页）。[阿里云 Qwen-OCR 接口](https://www.alibabacloud.com/help/en/model-studio/qwen-vl-ocr-api-reference)
+- 本机启动 5183 可在仓库的 `.local/qwen.env` 设置 `BOND_SORT_QWEN_ENABLED=1` 和 `BOND_SORT_QWEN_API_KEY=`，Key 写在等号后；也可在 `.local/glm.env` 使用通用 `BOND_VISION_*` 配置（如 Cephalon `glm-5.3-flash`，见上节）。这些文件由 Git 忽略，启动器只把模型配置交给识别后端。已有的终端环境变量优先，修改后用新终端重启 `pnpm.cmd local:recognition`。部署时也可由服务直接注入环境变量。可选参数为 `BOND_SORT_QWEN_MODEL`（默认 `qwen-vl-ocr-2025-11-20`）、`BOND_SORT_QWEN_ENDPOINT`（批准的供应商 HTTPS 地址）、`BOND_SORT_QWEN_TIMEOUT`（默认 8 秒）和 `BOND_SORT_QWEN_MAX_PAGES`（默认 3 页，最多 10 页）。[阿里云 Qwen-OCR 接口](https://www.alibabacloud.com/help/en/model-studio/qwen-vl-ocr-api-reference)
 - 5183 的本机运营清单为 `.local/recognition/sorting/qwen-approved.json`，衍生图放同目录的 `qwen-redacted/`。每条记录包含 `batch`、`document`、一基 `page`、`source_sha256`、衍生文件名 `image`、`image_sha256`、公司批准凭据引用 `approval_ref`，以及 `scope: company_approved_redacted_page`、`category: filing_redacted` 或 `tax_redacted`。衍生图须以同页画幅脱敏并人工核对。授权同时指定 `region`，使用归一化的左、上、右、下坐标，例如 `[0.10, 0.15, 0.60, 0.35]`。
 - 仅发送已获准关键区域的裁图。缺少区域、整页区域、与原件摘要或页码不匹配时跳过。供应商框经边界校验后转换回原页坐标，再由本机字段、角色和归属规则判定。并发限 1，超时或异常保留原本机证据。假传输已核对实际图像尺寸、坐标重映射及拒收。当前暂无获准脱敏页，真实批次外部调用为 0，未测量 Qwen 实际增益。
 - 查重截图、房产记录及街景使用与已识别材料类型对应的 `search_capture_redacted`、`property_info_redacted` 和 `street_view_redacted`。本地已归属或已有明确冲突的材料跳过；地址不完整或未命中已核验地址才进入复核。模型只返回可定位街址候选，本地继续按门牌、街道、邮编与公司登记证据核对，任何共址、多个完整街址或无定位证据都留待复核。驾照、护照、SSN、信用、联系方式、人物照片和类型不确定材料留在本机。每批记录补读等待毫秒数及外部调用次数。

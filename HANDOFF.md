@@ -3,6 +3,20 @@
 > 负责人离职完整交接见 [`docs/PROJECT-HANDOFF-20261201.md`](docs/PROJECT-HANDOFF-20261201.md)。接手先阅读该文件和未提交 WIP 快照。
 > 新 GPT 会话直接按 [`docs/AI-SESSION-HANDOFF.md`](docs/AI-SESSION-HANDOFF.md) 开场。
 
+## 2026-12-18 GLM-5.3-Flash 视觉补读接入
+
+- 泛化 OpenAI 兼容视觉配置：新增 `BOND_VISION_*`，保留 `BOND_SORT_QWEN_*` 兼容；支持
+  Cephalon `/user-center/v1` 基地址自动补 `/chat/completions`，并在白名单中允许 `cephalon.cloud`。
+- 本地配置可放被 Git 忽略的 `.local/glm.env`，启动器只注入视觉模型和字段复核配置；当前本地
+  使用支持视觉的 `glm-5.3-flash`。`glm-5.3-flashx` 在服务模型列表中不带视觉能力，不用于图片。
+- 字段级视觉复核扩展到 `company.name`、`company.ein`、`company.state`、`company.registration_no`、
+  `company.filing_date` 和公司地址；支持 `BOND_VISION_VERIFY_FIELDS` 显式交叉核验。高置信本地值与模型
+  不一致时保留本地值、记录未采纳候选并增加复核提醒；模型缓存按端点+模型隔离，裁图提高到最高
+  3 倍渲染和 JPEG 85。
+- 回归覆盖通用配置与旧 Qwen 兼容、GLM 本地字段提示、千分比坐标归一化、公司字段补读和冲突保护；
+  合成图片已用 `glm-5.3-flash` 实调确认，真实业务材料不进入外部模型。详见
+  [`docs/material-sorting.md`](docs/material-sorting.md) 和 [`docs/local-recognition.md`](docs/local-recognition.md)。
+
 ## 2026-12-17 子档案删除与回收站恢复
 
 - 大档案内的子档案列表新增删除入口，受 `case.delete` 权限和批次归属范围约束；接口为

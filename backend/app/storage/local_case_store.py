@@ -253,7 +253,7 @@ class Store:
             ).fetchall()
             by_key = {}
             for row in rows:
-                day = batch_day_value(row["created_at"]) or row["batch_day"] or ""
+                day = (row["batch_day"] or "").strip() or batch_day_value(row["created_at"]) or ""
                 kind = row["case_type"] if row["case_type"] in ("own", "client") else ""
                 if day and not row["deleted_at"]:
                     by_key.setdefault((row["owner_id"], day, kind), []).append(row["id"])
@@ -1152,6 +1152,9 @@ class Store:
                 if agent_stats["improved"]:
                     review_checks.append(recognition.issue(
                         "agent_vision_improved", "视觉候选补充了低置信字段，已按阈值复核", status="warn"))
+                if agent_stats.get("conflicts"):
+                    review_checks.append(recognition.issue(
+                        "agent_vision_conflict", "视觉核验与本地字段不一致，已保留本地值，请对照原件复核", status="warn"))
             else:
                 review, review_checks = recognition.review_with_agents(
                     self.agents, number, self.originals, docs, texts, fields)

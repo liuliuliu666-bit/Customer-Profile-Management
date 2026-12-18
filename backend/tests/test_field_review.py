@@ -42,6 +42,12 @@ class ErrorProvider:
         raise HTTPError("https://example", self.code, "failed", {}, None)
 
 
+class ConfiguredProvider(Provider):
+    def __init__(self, config, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.config = config
+
+
 class FieldReviewTest(TestCase):
     def reviewer(self, provider, directory, calls=4, timeout=1):
         return field_review.FieldReviewer(provider, directory=directory, calls=calls, timeout=timeout)
@@ -181,6 +187,87 @@ class FieldReviewTest(TestCase):
                 field_review._crop = old
         expiry = next(field for field in result if field["key"] == "officer.id_expire")
         self.assertEqual(expiry["value"], "")
+
+    def test_company_field_uses_corporate_document_and_visual_candidate(self):
+        docs = [{"id": 1, "role": "primary", "filename": "articles.jpg", "path": "articles.jpg",
+                 "digest": "d" * 64}]
+        texts = {1: {"rows": [["ARTICLES OF ORGANIZATION", 1, (.1, .1, .9, .2)]],
+                     "pages": ["rapidocr"]}}
+        company_fields = [{"key": "company.name", "value": "", "status": "unextracted", "sources": []}]
+        with TemporaryDirectory() as directory:
+            old = field_review._crop
+            field_review._crop = lambda *_: b"jpeg"
+            try:
+                provider = Provider("ACME HOLDINGS LLC")
+                result, stats, _ = self.reviewer(provider, directory).run(
+                    "C1", Path(directory), docs, texts, company_fields, ocr_fields={1: "articles"})
+            finally:
+                field_review._crop = old
+        self.assertEqual(result[0]["value"], "ACME HOLDINGS LLC")
+        self.assertEqual((result[0]["method"], result[0]["status"]), ("local_agent", "extracted"))
+        self.assertEqual(provider.seen[0].field_keys, ("company.name",))
+        self.assertEqual(stats["improved"], ["company.name"])
+
+    def test_company_field_verification_preserves_local_value_on_disagreement(self):
+        docs = [{"id": 1, "role": "primary", "filename": "articles.jpg", "path": "articles.jpg",
+                 "digest": "e" * 64}]
+        texts = {1: {"rows": [["ARTICLES OF ORGANIZATION", 1, (.1, .1, .9, .2)]],
+                     "pages": ["rapidocr"]}}
+        company_fields = [{
+            "key": "company.name", "value": "LOCAL HOLDINGS LLC", "status": "extracted",
+            "method": "local_ocr",
+            "sources": [{"document_id": 1, "page": 1, "bbox": (.2, .3, .8, .4),
+                         "confidence": 92, "confidence_reasons": ["strong_source"]}],
+        }]
+        with TemporaryDirectory() as directory:
+            old = field_review._crop
+            field_review._crop = lambda *_: b"jpeg"
+            try:
+                reviewer = field_review.FieldReviewer(
+                    Provider("MODEL HOLDINGS LLC"), directory=directory,
+                    verify_fields={"company.name"})
+                result, stats, _ = reviewer.run(
+                    "C1", Path(directory), docs, texts, company_fields, ocr_fields={1: "articles"})
+            finally:
+                field_review._crop = old
+        self.assertEqual(result[0]["value"], "LOCAL HOLDINGS LLC")
+        self.assertEqual(result[0]["status"], "extracted")
+        self.assertEqual(stats["conflicts"], 1)
+        self.assertTrue(any(item.get("rejected") and item.get("value") == "MODEL HOLDINGS LLC"
+                            for item in result[0]["candidates"]))
+
+    def test_company_field_normalization_and_validation(self):
+        self.assertEqual(field_review._normalized("company.ein", "EIN 12 3456789"), "12-3456789")
+        self.assertTrue(field_review._valid_value("company.ein", "12-3456789"))
+        self.assertEqual(field_review._normalized("company.state", "California"), "CA")
+        self.assertTrue(field_review._valid_value("company.state", "CA"))
+        self.assertEqual(field_review._normalized("company.filing_date", "December 17, 2026"), "2026-12-17")
+        self.assertTrue(field_review._valid_value("company.filing_date", "2026-12-17"))
+        address = field_review._normalized(
+            "company.principal_address", "123 MAIN ST\nSUITE 5\nLOS ANGELES, CA 900011234")
+        self.assertTrue(field_review._valid_value("company.principal_address", address), address)
+        self.assertEqual(field_review.parse_verify_fields("company.name,company.ein,unknown"),
+                         {"company.name", "company.ein"})
+
+    def test_model_cache_namespace_isolates_different_vision_configs(self):
+        with TemporaryDirectory() as directory:
+            old = field_review._crop
+            field_review._crop = lambda *_: b"jpeg"
+            try:
+                first = ConfiguredProvider(
+                    Config("https://example/a", "model-a", 1, 1, "key"), "2026-11-04")
+                second = ConfiguredProvider(
+                    Config("https://example/b", "model-b", 1, 1, "key"), "2026-11-04")
+                reviewer_a = field_review.FieldReviewer(first, directory=directory)
+                reviewer_b = field_review.FieldReviewer(second, directory=directory)
+                reviewer_a.run("C1", Path(directory), DOCS, TEXTS, fields(), ocr_fields={1: "license"})
+                _, repeated, _ = reviewer_a.run(
+                    "C1", Path(directory), DOCS, TEXTS, fields(), ocr_fields={1: "license"})
+                reviewer_b.run("C1", Path(directory), DOCS, TEXTS, fields(), ocr_fields={1: "license"})
+            finally:
+                field_review._crop = old
+        self.assertEqual(repeated["cache_hits"], 1)
+        self.assertEqual((len(first.seen), len(second.seen)), (1, 1))
 
     def test_qwen_identity_list_without_bbox_uses_crop_and_normalizes_date(self):
         response = {"choices": [{"message": {"content": '```json\n[{"field":"id_type","text":"license"},'

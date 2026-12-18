@@ -113,10 +113,10 @@ class CaseBatchTest(TestCase):
                          (own_case, replacement_id))
         self.assertEqual(case_batches.list_for_user(self.store, self.owner)["days"][0]["batch_count"], 2)
         with self.store.db(write=True) as db:
-            empty_id = case_batches.create(db, self.owner, "空子档案", day="2026-12-18", case_type="client")
+            empty_id = case_batches.create(db, self.owner, "空子档案", day="2099-12-18", case_type="client")
         empty = self.store.delete_case_batch(root, empty_id)
         self.assertEqual(empty["deleted_cases"], [])
-        self.assertEqual(case_batches.list_for_user(self.store, self.owner, "2026-12-18")["items"], [])
+        self.assertEqual(case_batches.list_for_user(self.store, self.owner, "2099-12-18")["items"], [])
         with self.store.db() as db:
             actions = [row["action"] for row in db.execute(
                 "SELECT action FROM audit_logs WHERE action IN ('case.batch_delete','case.restore') ORDER BY id")]

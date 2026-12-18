@@ -81,6 +81,14 @@ test("archive list exposes a daily batch selector and keeps batch labels visible
   assert.match(archiveList, /caseBatchTypeLabel/);
 });
 
+test("local recognition loads generic GLM vision configuration", async () => {
+  const source = await readFile(new URL("../../scripts/local-recognition.mjs", import.meta.url), "utf8");
+  assert.match(source, /\.local\/glm\.env/);
+  assert.match(source, /BOND_VISION_VERIFY_FIELDS/);
+  assert.match(source, /BOND_LOCAL_AGENT_ENABLED/);
+  assert.match(source, /BOND_LOCAL_AGENT_TIMEOUT/);
+});
+
 test("daily archives and date batches expose custom name forms and rename controls", async () => {
   const contract = await readFile(new URL("../src/bond/contract.ts", import.meta.url), "utf8");
   const dayList = await readFile(new URL("../src/bond/CaseBatchDayList.vue", import.meta.url), "utf8");
