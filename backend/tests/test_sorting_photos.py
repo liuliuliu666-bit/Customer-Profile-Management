@@ -77,6 +77,34 @@ class PortraitAssessmentTest(TestCase):
         self.assertFalse(identity["is_portrait"])
         self.assertEqual(identity["reason"], "identity_signals")
 
+    def test_yunet_prefers_higher_confidence_orientation_and_keeps_group_face_count(self):
+        import numpy as np
+        class FakeDetector:
+            def __init__(self):
+                self.calls = 0
+            def setInputSize(self, _size):
+                pass
+            def detect(self, _image):
+                self.calls += 1
+                if self.calls == 1:
+                    return None, [[10, 10, 40, 40, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, .78]]
+                if self.calls == 2:
+                    return None, [[20, 20, 40, 40, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, .95]]
+                return None, []
+        class FakeFaceDetectorYN:
+            @staticmethod
+            def create(*_args, **_kwargs):
+                return FakeDetector()
+        class FakeCV:
+            COLOR_RGB2BGR = 0
+            FaceDetectorYN = FakeFaceDetectorYN
+            @staticmethod
+            def cvtColor(image, _code):
+                return image
+        faces = sorting_photos._yunet_dominant_faces(FakeCV, np.zeros((100, 100, 3), dtype=np.uint8), Path("."))
+        self.assertEqual(len(faces), 1)
+        self.assertEqual(tuple(faces[0][:2]), (20.0, 20.0))
+
     def test_haar_detection_uses_finer_scale_for_small_or_tilted_faces(self):
         calls = []
         class FakeClassifier:

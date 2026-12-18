@@ -53,10 +53,14 @@ def _rotate_image(image, rotation):
 
 
 def _yunet_dominant_faces(cv, image, directory):
+    """优先按 YuNet 置信度选择方向，再以主脸数量和面积打破同分。"""
     detector = cv.FaceDetectorYN.create(
         str(directory / FACE_DETECTOR_MODEL), "", (320, 320), .65, .3, 5000)
     bgr = cv.cvtColor(image, cv.COLOR_RGB2BGR)
+    height, width = bgr.shape[:2]
+    area = max(1, width * height)
     best = []
+    best_score = None
     for rotation in range(4):
         rotated = _rotate_image(bgr, rotation)
         height, width = rotated.shape[:2]
@@ -67,10 +71,29 @@ def _yunet_dominant_faces(cv, image, directory):
             continue
         if faces is None or not len(faces):
             continue
-        dominant = _dominant_faces(rotated, faces)
-        if dominant and (not best or max(item[2] * item[3] for item in dominant) >
-                         max(item[2] * item[3] for item in best)):
-            best = dominant
+        candidates = []
+        for item in faces:
+            x, y, face_width, face_height = [float(value) for value in item[:4]]
+            confidence = float(item[-1])
+            if min(face_width, face_height) < 24 or face_width * face_height < area * FACE_AREA_RATIO:
+                continue
+            candidates.append((max(0.0, x), max(0.0, y), face_width, face_height, confidence))
+        if not candidates:
+            continue
+        boxes = _merge_overlapping_faces([item[:4] for item in candidates])
+        if len(boxes) != len(candidates):
+            merged = []
+            for box in boxes:
+                confidence = max((item[4] for item in candidates
+                                  if _face_iou(box, item[:4]) >= .95), default=.0)
+                merged.append((*box, confidence))
+            candidates = merged
+        max_confidence = max(item[4] for item in candidates)
+        max_area = max(item[2] * item[3] for item in candidates)
+        score = (max_confidence, len(candidates), max_area, -rotation)
+        if best_score is None or score > best_score:
+            best = [item[:4] for item in candidates]
+            best_score = score
     return best
 
 
