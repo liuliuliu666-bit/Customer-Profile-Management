@@ -126,11 +126,20 @@ def read_regions(path, ocr, *, on_page=None, max_pages=None, max_pixels=None, sp
     from backend.app.services.image_reading import ProcessingLimit, UnreadableOriginal, oriented_rgb
 
     def image_regions(array, number, width, height):
-        hits, _ = ocr(array)
-        for box, value, _ in hits or []:
+        processed = image_reading.prepare_ocr_image(array, max_pixels)
+        processed_height, processed_width = processed.shape[:2]
+        hits, _ = ocr(processed)
+        hits = hits or []
+        if processed is not array and not any(str(value).strip() for _, value, _ in hits):
+            fallback, _ = ocr(array)
+            if fallback:
+                hits = fallback
+                processed_width, processed_height = width, height
+        for box, value, _ in hits:
             x, y = zip(*box)
             rect = tuple(max(0, min(1, val / scale)) for val, scale in
-                         zip((min(x), min(y), max(x), max(y)), (width, height, width, height)))
+                         zip((min(x), min(y), max(x), max(y)),
+                             (processed_width, processed_height, processed_width, processed_height)))
             yield Region(value.strip(), number, rect)
 
     if path.suffix.lower() == ".txt":

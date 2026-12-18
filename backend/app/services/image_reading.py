@@ -66,3 +66,69 @@ def oriented_rgb(path, budget=None, frame=0):
         raise ProcessingLimit("image_decode_limit") from None
     except (OSError, SyntaxError, OverflowError, EOFError):
         raise UnreadableOriginal("damaged_image") from None
+
+OCR_UPSCALE_LONG_SIDE = 1800
+OCR_UPSCALE_MIN_LONG_SIDE = 1200
+OCR_UPSCALE_MAX_SCALE = 3.0
+
+
+def prepare_ocr_image(array, max_pixels=None):
+    """仅做保持页面几何的 OCR 增强：小图放大、低对比度 CLAHE、轻度锐化。
+
+    输入为 RGB/灰度 numpy 数组。输出不旋转、不裁剪，因此归一化定位坐标与原件预览
+    仍然一致；空白或极低对比度图不做处理，避免放大噪点。
+    """
+    try:
+        import cv2
+        import numpy as np
+    except ImportError:
+        return array
+    if not isinstance(array, np.ndarray) or array.ndim not in (2, 3) or not array.size:
+        return array
+    height, width = array.shape[:2]
+    if height < 2 or width < 2:
+        return array
+    source = array if array.dtype == np.uint8 else np.clip(array, 0, 255).astype(np.uint8)
+    gray = cv2.cvtColor(source, cv2.COLOR_RGB2GRAY) if source.ndim == 3 else source
+    step_y, step_x = max(1, height // 256), max(1, width // 256)
+    sample = gray[::step_y, ::step_x]
+    p2, p98 = np.percentile(sample, (2, 98))
+    if p98 - p2 < 10:
+        return source
+
+    image = source
+    changed = False
+    longest = max(height, width)
+    if longest < OCR_UPSCALE_MIN_LONG_SIDE:
+        scale = min(OCR_UPSCALE_MAX_SCALE, OCR_UPSCALE_LONG_SIDE / longest)
+        if max_pixels:
+            scale = min(scale, (float(max_pixels) / (height * width)) ** 0.5)
+        if scale > 1.05:
+            image = cv2.resize(
+                image,
+                (max(1, round(width * scale)), max(1, round(height * scale))),
+                interpolation=cv2.INTER_CUBIC,
+            )
+            changed = True
+            gray = cv2.cvtColor(image, cv2.COLOR_RGB2GRAY) if image.ndim == 3 else image
+            sample = gray[::max(1, image.shape[0] // 256), ::max(1, image.shape[1] // 256)]
+
+    if p98 - p2 < 90 or float(sample.std()) < 35:
+        clahe = cv2.createCLAHE(clipLimit=2.0, tileGridSize=(8, 8))
+        if image.ndim == 3:
+            lab = cv2.cvtColor(image, cv2.COLOR_RGB2LAB)
+            lightness, a_channel, b_channel = cv2.split(lab)
+            lightness = cv2.normalize(clahe.apply(lightness), None, 0, 255, cv2.NORM_MINMAX)
+            image = cv2.cvtColor(
+                cv2.merge((lightness, a_channel, b_channel)), cv2.COLOR_LAB2RGB
+            )
+        else:
+            image = cv2.normalize(clahe.apply(image), None, 0, 255, cv2.NORM_MINMAX)
+        changed = True
+        gray = cv2.cvtColor(image, cv2.COLOR_RGB2GRAY) if image.ndim == 3 else image
+
+    if cv2.Laplacian(gray, cv2.CV_64F).var() < 60:
+        blurred = cv2.GaussianBlur(image, (0, 0), 1.0)
+        image = cv2.addWeighted(image, 1.25, blurred, -0.25, 0)
+        changed = True
+    return image if changed else source

@@ -13,8 +13,10 @@
   `company.filing_date` 和公司地址；支持 `BOND_VISION_VERIFY_FIELDS` 显式交叉核验。高置信本地值与模型
   不一致时保留本地值、记录未采纳候选并增加复核提醒；模型缓存按端点+模型隔离，裁图提高到最高
   3 倍渲染和 JPEG 85。
+- RapidOCR 前增加保持几何的预处理：小图在像素预算内最高放大 3 倍、低对比度 CLAHE+亮度归一化、
+  模糊图轻度锐化；空白图跳过，增强后无文本时回退原图，证据归一化坐标不变。
 - 回归覆盖通用配置与旧 Qwen 兼容、GLM 本地字段提示、千分比坐标归一化、公司字段补读和冲突保护；
-  合成图片已用 `glm-5.3-flash` 实调确认，真实业务材料不进入外部模型。详见
+  合成图片已用 `glm-5.3-flash` 和 RapidOCR 实调确认，真实业务材料不进入外部模型。详见
   [`docs/material-sorting.md`](docs/material-sorting.md) 和 [`docs/local-recognition.md`](docs/local-recognition.md)。
 
 ## 2026-12-17 子档案删除与回收站恢复

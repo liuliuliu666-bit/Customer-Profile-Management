@@ -6,6 +6,7 @@ from backend.tests.tempdir import temporary_directory
 from unittest import TestCase
 
 import fitz
+import numpy as np
 from PIL import Image
 
 from backend.app.api.local_case_api import bounded_page
@@ -45,6 +46,63 @@ class LargeImageOCRTest(TestCase):
                     x1, y1, x2, y2 = target
                     self.assertLess(max(preview.getpixel((int((x1+x2)*w/2), int((y1+y2)*h/2)))), 20)
                 self.assertEqual(sha256(path.read_bytes()).digest(), digest)
+
+    def test_ocr_preprocessing_upscales_and_preserves_normalized_boxes(self):
+        path = self.root / "small.png"
+        image = Image.new("RGB", (240, 120), "white")
+        image.paste("black", (24, 24, 120, 72))
+        image.save(path)
+        target = (.1, .2, .5, .6)
+        seen = []
+
+        def ocr(array):
+            seen.append(array.shape[:2])
+            height, width = array.shape[:2]
+            x1, y1, x2, y2 = target
+            return [([(x1 * width, y1 * height), (x2 * width, y1 * height),
+                      (x2 * width, y2 * height), (x1 * width, y2 * height)],
+                     "SYNTHETIC LLC", .99)], 1
+
+        raw = recognition.read_original(path, ocr, lambda *_: None)
+        self.assertEqual(seen, [(360, 720)])
+        for actual, expected in zip(raw["rows"][0][2], target):
+            self.assertAlmostEqual(actual, expected, places=6)
+
+    def test_ocr_preprocessing_enhances_low_contrast_and_skips_blank(self):
+        from backend.app.services.image_reading import prepare_ocr_image
+        low = Image.new("RGB", (1600, 800), (125, 125, 125))
+        low.paste((145, 145, 145), (240, 160, 1360, 640))
+        array = np.asarray(low)
+        processed = prepare_ocr_image(array)
+        self.assertIsNot(processed, array)
+        self.assertEqual(processed.shape, array.shape)
+        gray = processed.mean(axis=2)
+        self.assertGreater(float(gray.max() - gray.min()), 30)
+        blank = np.full((120, 240, 3), 255, dtype=np.uint8)
+        self.assertIs(prepare_ocr_image(blank), blank)
+
+    def test_ocr_preprocessing_falls_back_when_enhanced_image_has_no_text(self):
+        path = self.root / "tiny.png"
+        image = Image.new("RGB", (240, 120), "white")
+        image.paste("black", (20, 20, 60, 60))
+        image.save(path)
+        seen = []
+        target = (.1, .2, .5, .6)
+
+        def ocr(array):
+            seen.append(array.shape[:2])
+            if array.shape[1] > 240:
+                return [], 1
+            height, width = array.shape[:2]
+            x1, y1, x2, y2 = target
+            return [([(x1 * width, y1 * height), (x2 * width, y1 * height),
+                      (x2 * width, y2 * height), (x1 * width, y2 * height)],
+                     "SYNTHETIC LLC", .99)], 1
+
+        raw = recognition.read_original(path, ocr, lambda *_: None)
+        self.assertEqual(seen, [(360, 720), (120, 240)])
+        for actual, expected in zip(raw["rows"][0][2], target):
+            self.assertAlmostEqual(actual, expected, places=6)
 
     def test_rotated_cropped_pdf_text_evidence_matches_preview(self):
         path = self.root / "layout.pdf"
