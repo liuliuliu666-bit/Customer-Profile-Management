@@ -7,7 +7,7 @@ from collections import defaultdict
 from difflib import SequenceMatcher
 from pathlib import Path
 
-from backend.app.services import demo
+from backend.app.services import demo, document_type_model
 
 STATES = dict(zip(
     ("AL AK AZ AR CA CO CT DE DC FL GA HI ID IL IN IA KS KY LA ME MD MA MI MN MS MO MT NE "
@@ -212,6 +212,30 @@ def license_side(rows, filename, *, evidence_only=False):
     return "back", back_refs or front_refs[:2], False
 
 
+def _model_passport_result(rows, top, filename, decision):
+    """将本机护照模型的结论转换回现有 passport 字段与路由结构。"""
+    marker = ("MODEL_PASSPORT", top[:1] or rows[:1])
+    values = demo.identity_candidates("passport", marker, rows)
+    route = dict(DEFAULT_ASSESSMENT)
+    issuing = demo.literal(r"UNITED\s*STATES\s*OF\s*A(?:M|W)ERICA|\bP<USA[A-Z<]{5,}", top)
+    if not issuing:
+        for row in rows:
+            compact = re.sub(r"\s+", "", body(row.text))
+            if re.search(r"\bP<USA[A-Z<]{5,}", compact, re.I):
+                issuing = ("P<USA", [row])
+                break
+    if issuing:
+        values["jurisdiction"] = ("US", issuing[1])
+        route = {"state": "US", "rule": "passport_us", "reason": "issuer_header"}
+    else:
+        route["reason"] = "layout_unknown"
+    route["body_title"] = False
+    route["side"] = "back" if SIDE_BACK_HINT.search(filename or "") else "front"
+    route["model_passport_probability"] = round(float(decision["probability"]), 4)
+    route["model_version"] = decision.get("model_version")
+    return "passport", values, route, None
+
+
 def classify(rows, filename, *, evidence_only=False):
     top = [row for row in rows if row.page == 1][:30]
     head = " ".join(body(row.text) for row in top[:8])
@@ -357,6 +381,10 @@ def classify(rows, filename, *, evidence_only=False):
                      or re.fullmatch(r"\s*\d{10}\s*", full))):
             return "contact_note", values, {**route, "reason": "contact_details"}, None
         hinted = re.search(r"护照|驾照|驾驶证|证件|passport|driver.?licen[cs]e", filename, re.I)
+        if not evidence_only:
+            decision = document_type_model.passport_decision(rows)
+            if decision and decision["passport"]:
+                return _model_passport_result(rows, top, filename, decision)
         return ("identity_uncertain" if hinted else "other"), values, {**route, "reason": "unclassified"}, None
 
     kind = {"statement": "statement", "formation": "articles", "registration": "registration",

@@ -310,6 +310,11 @@ cache_backfill 仅用于离线历史重算：旧类型只提示核对范围，�
         if kind == "other" and (doc["filename"].lower().endswith(".txt") or Path(doc["filename"]).suffix.lower() in OFFICE_MIME) and any(case_core_fields.contacts(rows)):
             kind = "contact_note"
         rows_by_id[doc["id"]] = rows
+        if routing.get("model_passport_probability") is not None:
+            classification_evidence[doc["id"]] = {
+                "classification_basis": ["passport_model"],
+                "classification_confidence": round(float(routing["model_passport_probability"]), 2),
+            }
         classification[doc["id"]] = (kind, fields, routing)
         document_results[doc["id"]] = {"doc_type": kind, "engine": " + ".join(dict.fromkeys(raw["pages"])),
                                        "page_count": len(raw["pages"]),
