@@ -27,7 +27,7 @@ function created(result: CaseUploadResult) {
     </header>
     <nav class="bond-intake-modes" aria-label="入档模式">
       <router-link :to="{ name: 'new-case' }" :aria-current="mode === 'single' ? 'page' : undefined">单档案上传</router-link>
-      <router-link :to="{ name: 'batch-upload' }" :aria-current="mode === 'batch' ? 'page' : undefined">批量上传（文件夹 / 容器）</router-link>
+      <router-link :to="{ name: 'batch-upload' }" :aria-current="mode === 'batch' ? 'page' : undefined">批量上传（文件夹 / 混合合集 / 容器）</router-link>
     </nav>
     <div class="bond-intake-grid">
       <div class="bond-intake-main">
@@ -39,7 +39,7 @@ function created(result: CaseUploadResult) {
       </div>
       <aside class="bond-intake-aside" aria-label="上传帮助">
         <section class="archive-card case-panel">
-          <h2>{{ mode === "single" ? "建议上传" : "整理公司目录、文件夹合集与单文件容器" }}</h2>
+          <h2>{{ mode === "single" ? "建议上传" : "整理公司目录、文件夹合集、混合合集与单文件容器" }}</h2>
           <ol v-if="mode === 'single'">
             <li>公司注册文件（Articles / Certificate）</li>
             <li>EIN 税号信（CP575 / CP575G）</li>
@@ -50,6 +50,7 @@ function created(result: CaseUploadResult) {
             <li>每家公司使用一个文件夹，保留内部子目录。</li>
             <li>没有地址表时使用「文件夹合集（无需地址表）」，选择直接包含公司子目录的上级文件夹，例如 11.4。</li>
             <li>可同时拖入多个公司目录，也可逐个添加；有公司地址表时继续使用「文件夹 + 公司地址表」。</li>
+            <li>文件夹里同时有公司目录、Excel、压缩包时使用「混合合集」；服务端自动展开压缩包、解析 Excel 并生成统一预览。</li>
             <li>如果只有单个文件，使用「单个容器文件」；支持 ZIP 公司目录、XLSX/XLSM 与 DOCX 内嵌附件、PDF EmbeddedFiles 或按页拆分。</li>
           </ol>
         </section>

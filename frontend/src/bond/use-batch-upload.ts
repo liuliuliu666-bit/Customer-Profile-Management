@@ -2,13 +2,14 @@
 // 以服务端批次为恢复依据；浏览器只保存摘要和文件处理模式。
 import { computed, inject, onBeforeUnmount, provide, ref, shallowRef, watch, type InjectionKey, type ShallowRef } from "vue";
 import { BondHttpError, type CaseType } from "./contract";
-import { batchManifest, checkNewBatchSize, describeManifestErrors, extraResumeFolders, groupDirectoryFiles, matchResumeBatch, type DirectoryGroup } from "./batch-directory";
+import { batchManifest, checkNewBatchSize, describeManifestErrors, extraResumeFolders, groupDirectoryFiles, matchResumeBatch, maxBatchFiles, type DirectoryGroup } from "./batch-directory";
 import { containerAsUploadFile, containerPreviewNotice, isContainerFilename } from "./batch-container";
+import { mixedEntryAsUploadFile, mixedPreviewNotice } from "./batch-mixed";
 import { checkSkippedFile, fileHasIssue, skippableFileReason, uploadBatchFile, verifyBatchFiles } from "./batch-transfer";
 import { describeBatchFailure } from "./batch-errors";
 import { compressMaterial } from "./compress-material";
-import { intakeFolders, mergeIntakeFolders, pathParts, type FolderSelectionMode, type MaterialSelection } from "./material-selection";
-import type { BatchContainer, BatchDetail, BatchFile, BatchFileIssue, BatchSummary } from "./batch-types";
+import { intakeFolders, mergeIntakeFolders, mixedRootName, mixedSelection, pathParts, type FolderSelectionMode, type MaterialSelection } from "./material-selection";
+import type { BatchContainer, BatchDetail, BatchFile, BatchFileIssue, BatchMixed, BatchSummary } from "./batch-types";
 import { api, session, verifyUploadSession } from "./session";
 import { localRecognition } from "./recognition-mode";
 
@@ -41,9 +42,11 @@ function createBatchUpload() {
   const selectionExclusions = ref<MaterialSelection["excluded"]>([]);
   const processing = ref<{ name: string; doneFiles: number; doneBytes: number; totalFiles: number; totalBytes: number }>();
   const sheetFile = ref<File>();
-  const uploadMode = ref<"folder" | "collection" | "container">("folder");
+  const uploadMode = ref<"folder" | "collection" | "container" | "mixed">("folder");
   const container = ref<BatchContainer>();
   const containerFile = ref<File>();
+  const mixed = ref<BatchMixed>();
+  const mixedFileEntries = ref<{ file: File; path: string }[]>([]);
   const pdfMode = ref<"auto" | "attachments" | "pages">("auto");
   const currentUser = session.state.user;
   const epoch = session.state.epoch;
@@ -56,14 +59,16 @@ function createBatchUpload() {
     sum + (group.files?.reduce((bytes, file) => bytes + file.uploaded_bytes, 0) ?? group.uploaded_bytes), 0) ?? 0);
   const created = computed(() => remote.value?.cases.filter(group => group.status === "queued" && group.case_no).length ?? 0);
   const containerPreview = computed(() => container.value?.preview);
-  // 地址表只在普通「文件夹 + 地址表」入口强制；文件夹合集和单文件容器可自带分组，
-  // 确认导入后由服务端按目录顺序排号，再复用同一套逐案建档协议。
-  const collectionWithoutSheet = computed(() => remote.value?.source === "collection"
-    || (!remote.value && uploadMode.value === "collection"));
-  const sheetReady = computed(() => remote.value?.source === "container" || collectionWithoutSheet.value
-    || remote.value?.sheet?.status === "parsed" || Boolean(sheetFile.value));
-  const sheetParsed = computed(() => remote.value?.source === "container" || collectionWithoutSheet.value
-    || remote.value?.sheet?.status === "parsed");
+  const mixedPreview = computed(() => mixed.value?.preview);
+  // 地址表只在普通「文件夹 + 地址表」入口强制；文件夹合集、混合合集和单文件容器
+  // 可没有地址表，确认导入后由服务端按分组顺序排号，再复用同一套逐案建档协议。
+  const unlistedSource = computed(() => remote.value?.source === "collection"
+    || remote.value?.source === "mixed"
+    || (!remote.value && (uploadMode.value === "collection" || uploadMode.value === "mixed")));
+  const sheetReady = computed(() => remote.value?.source === "container" || remote.value?.source === "mixed"
+    || unlistedSource.value || remote.value?.sheet?.status === "parsed" || Boolean(sheetFile.value));
+  const sheetParsed = computed(() => remote.value?.source === "container" || remote.value?.source === "mixed"
+    || unlistedSource.value || remote.value?.sheet?.status === "parsed");
   const collectionSource = computed(() => {
     if (uploadMode.value !== "collection") return "";
     const roots = [...new Set(folders.value.map(group => pathParts(group.key)[0]).filter(Boolean))];
@@ -74,10 +79,11 @@ function createBatchUpload() {
     if (working.value) return false;
     // 容器确认时成员已由服务端接管；文件夹合集仍保存于本地，续传前必须重选并核对摘要。
     if (remote.value) return active.value
-      && (remote.value.source === "container" || validated.value)
+      && (remote.value.source === "container" || remote.value.source === "mixed" || validated.value)
       && sheetReady.value;
     if (uploadMode.value === "container") return Boolean(caseType.value && containerFile.value);
     if (uploadMode.value === "collection") return Boolean(caseType.value && folders.value.length);
+    if (uploadMode.value === "mixed") return Boolean(caseType.value && mixedFileEntries.value.length);
     return Boolean(caseType.value && folders.value.length && sheetReady.value);
   });
   let matched: MatchedFiles = new Map();
@@ -107,6 +113,7 @@ function createBatchUpload() {
 
   function forgetFiles() {
     directory.value = [];
+    mixedFileEntries.value = [];
     matched.clear();
     verifiedDigests = {};
     validated.value = false;
@@ -124,13 +131,56 @@ function createBatchUpload() {
     pdfMode.value = "auto";
   }
 
-  function setUploadMode(mode: "folder" | "collection" | "container") {
+  function clearMixed() {
+    mixed.value = undefined;
+    mixedFileEntries.value = [];
+  }
+
+  function setUploadMode(mode: "folder" | "collection" | "container" | "mixed") {
     if (disposed || working.value || remote.value || mode === uploadMode.value) return;
     uploadMode.value = mode;
     error.value = "";
     notice.value = "";
     forgetFiles();
     if (mode !== "container") clearContainer();
+    if (mode !== "mixed") mixed.value = undefined;
+  }
+
+  /** 选择混合合集：浏览器只按相对路径收集本地文件，压缩包和 Excel 交给服务端解析。 */
+  function selectMixedMaterials(selection: MaterialSelection) {
+    if (disposed || working.value || remote.value) return;
+    error.value = "";
+    notice.value = "";
+    const result = mixedSelection(selection);
+    if (!result.entries.length) {
+      error.value = "没有找到可导入的文件夹、Excel 或压缩包材料";
+      selectionExclusions.value = result.excluded;
+      mixedFileEntries.value = [];
+      return;
+    }
+    if (result.entries.length > maxBatchFiles) {
+      error.value = `单次混合导入最多 ${maxBatchFiles.toLocaleString()} 个文件，请拆分后再选择`;
+      return;
+    }
+    mixed.value = undefined;
+    mixedFileEntries.value = result.entries;
+    selectionWarnings.value = [];
+    selectionExclusions.value = result.excluded;
+  }
+
+  async function discardMixed() {
+    if (disposed || working.value || remote.value) return;
+    const token = mixed.value?.token;
+    if (token) {
+      try {
+        await api.deleteUploadMixed(token);
+      } catch { /* 服务端仍会按 TTL 清理；本地先解除选择 */ }
+    }
+    clearMixed();
+    selectionWarnings.value = [];
+    selectionExclusions.value = [];
+    error.value = "";
+    notice.value = token ? "已清除混合合集，未创建任何档案。" : "";
   }
 
   /** 选择单文件容器：浏览器只做后缀和大小检查，解析、宏隔离与分组在服务端完成。 */
@@ -182,6 +232,7 @@ function createBatchUpload() {
     if (disposed || working.value) return;
     forgetFiles();
     clearContainer();
+    clearMixed();
     uploadMode.value = "folder";
     remote.value = undefined;
     caseType.value = "";
@@ -245,6 +296,7 @@ function createBatchUpload() {
         if (!isCurrent(operation)) return;
         available.value = response.items;
         const containers = await api.listUploadContainers(operation.signal).catch(() => ({ items: [] as BatchContainer[] }));
+        const mixedSessions = await api.listUploadMixed(operation.signal).catch(() => ({ items: [] as BatchMixed[] }));
         if (!isCurrent(operation)) return;
         const parsed = containers.items.find(item => item.status === "parsed");
         if (parsed && !remote.value && !container.value) {
@@ -253,6 +305,14 @@ function createBatchUpload() {
           uploadMode.value = "container";
           container.value = detail;
           notice.value = "已恢复上次容器解析预览，确认后即可导入。";
+        }
+        const parsedMixed = mixedSessions.items.find(item => item.status === "parsed");
+        if (parsedMixed && !remote.value && !container.value && !mixed.value) {
+          const { mixed: detail } = await api.getUploadMixed(parsedMixed.token, operation.signal);
+          if (!isCurrent(operation)) return;
+          uploadMode.value = "mixed";
+          mixed.value = detail;
+          notice.value = "已恢复上次混合合集解析预览，确认前可继续调整分组。";
         }
         listed = true;
         return;
@@ -265,13 +325,24 @@ function createBatchUpload() {
       if (batch.source === "container") {
         uploadMode.value = "container";
         validated.value = true;
+        clearMixed();
         clearContainer();
         if (isActive(batch)) notice.value = "容器材料已导入，点击继续创建档案并排队识别。";
+      } else if (batch.source === "mixed") {
+        uploadMode.value = "mixed";
+        validated.value = true;
+        clearContainer();
+        clearMixed();
+        if (isActive(batch)) notice.value = "混合合集材料已导入，点击继续创建档案并排队识别。";
       } else if (batch.source === "collection") {
         uploadMode.value = "collection";
+        clearContainer();
+        clearMixed();
         if (isActive(batch)) notice.value = "请重新选择原上级目录，核对后可继续上传。";
       } else {
         uploadMode.value = "folder";
+        clearContainer();
+        clearMixed();
         if (isActive(batch)) notice.value = "请重新选择原目录，核对后可继续上传。";
       }
       if (batch.status === "expired") {
@@ -432,7 +503,8 @@ function createBatchUpload() {
   async function uploadSheet(token: string, operation: AbortController) {
     const sheet = remote.value?.sheet;
     if (!sheet) {
-      if (remote.value?.source === "container" || remote.value?.source === "collection") return;
+      if (remote.value?.source === "container" || remote.value?.source === "collection"
+          || remote.value?.source === "mixed") return;
       throw new Error("请先选择「公司地址表」（xlsx 或 xlsm 任选其一），两份材料齐全后才能开始分析");
     }
     if (sheet.status === "parsed") return;
@@ -612,8 +684,149 @@ function createBatchUpload() {
     if (imported) await run();
   }
 
+  /** 上传本地混合合集文件；服务端完成压缩包/Excel 归一化后返回统一预览。 */
+  async function runMixed() {
+    if (disposed || working.value || uploadMode.value !== "mixed" || !caseType.value || !mixedFileEntries.value.length) return;
+    if (mixed.value?.status === "parsed") return;
+    const operation = begin("uploading");
+    const signal = operation.signal;
+    const localByPath = new Map(mixedFileEntries.value.map(item => [item.path, item.file]));
+    const selectedType = caseType.value;
+    error.value = "";
+    notice.value = "";
+    try {
+      await verifyUploadSession(signal);
+      if (!isCurrent(operation)) return;
+      let state = mixed.value;
+      if (!state || ["cancelled", "expired", "imported"].includes(state.status)) {
+        const created = await api.createUploadMixed({
+          case_type: selectedType,
+          root_name: mixedRootName(mixedFileEntries.value),
+          note: note.value.trim(),
+          batch_name: batchName.value.trim(),
+          archive_name: archiveName.value.trim(),
+          entries: mixedFileEntries.value.map(item => ({ relative_path: item.path, size: item.file.size }))
+        }, signal);
+        if (!isCurrent(operation)) return;
+        state = created.mixed;
+        mixed.value = state;
+      }
+      const mixedToken = state.token;
+      const remoteEntries = state.entries ?? [];
+      for (const remoteEntry of remoteEntries) {
+        if (fileHasIssue(remoteEntry as unknown as BatchFile) || remoteEntry.status === "uploaded") continue;
+        const local = localByPath.get(remoteEntry.relative_path);
+        if (!local) throw new Error("请重新选择原混合合集目录，缺少文件：" + remoteEntry.relative_path);
+        activeFile.value = remoteEntry.token;
+        const client = {
+          getUploadFile: async (_batch: string, _file: string, requestSignal?: AbortSignal) => {
+            const { entry } = await api.getUploadMixedEntry(mixedToken, remoteEntry.token, requestSignal);
+            return { file: mixedEntryAsUploadFile(entry) };
+          },
+          putUploadChunk: async (_batch: string, _file: string, index: number, blob: Blob, checksum: string,
+            requestSignal?: AbortSignal) => {
+            const { entry } = await api.putUploadMixedChunk(mixedToken, remoteEntry.token, index, blob, checksum, requestSignal);
+            return { file: mixedEntryAsUploadFile(entry) };
+          },
+          completeUploadFile: async (_batch: string, _file: string, requestSignal?: AbortSignal) => {
+            const { entry } = await api.getUploadMixedEntry(mixedToken, remoteEntry.token, requestSignal);
+            return { file: mixedEntryAsUploadFile(entry) };
+          }
+        };
+        const uploaded = await uploadBatchFile(client, mixedToken, mixedEntryAsUploadFile(remoteEntry), local, {
+          signal, concurrency: 6,
+          progress(loaded) {
+            if (!isCurrent(operation) || !mixed.value) return;
+            remoteEntry.uploaded_bytes = loaded;
+            mixed.value.uploaded_bytes = remoteEntries.reduce((sum, item) => sum + item.uploaded_bytes, 0);
+          }
+        });
+        if (!isCurrent(operation)) return;
+        Object.assign(remoteEntry, uploaded);
+        remoteEntry.status = uploaded.status;
+        activeFile.value = "";
+      }
+      const { mixed: parsed } = await api.completeUploadMixed(mixedToken, signal);
+      if (!isCurrent(operation)) return;
+      mixed.value = parsed;
+      if (parsed.status !== "parsed" || !parsed.preview) {
+        throw new Error(parsed.error || "混合合集未完成解析，请检查文件后重试");
+      }
+      notice.value = "混合合集解析完成：" + mixedPreviewNotice(parsed.preview);
+    } catch (failure) {
+      if (!isCurrent(operation)) return;
+      if (!signal.aborted) {
+        error.value = message(failure);
+        if (mixed.value?.token) {
+          try {
+            const { mixed: fresh } = await api.getUploadMixed(mixed.value.token);
+            if (isCurrent(operation)) mixed.value = fresh;
+          } catch { /* 保留当前错误和已接收进度 */ }
+        }
+      } else {
+        notice.value = "混合合集上传已暂停，已接收分片会保留。";
+      }
+    } finally {
+      if (isCurrent(operation)) activeFile.value = "";
+      end(operation);
+    }
+  }
+
+  async function updateMixedGroups(cases: { folder_key: string; folder_name: string; file_tokens: string[] }[]) {
+    if (disposed || working.value || !mixed.value || mixed.value.status !== "parsed") return false;
+    const operation = begin("saving");
+    const signal = operation.signal;
+    error.value = "";
+    notice.value = "";
+    try {
+      await verifyUploadSession(signal);
+      if (!isCurrent(operation)) return false;
+      const { mixed: fresh } = await api.updateUploadMixedPreview(mixed.value.token, { cases }, signal);
+      if (!isCurrent(operation)) return false;
+      mixed.value = fresh;
+      notice.value = "混合合集分组已保存，请核对预览后再确认导入。";
+      return true;
+    } catch (failure) {
+      if (isCurrent(operation) && !signal.aborted) error.value = message(failure);
+      return false;
+    } finally {
+      end(operation);
+    }
+  }
+
+  async function confirmMixed() {
+    if (disposed || working.value || !mixed.value || mixed.value.status !== "parsed") return;
+    const operation = begin("saving");
+    const signal = operation.signal;
+    error.value = "";
+    notice.value = "";
+    let imported = false;
+    try {
+      await verifyUploadSession(signal);
+      if (!isCurrent(operation)) return;
+      const { batch } = await api.confirmUploadMixed(mixed.value.token, signal);
+      if (!isCurrent(operation)) return;
+      forgetFiles();
+      clearMixed();
+      uploadMode.value = "mixed";
+      applyRemote(batch);
+      validated.value = true;
+      notice.value = "混合合集已导入，正在创建公司档案并排队识别。";
+      imported = true;
+    } catch (failure) {
+      if (isCurrent(operation) && !signal.aborted) error.value = message(failure);
+    } finally {
+      end(operation);
+    }
+    if (imported) await run();
+  }
+
   async function run(stopAtChunk = false) {
     if (disposed || !ready.value) return;
+    if (!remote.value && uploadMode.value === "mixed") {
+      await runMixed();
+      return;
+    }
     const operation = begin("saving");
     const signal = operation.signal;
     error.value = "";
@@ -910,6 +1123,7 @@ function createBatchUpload() {
     active, working, folders, created, ready, validated, preserveOriginal, extraFolders, selectionWarnings, selectionExclusions,
     processing, processingFiles, received, sheetFile, sheetReady, sheetParsed, selectSheet,
     uploadMode, container, containerFile, containerPreview, pdfMode, selectContainer, setUploadMode, discardContainer, updateContainerGroups, runContainer, confirmContainer,
+    mixed, mixedFileEntries, mixedPreview, selectMixedMaterials, discardMixed, runMixed, updateMixedGroups, confirmMixed,
     restore, selectFiles, selectMaterials, selectGroups, removeDirectory,
     confirmOriginalFolders, run, pause, cancelPreparation, updateBatch, refreshRecognition, deleteBatch, deleteBatches, reset, releasePage, dispose };
 }

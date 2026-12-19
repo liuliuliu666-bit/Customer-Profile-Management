@@ -167,6 +167,47 @@ export function singleMaterials(selection: MaterialSelection, currentFolder?: st
   return { files, excluded };
 }
 
+const mixedArchiveSuffixes = [".zip", ".7z", ".rar", ".tar", ".gz", ".tgz", ".bz2", ".tbz2", ".xz", ".txz"];
+
+export function supportsMixedFile(filename: string) {
+  const lower = filename.toLowerCase();
+  return supportsMaterial(filename) || /\.xlsm$/i.test(filename) ||
+    mixedArchiveSuffixes.some(suffix => lower.endsWith(suffix));
+}
+
+export function mixedSelection(selection: MaterialSelection) {
+  const entries: { file: File; path: string }[] = [];
+  const excluded = [...selection.excluded];
+  const seen = new Set<string>();
+  for (const entry of selection.entries) {
+    const parts = pathParts(entry.path);
+    const relative = parts.join("/");
+    const reason = !parts.length || parts.some(part => part === "." || part === ".." || part.includes("\0"))
+      ? "相对路径无效"
+      : parts.some(part => part === "__MACOSX" || part.startsWith(".") || /^(?:desktop\.ini|thumbs\.db)$/i.test(part))
+        ? "隐藏或系统文件已忽略"
+        : !supportsMixedFile(entry.file.name) ? "文件类型不支持"
+          : entry.file.name.length > 255 || !entry.file.name.trim() ? "文件名无效或超过 255 个字符"
+            : relative.length > 1024 ? "相对路径超过 1024 个字符"
+              : seen.has(relative) ? "同一合集内相对路径重复"
+                : "";
+    if (reason) {
+      excluded.push({ path: relative || entry.file.name, reason });
+      continue;
+    }
+    seen.add(relative);
+    entries.push({ file: entry.file, path: relative });
+  }
+  return { entries, excluded };
+}
+
+export function mixedRootName(entries: { path: string }[]) {
+  const roots = [...new Set(entries.map(item => pathParts(item.path))
+    .filter(parts => parts.length > 1).map(parts => parts[0]).filter(Boolean))];
+  if (!roots.length) return "混合合集";
+  return (roots.length === 1 ? roots[0] : `${roots[0]} 等 ${roots.length} 个根目录`).slice(0, 240);
+}
+
 /**
  * Capture drag entries synchronously before the browser protects the data store.
  * Read every directory-reader page. Any unreadable entry aborts the selection so

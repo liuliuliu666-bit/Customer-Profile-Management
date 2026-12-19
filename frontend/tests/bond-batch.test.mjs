@@ -4,6 +4,7 @@ import { once } from "node:events";
 import { createBondApi } from "../src/bond/contract.ts";
 import { batchManifest, checkNewBatchSize, describeManifestErrors, extraResumeFolders, groupDirectoryFiles, matchResumeBatch, maxBatchCases, syntheticBatchFiles } from "../src/bond/batch-directory.ts";
 import { containerAsUploadFile, containerPreviewNotice, isContainerFilename } from "../src/bond/batch-container.ts";
+import { mixedEntryAsUploadFile, mixedPreviewNotice } from "../src/bond/batch-mixed.ts";
 import { describeBatchFailure, describeRecognitionFailure } from "../src/bond/batch-errors.ts";
 import { checkSkippedFile, fileDigest, sha256Hex, skippableFileReason, uploadBatchFile, verifyBatchFiles } from "../src/bond/batch-transfer.ts";
 import { folderLimitMessage, proposeFolderRange } from "../src/bond/folder-range.ts";
@@ -98,6 +99,67 @@ test("folder collection API accepts a no-sheet parent collection and preserves s
       const uploaded = await uploadBatchFile(owner, batch.token, group.files[0],
         new File([bytes], group.files[0].original_name));
       assert.equal(uploaded.status, "uploaded");
+      const receipt = await owner.finalizeUploadCase(batch.token, group.token);
+      assert.equal(receipt.status, "queued");
+    }
+    assert.equal((await owner.getUploadBatch(batch.token)).batch.status, "completed");
+  } finally {
+    await new Promise(resolve => { server.close(resolve); server.closeAllConnections(); });
+  }
+});
+
+test("mixed collection API uploads folders, Excel and archives into one preview batch", async () => {
+  const server = createMockBackend({ batchDelay: 0 });
+  server.listen(0, "127.0.0.1");
+  await once(server, "listening");
+  const base = "http://127.0.0.1:" + server.address().port;
+  try {
+    const login = await fetch(base + "/api/auth/login", { method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ username: admin.username, password }) });
+    const cookie = login.headers.get("set-cookie").split(";", 1)[0];
+    const owner = createBondApi((path, options) => {
+      const headers = new Headers(options.headers);
+      headers.set("Cookie", cookie);
+      return fetch(base + path, { ...options, headers });
+    });
+    const payloads = {
+      "11.4/2026110401One LLC/ein.pdf": "Company legal name: ONE LLC\n",
+      "11.4/公司地址表.xlsx": "synthetic address workbook",
+      "11.4/2026110402Two LLC/补充.zip": "synthetic archive",
+      "11.4/散落说明.txt": "synthetic loose file"
+    };
+    const { mixed } = await owner.createUploadMixed({
+      case_type: "own", root_name: "11.4", note: "混合回归",
+      entries: Object.entries(payloads).map(([relative_path, body]) => ({ relative_path, size: body.length }))
+    });
+    assert.equal(mixed.total_files, 4);
+    const byPath = new Map(mixed.entries.map(entry => [entry.relative_path, entry]));
+    for (const [relativePath, body] of Object.entries(payloads)) {
+      const entry = byPath.get(relativePath);
+      const local = new File([body], relativePath.split("/").at(-1));
+      let latest = entry;
+      const client = {
+        getUploadFile: async () => ({ file: mixedEntryAsUploadFile(latest) }),
+        putUploadChunk: async (_batch, _file, _index, blob, checksum, signal) => {
+          const result = await owner.putUploadMixedChunk(mixed.token, entry.token, 0, blob, checksum, signal);
+          latest = result.entry;
+          return { file: mixedEntryAsUploadFile(latest) };
+        },
+        completeUploadFile: async () => ({ file: mixedEntryAsUploadFile(latest) })
+      };
+      const uploaded = await uploadBatchFile(client, mixed.token, mixedEntryAsUploadFile(entry), local);
+      assert.equal(uploaded.status, "uploaded");
+    }
+    const parsed = await owner.completeUploadMixed(mixed.token);
+    assert.equal(parsed.mixed.status, "parsed");
+    assert.equal(parsed.mixed.preview.sheet.original_name, "公司地址表.xlsx");
+    assert.ok(parsed.mixed.preview.cases.some(group => group.folder_name === "待确认公司"));
+    assert.ok(mixedPreviewNotice(parsed.mixed.preview).includes("未识别公司地址表") === false);
+    const { batch } = await owner.confirmUploadMixed(mixed.token);
+    assert.equal(batch.source, "mixed");
+    assert.equal(batch.source_name, "11.4");
+    assert.ok(batch.total_cases >= 2);
+    for (const group of batch.cases) {
       const receipt = await owner.finalizeUploadCase(batch.token, group.token);
       assert.equal(receipt.status, "queued");
     }

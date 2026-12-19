@@ -3,6 +3,15 @@
 > 负责人离职完整交接见 [`docs/PROJECT-HANDOFF-20261201.md`](docs/PROJECT-HANDOFF-20261201.md)。接手先阅读该文件和未提交 WIP 快照。
 > 新 GPT 会话直接按 [`docs/AI-SESSION-HANDOFF.md`](docs/AI-SESSION-HANDOFF.md) 开场。
 
+## 2026-12-19 本地混合合集一键导入
+
+- 批量上传页新增「混合合集（文件夹 / Excel / 压缩包）」入口：浏览器按相对路径选择本地总文件夹或混合文件，服务端分片接收后安全展开 ZIP/TAR/GZ/BZ2/XZ（服务器有 7z 时支持 7Z/RAR）、解析 Excel，并合成统一预览；确认后复用 `upload_batches`、`finalize`、识别、复核和导出链路。
+- Excel 自动解析：根目录可解析工作簿自动作为公司地址表候选；公司目录内工作簿和其余工作簿提取 `xl/media`、`xl/embeddings`、`DISPIMG`/绘图材料，原工作簿与提取材料一并保留；`xlsm` 不执行宏，未识别且无可提取内容时排除；地址表截图继续由现有本机 OCR/视觉模型复核。
+- 预览支持改名、移动材料、新增分组、逐个合并分组和「合并同名分组」；无法归属的根目录散落材料和无法识别的归档内容进入「待确认公司」，确认前同名公司必须合并或改名。来源链通过 `upload_files.origin_path` 保留，批次 `source = "mixed"`。
+- 新增 `upload_mixed_sessions`、`upload_mixed_entries` 暂存表与 `/api/upload-batches/mixed` 接口组，支持创建、分片续传、完成解析、预览调整、确认、取消和删除；每会话原始总量 4 GiB、展开总量 16 GiB，单会话最多 20,000 个输入文件。
+- 验证：完整后端 `513` 项、前端 `91` 项、`pnpm --dir frontend typecheck`、`pnpm --dir frontend build`、`git diff --check` 和文档链接检查通过。隔离 `5191` 合成浏览器完成文件夹 + ZIP + 地址表 xlsx + 散落文件选择、预览同名公司合并、应用调整、确认导入和逐案建档；7Z/RAR 无 `7z` 时合成测试确认进入排除项且不阻塞其他材料。
+- 7Z/RAR 实际解析依赖部署环境安装 `p7zip-full`/`7z`；本轮只完善本地项目，未部署到服务器。契约见 [`docs/mixed-import.md`](docs/mixed-import.md)。
+
 ## 2026-12-19 文件夹合集（无需公司地址表）批量上传
 
 - 批量上传页新增「文件夹合集（无需地址表）」入口，专门承接未打包的本地公司文件夹合集。支持直接选择 `11.4`，也支持选择其上级总文件夹；在所选根目录下按至少 10 位日期/业务序号前缀或 `LLC/Inc/Corp/Ltd/Limited/LLP/PLLC` 等公司标志定位公司目录，未命中时回退到原上级目录两级分组。位于公司目录之外的散落文件进入排除明细。

@@ -3,7 +3,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { createBondApi } from "../src/bond/contract.ts";
 import { batchManifest, matchResumeBatch } from "../src/bond/batch-directory.ts";
-import { droppedMaterials, groupExclusions, intakeFolders, mergeIntakeFolders, pickerMaterials, singleMaterials } from "../src/bond/material-selection.ts";
+import { droppedMaterials, groupExclusions, intakeFolders, mergeIntakeFolders, mixedRootName, mixedSelection, pickerMaterials, singleMaterials } from "../src/bond/material-selection.ts";
 
 function material(path, body = "synthetic") {
   const file = new File([body], path.split("/").at(-1), { lastModified: 1, type: "text/plain" });
@@ -84,6 +84,32 @@ test("folder collection finds company directories below month or parent folders 
     material("11.4/2026110401Bushstone Meridian Advisory LLC/ein.pdf")
   ]), "collection");
   assert.equal(monthRoot.groups[0].key, "11.4/2026110401Bushstone Meridian Advisory LLC");
+});
+
+test("mixed selection accepts folders, Excel, archives and rejects hidden, unsupported and duplicate paths", () => {
+  const selection = pickerMaterials([
+    material("11.4/2026110401One LLC/ein.pdf"),
+    material("11.4/公司地址表.xlsx"),
+    material("11.4/补充.zip"),
+    material("11.4/资料.tar.gz"),
+    material("11.4/旧格式.rar"),
+    material("11.4/.DS_Store"),
+    material("11.4/tool.exe"),
+    material("11.4/2026110401One LLC/ein.pdf")
+  ]);
+  const result = mixedSelection(selection);
+  assert.deepEqual(result.entries.map(item => item.path), [
+    "11.4/2026110401One LLC/ein.pdf",
+    "11.4/公司地址表.xlsx",
+    "11.4/补充.zip",
+    "11.4/资料.tar.gz",
+    "11.4/旧格式.rar"
+  ]);
+  assert.equal(result.excluded.length, 3);
+  assert.match(result.excluded[0].reason, /隐藏或系统/);
+  assert.match(result.excluded[1].reason, /文件类型不支持/);
+  assert.match(result.excluded[2].reason, /重复/);
+  assert.equal(mixedRootName(result.entries), "11.4");
 });
 
 test("successive choices append complete groups while duplicate and colliding directories stay separate", async () => {

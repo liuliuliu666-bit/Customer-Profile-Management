@@ -22,7 +22,8 @@
     "logrotate",
     "nginx",
     "sqlite3",
-    "xvfb"
+    "xvfb",
+    "p7zip-full"
   ],
   "runtime_binaries": [
     "google-chrome",
@@ -30,10 +31,12 @@
     "python3.10",
     "nginx",
     "sqlite3",
-    "curl"
+    "curl",
+    "7z"
   ],
   "notes": [
     "Node.js is needed to build the frontend but not to serve the immutable dist artifact.",
-    "Chrome must be installed on the production host and the Worker must run under Xvfb."
+    "Chrome must be installed on the production host and the Worker must run under Xvfb.",
+    "p7zip-full/7z is required for 7Z and RAR mixed-import archives; missing 7z marks those archives as excluded without blocking other materials."
   ]
 }

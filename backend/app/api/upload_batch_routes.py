@@ -20,6 +20,10 @@ PATH = re.compile(r"/api/upload-batches(?:/([a-f0-9]{32})"
 CONTAINER_PATH = re.compile(
     r"/api/upload-batches/containers(?:/([a-f0-9]{32})"
     r"(?:/chunks/(\d{1,9})|/(complete|confirm|preview|cancel|delete))?)?")
+MIXED_PATH = re.compile(
+    r"/api/upload-batches/mixed(?:/([a-f0-9]{32})"
+    r"(?:/entries/([a-f0-9]{32})(?:/chunks/(\d{1,9}))?"
+    r"|/(complete|preview|confirm|cancel|delete))?)?")
 
 
 def dispatch(handler, batches, path, query, user):
@@ -34,6 +38,42 @@ def dispatch(handler, batches, path, query, user):
         raise ApiError(404, "批量上传入口不存在")
     if path == "/api/upload-batches/delete" and method == "POST":
         return handler.json(batches.delete_many(handler.read_json(64 * 1024).get("tokens", []), user))
+    if path == "/api/upload-batches/mixed":
+        if method == "GET":
+            active_only = query.get("active_only", "true") != "false"
+            limit = max(1, min(100, int(query.get("limit", 20))))
+            return handler.json(batches.list_mixed(user, active_only, limit))
+        if method == "POST":
+            return handler.json({"mixed": batches.create_mixed(user, handler.read_json(8 * 1024**2))}, 201)
+        raise ApiError(404, "混合合集上传入口不存在")
+    mixed_match = MIXED_PATH.fullmatch(path)
+    if mixed_match:
+        mixed_token, entry_token, chunk_index, action = mixed_match.groups()
+        if mixed_token is None:
+            raise ApiError(404, "混合合集上传入口不存在")
+        if chunk_index is not None and method == "PUT":
+            if entry_token is None:
+                raise ApiError(404, "混合合集文件不存在")
+            data = handler.body(CHUNK_SIZE + 1024)
+            return handler.json(batches.put_mixed_chunk(
+                mixed_token, entry_token, int(chunk_index), data,
+                handler.headers.get("X-Chunk-SHA256"), user))
+        if entry_token is not None and method == "GET":
+            return handler.json({"entry": batches.get_mixed_entry(mixed_token, entry_token, user)})
+        if action == "complete" and method == "POST":
+            return handler.json(batches.complete_mixed(mixed_token, user))
+        if action == "preview" and method == "PUT":
+            return handler.json(batches.update_mixed_preview(
+                mixed_token, handler.read_json(32 * 1024 * 1024), user))
+        if action == "confirm" and method == "POST":
+            return handler.json({"batch": batches.confirm_mixed(mixed_token, user)})
+        if action == "cancel" and method == "POST":
+            return handler.json(batches.cancel_mixed(mixed_token, user))
+        if action == "delete" and method == "POST":
+            return handler.json(batches.delete_mixed(mixed_token, user))
+        if method == "GET":
+            return handler.json({"mixed": batches.get_mixed(mixed_token, user)})
+        raise ApiError(404, "混合合集操作不存在")
     if path == "/api/upload-batches/containers":
         if method == "GET":
             active_only = query.get("active_only", "true") != "false"

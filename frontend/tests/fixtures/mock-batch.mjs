@@ -60,6 +60,7 @@ async function read(request, limit) {
 export function mockBatchRoute({ delay, now, createArchive, allowedExtensions, demoFailures = false }) {
   const batches = new Map();
   const containers = new Map();
+  const mixedSessions = new Map();
 
   function containerContent(name, tokenValue) {
     return Buffer.from("Company legal name: CONTAINER SYNTHETIC " + tokenValue.slice(0, 6) + " LLC\n");
@@ -94,6 +95,92 @@ export function mockBatchRoute({ delay, now, createArchive, allowedExtensions, d
     if (container.preview) value.preview = container.preview;
     return value;
   }
+  function publicMixedEntry(entry, detailed = false) {
+    const count = Math.max(1, Math.ceil(entry.size / chunkSize));
+    const value = { token: entry.token, relative_path: entry.relative_path, original_name: entry.original_name,
+      size: entry.size, status: entry.status, error: entry.error ?? null, sha256: entry.sha256 ?? null,
+      uploaded_bytes: entry.uploaded_bytes, uploaded_chunks: entry.uploaded_chunks,
+      chunk_size: chunkSize, chunk_count: count };
+    if (detailed) {
+      const indexes = [...entry.chunks.keys()].sort((a, b) => a - b);
+      value.completed_chunks = indexes;
+      value.missing_chunks = Array.from({ length: count }, (_, index) => index).filter(index => !entry.chunks.has(index));
+    }
+    return value;
+  }
+
+  function publicMixed(session, detailed = false) {
+    const entries = [...session.entries.values()];
+    const value = { token: session.token, status: session.status, case_type: session.case_type,
+      note: session.note, batch_name: session.batch_name, archive_name: session.archive_name,
+      root_name: session.root_name, error: session.error ?? null, created_at: session.created_at,
+      expires_at: session.expires_at, batch_token: session.batch_token ?? null, imported_at: session.imported_at ?? null,
+      total_files: entries.length, total_bytes: sum(entries, item => item.size),
+      uploaded_bytes: sum(entries, item => item.uploaded_bytes),
+      uploaded_files: entries.filter(item => ["uploaded", "problem"].includes(item.status)).length };
+    if (detailed) value.entries = entries.map(item => publicMixedEntry(item, true));
+    if (session.preview) value.preview = session.preview;
+    return value;
+  }
+
+  function mixedCompany(entry) {
+    const parts = entry.relative_path.split("/").filter(Boolean);
+    const dirs = parts.slice(0, -1);
+    const hint = /^(?:\d{10,})|\b(?:LLC|L\.?L\.?C\.?|INC\.?|CORP(?:ORATION)?\.?|LTD\.?|LIMITED|LLP|PLLC)\b/i;
+    const marker = dirs.find(part => hint.test(part));
+    if (marker) return marker;
+    const meaningful = dirs.slice(1).filter(part => !/^(?:20\d{6}|\d{1,2}[.\-_]\d{1,2})$/.test(part));
+    if (meaningful.length) return meaningful[meaningful.length - 1];
+    const stem = entry.original_name.replace(/\.[^.]+$/, "");
+    return hint.test(stem) ? stem : "待确认公司";
+  }
+
+  function mixedPreview(session) {
+    const entries = [...session.entries.values()].filter(entry => entry.status !== "problem");
+    let sheet = null;
+    const groups = new Map();
+    let archiveCount = 0, spreadsheetCount = 0, fileCount = 0;
+    for (const entry of entries) {
+      const lower = entry.original_name.toLowerCase();
+      if (/\.(zip|7z|rar|tar|gz|tgz|bz2|tbz2|xz|txz)$/i.test(entry.original_name)) archiveCount += 1;
+      else if (/\.xlsx?m?$/i.test(entry.original_name)) spreadsheetCount += 1;
+      else fileCount += 1;
+      if (/\.xlsx?m?$/i.test(entry.original_name) && /地址|地址表|address/i.test(entry.original_name) && !sheet) {
+        sheet = { original_name: entry.original_name, origin_path: entry.relative_path, size: entry.size,
+          sha256: entry.sha256, rows: 1 };
+        continue;
+      }
+      const company = mixedCompany(entry);
+      const isArchive = /\.(zip|7z|rar|tar|gz|tgz|bz2|tbz2|xz|txz)$/i.test(entry.original_name);
+      const groupKey = company === "待确认公司" ? company : `${company}|${isArchive ? "archive" : "folder"}`;
+      if (!groups.has(groupKey)) groups.set(groupKey, { name: company, files: [] });
+      groups.get(groupKey).files.push({ token: entry.token, original_name: entry.original_name,
+        relative_path: entry.original_name, size: entry.size, status: "ready", error: null,
+        sha256: entry.sha256, mime: entry.original_name.endsWith(".png") ? "image/png" :
+          entry.original_name.endsWith(".pdf") ? "application/pdf" : "text/plain",
+        origin_path: entry.relative_path });
+    }
+    const groupValues = [...groups.values()];
+    const cases = groupValues.map((group, index) => ({
+      folder_key: group.name === "待确认公司" ? "__pending__" : `mixed-${index}-${group.name}`,
+      folder_name: group.name, file_count: group.files.length,
+      total_bytes: sum(group.files, file => file.size), files: group.files
+    }));
+    cases.sort((a, b) => (a.folder_name === "待确认公司" ? 1 : 0) - (b.folder_name === "待确认公司" ? 1 : 0) ||
+      a.folder_name.localeCompare(b.folder_name));
+    const duplicateNames = groupValues.map(group => group.name)
+      .filter((name, index, values) => name !== "待确认公司" && values.indexOf(name) !== index);
+    const warnings = [];
+    if (groups.has("待确认公司")) warnings.push("存在待确认公司材料，请在预览中确认归属。");
+    if (duplicateNames.length) warnings.push(`检测到 ${new Set(duplicateNames).size} 个同名公司分组，可在预览中合并或改名。`);
+    const summary = { companies: cases.length, files: sum(cases, group => group.file_count),
+      total_bytes: sum(cases, group => group.total_bytes), problem_files: 0, duplicate_files: 0,
+      ignored_files: 0, has_company_sheet: Boolean(sheet), sheet_rows: sheet?.rows ?? 0, warnings: warnings.length,
+      inputs: { archives: archiveCount, spreadsheets: spreadsheetCount, files: fileCount } };
+    return { version: 1, container_kind: "mixed", cases, excluded: [], duplicates: [], sheet,
+      warnings, summary };
+  }
+
   return async (request, respond, user, url) => {
     const path = url.pathname.slice("/api/upload-batches".length).split("/").filter(Boolean).map(decodeURIComponent);
     const send = (status, detail) => respond(status, { detail });
@@ -259,6 +346,166 @@ export function mockBatchRoute({ delay, now, createArchive, allowedExtensions, d
         return respond(200, { deleted: true });
       }
       return send(404, "ZIP 容器操作不存在");
+    }
+    if (path[0] === "mixed") {
+      const visibleMixed = session => session && (user.role === "admin" || session.owner === user.id);
+      const activeMixed = session => ["uploading", "uploaded", "parsed"].includes(session.status);
+      if (path.length === 1) {
+        if (request.method === "GET") {
+          const activeOnly = url.searchParams.get("active_only") !== "false";
+          const limit = Number(url.searchParams.get("limit")) || 20;
+          return respond(200, { items: [...mixedSessions.values()].reverse()
+            .filter(session => visibleMixed(session) && (!activeOnly || activeMixed(session)))
+            .slice(0, limit).map(session => publicMixed(session, false)) });
+        }
+        if (request.method === "POST") {
+          const body = JSON.parse((await read(request, 8 * 1024 * 1024))?.toString() || "null") ?? {};
+          if (!["own", "client"].includes(body.case_type)) return send(400, "请选择档案类型：自有公司(own) 或 客户公司(client)");
+          if (!Array.isArray(body.entries) || !body.entries.length) return send(400, "请选择至少一个本地文件");
+          if (body.entries.length > limits.maxBatchFiles) return send(400, "混合合集文件数量超限");
+          const session = { token: token(), owner: user.id, status: "uploading", case_type: body.case_type,
+            note: String(body.note || ""), batch_name: String(body.batch_name || ""),
+            archive_name: String(body.archive_name || ""), root_name: String(body.root_name || "混合合集"),
+            created_at: new Date(now()).toISOString(), expires_at: new Date(now() + 72 * 3600000).toISOString(),
+            entries: new Map() };
+          const seen = new Set();
+          for (const input of body.entries) {
+            const relative = String(input?.relative_path || "").replaceAll("\\", "/").replace(/^\/+|\/+$/g, "");
+            const size = input?.size;
+            if (!relative || relative.includes("..") || seen.has(relative) || !Number.isSafeInteger(size) || size < 0) {
+              return send(400, "混合合集文件清单无效");
+            }
+            seen.add(relative);
+            const entry = { token: token(), session: session.token, relative_path: relative,
+              original_name: relative.split("/").at(-1), size, status: size ? "pending" : "problem",
+              error: size ? null : "空文件（0 字节），待补充资料", sha256: null,
+              uploaded_bytes: 0, uploaded_chunks: 0, chunks: new Map() };
+            session.entries.set(entry.token, entry);
+          }
+          mixedSessions.set(session.token, session);
+          return respond(201, { mixed: publicMixed(session, true) });
+        }
+        return send(404, "混合合集上传入口不存在");
+      }
+      const session = mixedSessions.get(path[1]);
+      if (!visibleMixed(session)) return send(404, "混合合集任务不存在");
+      if (path.length === 2 && request.method === "GET") return respond(200, { mixed: publicMixed(session, true) });
+      if (path[2] === "entries") {
+        const entry = session.entries.get(path[3]);
+        if (!entry) return send(404, "混合合集文件不存在");
+        if (path.length === 4 && request.method === "GET") {
+          return respond(200, { entry: publicMixedEntry(entry, true) });
+        }
+        if (path[4] === "chunks" && path.length === 6 && request.method === "PUT") {
+          const index = Number(path[5]);
+          if (entry.status === "uploaded") return respond(200, { entry: publicMixedEntry(entry, true) });
+          if (entry.status !== "pending" || session.status !== "uploading") return send(409, "混合合集文件当前状态不允许继续上传");
+          const count = Math.max(1, Math.ceil(entry.size / chunkSize));
+          if (!Number.isInteger(index) || index < 0 || index >= count) return send(404, "分片序号无效");
+          const expected = Math.min(chunkSize, entry.size - index * chunkSize);
+          const bytes = await read(request, expected);
+          if (!bytes || bytes.length !== expected) return send(400, "分片大小不正确");
+          if (sha(bytes) !== request.headers["x-chunk-sha256"]?.toLowerCase()) return send(400, "分片 SHA256 校验失败");
+          if (delay) await wait(delay);
+          if (entry.chunks.has(index) && Buffer.compare(entry.chunks.get(index), bytes) !== 0) {
+            return send(409, "已接收分片与本次内容不符，请重新上传");
+          }
+          entry.chunks.set(index, bytes);
+          entry.uploaded_bytes = sum([...entry.chunks.values()], chunk => chunk.length);
+          entry.uploaded_chunks = entry.chunks.size;
+          if (entry.chunks.size === count) {
+            entry.bytes = Buffer.concat(Array.from({ length: count }, (_, i) => entry.chunks.get(i)));
+            entry.sha256 = sha(entry.bytes);
+            entry.status = "uploaded";
+            if ([...session.entries.values()].every(item => ["uploaded", "problem"].includes(item.status))) {
+              session.status = "uploaded";
+            }
+          }
+          return respond(200, { entry: publicMixedEntry(entry, true) });
+        }
+      }
+      if (path[2] === "complete" && request.method === "POST") {
+        if (!["uploading", "uploaded", "problem", "parsed"].includes(session.status)) return send(409, "混合合集当前状态不允许解析");
+        if ([...session.entries.values()].some(entry => entry.status === "pending")) return send(409, "混合合集仍有文件未上传完成");
+        if (!session.preview) session.preview = mixedPreview(session);
+        session.status = "parsed";
+        return respond(200, { mixed: publicMixed(session, true) });
+      }
+      if (path[2] === "preview" && request.method === "PUT") {
+        if (session.status !== "parsed") return send(409, "只有已解析的混合合集预览允许调整分组");
+        const body = JSON.parse((await read(request, 32 * 1024 * 1024))?.toString() || "null") ?? {};
+        const cases = body.cases;
+        if (!Array.isArray(cases) || !cases.length) return send(400, "分组数量需在 1–500 之间");
+        const original = new Map(session.preview.cases.flatMap(group => group.files.map(file => [file.token, file])));
+        const seen = new Set();
+        const normalized = [];
+        for (const group of cases) {
+          if (!group || !group.folder_key || !group.folder_name || !Array.isArray(group.file_tokens) || !group.file_tokens.length) {
+            return send(400, "分组名称或文件列表无效");
+          }
+          const files = [];
+          for (const fileToken of group.file_tokens) {
+            if (seen.has(fileToken) || !original.has(fileToken)) return send(400, "分组只能移动当前预览中的文件且每份文件必须唯一");
+            seen.add(fileToken);
+            files.push({ ...original.get(fileToken) });
+          }
+          normalized.push({ folder_key: group.folder_key, folder_name: group.folder_name,
+            file_count: files.length, total_bytes: sum(files, file => file.size), files });
+        }
+        if (seen.size !== original.size) return send(400, "存在未归入任何公司分组的文件，请完成分组后再保存");
+        session.preview.cases = normalized;
+        session.preview.summary.companies = normalized.length;
+        session.preview.summary.files = sum(normalized, group => group.file_count);
+        session.preview.summary.total_bytes = sum(normalized, group => group.total_bytes);
+        return respond(200, { mixed: publicMixed(session, true) });
+      }
+      if (path[2] === "confirm" && request.method === "POST") {
+        if (session.status === "imported" && session.batch_token && batches.has(session.batch_token)) {
+          return respond(200, { batch: publicBatch(batches.get(session.batch_token)) });
+        }
+        if (session.status !== "parsed" || !session.preview) return send(409, "请先完成混合合集解析并确认预览");
+        const names = new Set();
+        for (const group of session.preview.cases) {
+          const name = group.folder_name.trim().toLowerCase();
+          if (!name || names.has(name)) return send(409, "存在同名公司分组，请先在预览中合并或改名：" + group.folder_name);
+          names.add(name);
+        }
+        const groups = session.preview.cases.map(group => ({
+          token: token(), folder_key: group.folder_key, folder_name: group.folder_name, status: "uploading",
+          files: group.files.map(file => {
+            const uploaded = session.entries.get(file.token);
+            const bytes = uploaded?.bytes || Buffer.from("SYNTHETIC MIXED " + file.original_name);
+            return { ...file, status: "uploaded", uploaded_bytes: file.size, uploaded_chunks: 1,
+              chunk_size: chunkSize, chunk_count: 1, chunks: new Map(), bytes,
+              sha256: file.sha256 || sha(bytes) };
+          })
+        }));
+        const batchToken = token();
+        const sheet = session.preview.sheet ? { ...session.preview.sheet, status: "parsed", error: null,
+          uploaded_bytes: session.preview.sheet.size, uploaded_chunks: 1, chunk_size: chunkSize,
+          chunk_count: 1, completed_chunks: [0], missing_chunks: [] } : null;
+        const batch = { token: batchToken, owner: session.owner, status: "uploading", case_type: session.case_type,
+          note: session.note, batch_name: session.batch_name, archive_name: session.archive_name,
+          source: "mixed", source_name: session.root_name, sheet,
+          created_at: new Date(now()).toISOString(), expires_at: new Date(now() + 72 * 3600000).toISOString(),
+          total_cases: groups.length, total_files: sum(groups, group => group.files.length),
+          total_bytes: sum(groups, group => sum(group.files, file => file.size)), cases: groups };
+        batches.set(batchToken, batch);
+        session.status = "imported";
+        session.batch_token = batchToken;
+        session.imported_at = new Date(now()).toISOString();
+        return respond(200, { batch: publicBatch(batch) });
+      }
+      if (path[2] === "cancel" && request.method === "POST") {
+        if (session.status === "imported") return send(409, "已导入批次的混合合集不能取消");
+        session.status = "cancelled";
+        return respond(200, { mixed: publicMixed(session, true) });
+      }
+      if (path[2] === "delete" && request.method === "POST") {
+        mixedSessions.delete(session.token);
+        return respond(200, { deleted: true });
+      }
+      return send(404, "混合合集操作不存在");
     }
     const batch = batches.get(path[0]);
     if (!visible(batch)) return send(404, "批量上传任务不存在");

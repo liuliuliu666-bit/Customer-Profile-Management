@@ -2,6 +2,7 @@
 import { computed, onBeforeUnmount, onMounted, ref, shallowRef, watch } from "vue";
 import { maxBatchCases, syntheticBatchFiles, type DirectoryGroup } from "./batch-directory";
 import { containerExtensions, containerPreviewNotice, containerStatusLabel } from "./batch-container";
+import { mixedPreviewNotice, mixedStatusLabel } from "./batch-mixed";
 import { describeRecognitionFailure } from "./batch-errors";
 import { fileIsReady } from "./batch-transfer";
 import { caseDetailPath, caseTypeLabel, formatDateTime } from "./contract";
@@ -15,6 +16,7 @@ import type { BatchContainerCase } from "./batch-types";
 const { available, remote, directory, caseType, note, batchName, archiveName, phase, error, notice, storageNotice, fileErrors, caseErrors, caseIssues, activeFile, activeCase,
   active, working, folders, created, ready, validated, preserveOriginal, extraFolders, selectionWarnings, selectionExclusions, processing, processingFiles, received,
   sheetFile, sheetReady, sheetParsed, selectSheet, uploadMode, container, containerFile, containerPreview, pdfMode, selectContainer, setUploadMode, discardContainer, updateContainerGroups, runContainer, confirmContainer,
+  mixed, mixedFileEntries, mixedPreview, selectMixedMaterials, discardMixed, runMixed, updateMixedGroups, confirmMixed,
   restore, selectFiles, selectMaterials, selectGroups, removeDirectory, confirmOriginalFolders, run, pause, cancelPreparation, updateBatch, refreshRecognition, deleteBatch, deleteBatches, reset } = useBatchUpload();
 const demo = import.meta.env.VITE_BOND_DEMO === "1";
 const acceptance = import.meta.env.VITE_BOND_LOCAL_RECOGNITION === "acceptance";
@@ -47,14 +49,19 @@ const folderPicker = ref<HTMLInputElement>();
 const parentPicker = ref<HTMLInputElement>();
 const sheetPicker = ref<HTMLInputElement>();
 const containerPicker = ref<HTMLInputElement>();
+const mixedPicker = ref<HTMLInputElement>();
+const mixedFilePicker = ref<HTMLInputElement>();
 const containerAccept = containerExtensions.join(",");
 const previewDraft = ref<BatchContainerCase[]>([]);
 const newGroupName = ref("");
 const groupEditError = ref("");
+const mixedPreviewDraft = ref<BatchContainerCase[]>([]);
+const mixedNewGroupName = ref("");
+const mixedGroupEditError = ref("");
 let customGroupSeq = 0;
 const parentSelection = shallowRef<ReturnType<typeof intakeFolders>>();
 const expandedFiles = ref(new Set<string>());
-const compactFiles = computed(() => (remote.value?.total_cases ?? previewDraft.value.length ?? folders.value.length) >= 500);
+const compactFiles = computed(() => (remote.value?.total_cases ?? Math.max(previewDraft.value.length, mixedPreviewDraft.value.length) ?? folders.value.length) >= 500);
 const headingRef = ref<HTMLElement>();
 const operationRef = ref<HTMLElement>();
 const showJumpControls = ref(false);
@@ -151,24 +158,148 @@ async function savePreviewGroups() {
   })));
 }
 
+const mixedPreviewDirty = computed(() => previewSignature(mixedPreviewDraft.value) !==
+  previewSignature(mixedPreview.value?.cases ?? []));
+
+watch(mixedPreview, preview => {
+  mixedPreviewDraft.value = clonePreviewCases(preview?.cases ?? []);
+  mixedNewGroupName.value = "";
+  mixedGroupEditError.value = "";
+}, { immediate: true });
+
+function refreshMixedPreviewGroup(group: BatchContainerCase) {
+  group.file_count = group.files.length;
+  group.total_bytes = group.files.reduce((sum, file) => sum + file.size, 0);
+}
+
+function moveMixedPreviewFile(fromKey: string, fileToken: string, event: Event) {
+  const targetKey = (event.target as HTMLSelectElement).value;
+  const from = mixedPreviewDraft.value.find(group => group.folder_key === fromKey);
+  const target = mixedPreviewDraft.value.find(group => group.folder_key === targetKey);
+  if (!from || !target || from === target) return;
+  const index = from.files.findIndex(file => file.token === fileToken);
+  if (index < 0) return;
+  const [file] = from.files.splice(index, 1);
+  target.files.push(file);
+  refreshMixedPreviewGroup(from);
+  refreshMixedPreviewGroup(target);
+}
+
+function addMixedPreviewGroup() {
+  const name = mixedNewGroupName.value.trim();
+  if (!name) {
+    mixedGroupEditError.value = "请输入新公司分组名称";
+    return;
+  }
+  if (mixedPreviewDraft.value.some(group => group.folder_name.trim().toLowerCase() === name.toLowerCase())) {
+    mixedGroupEditError.value = "已存在同名公司分组，可选择合并或使用不同名称";
+    return;
+  }
+  mixedPreviewDraft.value.push({
+    folder_key: "mixed-custom-" + Date.now() + "-" + (++customGroupSeq),
+    folder_name: name,
+    file_count: 0,
+    total_bytes: 0,
+    files: []
+  });
+  mixedNewGroupName.value = "";
+  mixedGroupEditError.value = "";
+}
+
+function mergeMixedPreviewTarget(sourceKey: string, event: Event) {
+  const select = event.target as HTMLSelectElement;
+  const targetKey = select.value;
+  if (!targetKey || targetKey === sourceKey) return;
+  const source = mixedPreviewDraft.value.find(group => group.folder_key === sourceKey);
+  const target = mixedPreviewDraft.value.find(group => group.folder_key === targetKey);
+  if (!source || !target) return;
+  target.files.push(...source.files);
+  refreshMixedPreviewGroup(target);
+  mixedPreviewDraft.value = mixedPreviewDraft.value.filter(group => group.folder_key !== sourceKey);
+  mixedGroupEditError.value = "";
+}
+
+function mergeDuplicateMixedGroups() {
+  const groups: BatchContainerCase[] = [];
+  const byName = new Map<string, BatchContainerCase>();
+  for (const group of mixedPreviewDraft.value) {
+    const key = group.folder_name.trim().toLowerCase();
+    const existing = key ? byName.get(key) : undefined;
+    if (existing) {
+      existing.files.push(...group.files);
+      refreshMixedPreviewGroup(existing);
+    } else {
+      if (key) byName.set(key, group);
+      groups.push(group);
+    }
+  }
+  if (groups.length === mixedPreviewDraft.value.length) {
+    mixedGroupEditError.value = "没有同名公司分组需要合并";
+    return;
+  }
+  for (const group of groups) refreshMixedPreviewGroup(group);
+  mixedPreviewDraft.value = groups;
+  mixedGroupEditError.value = "";
+}
+
+function resetMixedPreviewDraft() {
+  mixedPreviewDraft.value = clonePreviewCases(mixedPreview.value?.cases ?? []);
+  mixedNewGroupName.value = "";
+  mixedGroupEditError.value = "";
+}
+
+async function saveMixedPreviewGroups() {
+  if (working.value || !mixed.value) return;
+  mixedGroupEditError.value = "";
+  const cases = mixedPreviewDraft.value.filter(group => group.files.length);
+  if (!cases.length) {
+    mixedGroupEditError.value = "至少保留一个含材料的公司分组";
+    return;
+  }
+  if (cases.some(group => !group.folder_name.trim())) {
+    mixedGroupEditError.value = "公司分组名称不能为空";
+    return;
+  }
+  if (new Set(cases.map(group => group.folder_name.trim().toLowerCase())).size !== cases.length) {
+    mixedGroupEditError.value = "仍有同名公司分组，请先合并同名分组或改名后再保存";
+    return;
+  }
+  await updateMixedGroups(cases.map(group => ({
+    folder_key: group.folder_key,
+    folder_name: group.folder_name.trim(),
+    file_tokens: group.files.map(file => file.token)
+  })));
+}
+
+function chooseMixed(event: Event) {
+  const input = event.target as HTMLInputElement;
+  const files = Array.from(input.files ?? []);
+  input.value = "";
+  if (!files.length) return;
+  dropError.value = "";
+  selectMixedMaterials(pickerMaterials(files));
+}
+
 const selected = computed(() => ({
   files: folders.value.reduce((count, group) => count + group.files.length, 0),
   bytes: folders.value.reduce((sum, group) => sum + group.files.reduce((bytes, item) => bytes + item.file.size, 0), 0)
 }));
 const excluded = computed(() => [
   ...(containerPreview.value?.excluded ?? []),
+  ...(mixedPreview.value?.excluded ?? []),
   ...selectionExclusions.value,
   ...directory.value.flatMap(group => group.rejected.map(item => ({
     path: group.key + "/" + item.relativePath, reason: item.reason
   })))
 ]);
 const containerSummary = computed(() => containerPreview.value ? containerPreviewNotice(containerPreview.value) : "");
+const mixedSummary = computed(() => mixedPreview.value ? mixedPreviewNotice(mixedPreview.value) : "");
 const isPdfContainer = computed(() => /\.pdf$/i.test(containerFile.value?.name || container.value?.original_name || ""));
 const sheetKindLabels: Record<string, string> = { smarty: "地址查验截图", street_view: "街景截图", duplicate_check: "查重截图" };
 const busyText = computed(() => ({
   idle: "", restoring: "正在读取可恢复批次", preparing: "正在整理目录和准备图片",
   checking: "正在核对文件 SHA-256",
-  uploading: uploadMode.value === "container" ? "正在分片上传并解析容器" : "正在分片上传并逐案创建档案",
+  uploading: uploadMode.value === "container" ? "正在分片上传并解析容器" : uploadMode.value === "mixed" ? "正在分片上传并解析混合合集" : "正在分片上传并逐案创建档案",
   pausing: "正在同步服务端进度", saving: "正在提交批次操作"
 })[phase.value]);
 const batchLabels: Record<string, string> = { uploading: "可继续上传", failed: "待恢复", completed: "批次已完成", cancelled: "批次已取消", expired: "批次已过期" };
@@ -233,7 +364,7 @@ function useContainerSelection(selection: MaterialSelection) {
   selectContainer(selection.entries[0]?.file);
 }
 
-function switchUploadMode(mode: "folder" | "collection" | "container") {
+function switchUploadMode(mode: "folder" | "collection" | "container" | "mixed") {
   dropError.value = "";
   parentSelection.value = undefined;
   selectionMode.value = mode === "collection" ? "collection" : "companies";
@@ -282,6 +413,10 @@ function addCheckedFolders(groups: DirectoryGroup[]) {
 
 function useSelection(selection: MaterialSelection) {
   dropError.value = "";
+  if (!remote.value && uploadMode.value === "mixed") {
+    selectMixedMaterials(selection);
+    return;
+  }
   if (!remote.value && selectionMode.value !== "companies") previewParent(selection);
   else void selectMaterials(selection, selectionMode.value);
 }
@@ -353,11 +488,12 @@ onBeforeUnmount(() => {
 });
 watch(() => remote.value?.token, token => {
   if (token) selectionMode.value = remote.value?.source === "collection" ? "collection"
-    : remote.value?.cases.some(group => group.folder_key.includes("/")) ? "parent" : "companies";
+    : remote.value?.source === "mixed" ? "companies"
+      : remote.value?.cases.some(group => group.folder_key.includes("/")) ? "parent" : "companies";
 }, { immediate: true });
 watch(uploadMode, mode => {
   if (mode === "collection") selectionMode.value = "collection";
-  else if (selectionMode.value === "collection") selectionMode.value = "companies";
+  else if (mode === "mixed" || selectionMode.value === "collection") selectionMode.value = "companies";
 }, { immediate: true });
 </script>
 
@@ -385,20 +521,20 @@ watch(uploadMode, mode => {
       <p v-if="available.length && !remote" class="subtle">请选择一个批次续传，或选择上传方式准备新批次。</p>
       <div class="bond-upload-fields">
         <label>公司类型
-          <select v-model="caseType" name="case_type" :disabled="working || !!remote || Boolean(container)">
+          <select v-model="caseType" name="case_type" :disabled="working || !!remote || Boolean(container) || Boolean(mixed)">
             <option disabled value="">请选择</option>
             <option value="own">自有公司</option>
             <option value="client">客户公司</option>
           </select>
         </label>
         <label>批次备注
-          <input v-model="note" :disabled="working || !!remote || Boolean(container)" maxlength="500" placeholder="选填，随来源目录名一起保存" />
+          <input v-model="note" :disabled="working || !!remote || Boolean(container) || Boolean(mixed)" maxlength="500" placeholder="选填，随来源目录名一起保存" />
         </label>
         <label v-if="!remote">首次日期大档案名称
-          <input v-model="archiveName" name="archive_name" maxlength="120" :disabled="working || Boolean(container)" placeholder="当天首次生效，留空使用日期" />
+          <input v-model="archiveName" name="archive_name" maxlength="120" :disabled="working || Boolean(container) || Boolean(mixed)" placeholder="当天首次生效，留空使用日期" />
         </label>
         <label v-if="!remote">首次日期批次名称
-          <input v-model="batchName" name="batch_name" maxlength="120" :disabled="working || Boolean(container)" placeholder="当天该类型首次生效，留空自动生成" />
+          <input v-model="batchName" name="batch_name" maxlength="120" :disabled="working || Boolean(container) || Boolean(mixed)" placeholder="当天该类型首次生效，留空自动生成" />
         </label>
       </div>
       <p v-if="!remote" class="subtle">客户公司和自有公司会进入当天大档案下的不同子档案；批次名称只对当前公司类型生效。</p>
@@ -406,6 +542,7 @@ watch(uploadMode, mode => {
         <legend>上传方式</legend>
         <label><input type="radio" name="batch-source" value="folder" :checked="uploadMode === 'folder'" :disabled="working || reading" @change="switchUploadMode('folder')" /> 文件夹 + 公司地址表</label>
         <label><input type="radio" name="batch-source" value="collection" :checked="uploadMode === 'collection'" :disabled="working || reading" @change="switchUploadMode('collection')" /> 文件夹合集（无需地址表）</label>
+        <label><input type="radio" name="batch-source" value="mixed" :checked="uploadMode === 'mixed'" :disabled="working || reading" @change="switchUploadMode('mixed')" /> 混合合集（文件夹 / Excel / 压缩包）</label>
         <label><input type="radio" name="batch-source" value="container" :checked="uploadMode === 'container'" :disabled="working || reading" @change="switchUploadMode('container')" /> 单个容器文件</label>
       </fieldset>
       <template v-if="(!remote || active) && uploadMode === 'folder'">
@@ -456,6 +593,27 @@ watch(uploadMode, mode => {
           <p class="subtle">每家公司对应一个档案；公司目录内的子目录和标准文件名会原样保留，查重、地址查验、街景等截图继续随档归档。</p>
         </div>
       </template>
+      <template v-else-if="!remote && uploadMode === 'mixed'">
+        <div>
+          <MaterialDropArea :disabled="working || reading || Boolean(mixedPreview)"
+            label="拖入混合合集文件夹，或点击选择" picker-label="选择混合合集总文件夹"
+            hint="选择包含公司文件夹、Excel 地址表/工作簿和 ZIP/TAR/7Z/RAR 压缩包的本地总文件夹；上传后先解析预览，确认后才创建档案。"
+            @pick="mixedPicker?.click()" @selected="useSelection" @error="dropError = $event" @reading="reading = $event">
+            <input ref="mixedPicker" type="file" name="batch-mixed-folder" webkitdirectory multiple hidden
+              :disabled="working || reading || Boolean(mixedPreview)" @change="chooseMixed" />
+            <input ref="mixedFilePicker" type="file" name="batch-mixed-files" multiple hidden
+              :disabled="working || reading || Boolean(mixedPreview)" @change="chooseMixed" />
+          </MaterialDropArea>
+          <div class="bond-batch-demo-actions">
+            <el-button :disabled="working || reading || Boolean(mixedPreview)" @click="mixedFilePicker?.click()">选择混合文件（不含目录）</el-button>
+          </div>
+          <p v-if="mixedFileEntries.length" class="subtle">
+            已选择 {{ mixedFileEntries.length }} 个本地文件 · {{ sizeLabel(mixedFileEntries.reduce((sum, item) => sum + item.file.size, 0)) }}；上传后由服务端自动展开压缩包并解析 Excel，可在预览中合并同名公司或处理「待确认公司」。
+          </p>
+          <p v-else-if="mixedPreview" class="subtle">已恢复上次混合合集解析预览，可继续调整分组并确认导入。</p>
+          <p v-else class="subtle">支持公司文件夹、公司地址表 xlsx/xlsm、其他 Excel 工作簿、ZIP/TAR/GZ/BZ2/XZ 压缩包；服务器装有 7z 时同时支持 7Z/RAR。</p>
+        </div>
+      </template>
       <template v-else-if="!remote && uploadMode === 'container'">
         <div>
           <MaterialDropArea :disabled="working || reading" label="拖入 ZIP / Excel / Word / PDF 容器，或点击选择"
@@ -473,7 +631,7 @@ watch(uploadMode, mode => {
         </div>
         <div v-if="isPdfContainer && !containerPreview" class="bond-upload-fields" style="max-width: 460px;">
           <label>PDF 处理方式
-            <select v-model="pdfMode" name="pdf_mode" :disabled="working || Boolean(container)">
+            <select v-model="pdfMode" name="pdf_mode" :disabled="working || Boolean(container) || Boolean(mixed)">
               <option value="auto">自动：优先内嵌附件，否则按页拆分</option>
               <option value="attachments">仅提取内嵌附件</option>
               <option value="pages">按页拆分每页为一份材料</option>
@@ -481,7 +639,7 @@ watch(uploadMode, mode => {
           </label>
         </div>
       </template>
-      <label v-if="(!remote && uploadMode !== 'container') || (remote && active)" class="bond-batch-original">
+      <label v-if="(!remote && (uploadMode === 'folder' || uploadMode === 'collection')) || (remote && active)" class="bond-batch-original">
         <input v-model="preserveOriginal" type="checkbox" :disabled="localRecognition || working || !!remote || !!directory.length" /> 原样上传图片
       </label>
       <ul v-if="selectionWarnings.length" class="bond-selection-warnings" aria-label="目录选择提示">
@@ -513,6 +671,80 @@ watch(uploadMode, mode => {
           <li v-for="(item, index) in group.files" :key="index">
             <span>{{ item.relativePath }}</span>
             <span>{{ item.file.size ? sizeLabel(item.file.size) : "0 B · 空文件，上传后记为待补充" }}</span>
+          </li>
+        </ul>
+      </section>
+    </template>
+
+    <template v-if="!remote && uploadMode === 'mixed' && mixedPreview">
+      <section class="archive-card case-panel bond-batch-group">
+        <div class="case-panel-title">
+          <div><h2>混合合集解析预览</h2><span class="subtle">{{ mixedSummary }}</span></div>
+          <el-tag :type="mixed?.status === 'problem' ? 'danger' : 'info'">{{ mixedStatusLabel(mixed?.status || "") }}</el-tag>
+        </div>
+        <ul v-if="mixedPreview.warnings.length" class="bond-selection-warnings" aria-label="混合合集预览提示">
+          <li v-for="(warning, index) in mixedPreview.warnings" :key="index">{{ warning }}</li>
+        </ul>
+        <p v-if="mixedPreview.sheet" class="subtle">
+          公司地址表：{{ mixedPreview.sheet.original_name }}<template v-if="mixedPreview.sheet.origin_path">（{{ mixedPreview.sheet.origin_path }}）</template> · {{ mixedPreview.sheet.rows }} 行；将按表格行序建档，并把行内截图随档保存。
+        </p>
+        <p v-else class="subtle">未识别公司地址表：将按当前公司分组顺序建档；无法归属的材料集中在「待确认公司」。</p>
+        <div class="bond-batch-demo-actions">
+          <input v-model="mixedNewGroupName" maxlength="255" placeholder="新增公司分组名称" :disabled="working" @keyup.enter="addMixedPreviewGroup" />
+          <el-button :disabled="working || !mixedNewGroupName.trim()" @click="addMixedPreviewGroup">新增分组</el-button>
+          <el-button :disabled="working || mixedPreviewDraft.length < 2" @click="mergeDuplicateMixedGroups">合并同名分组</el-button>
+          <el-button :disabled="working || !mixedPreviewDirty" @click="resetMixedPreviewDraft">恢复原分组</el-button>
+          <el-button type="primary" :disabled="working || !mixedPreviewDirty" @click="saveMixedPreviewGroups">
+            {{ working ? "正在保存…" : mixedPreviewDirty ? "应用分组调整" : "分组已保存" }}
+          </el-button>
+          <span v-if="mixedPreviewDirty" class="subtle">修改需应用后再确认导入</span>
+        </div>
+        <p v-if="mixedGroupEditError" class="bond-batch-file-error">{{ mixedGroupEditError }}</p>
+        <p class="subtle">可修改公司名称、把文件移到其他分组、合并同名公司或新增分组；同名分组合并后再确认导入。待确认公司也会作为独立分组保留。</p>
+      </section>
+      <section v-for="group in mixedPreviewDraft" :key="group.folder_key" class="archive-card case-panel bond-batch-group">
+        <div class="case-panel-title">
+          <div>
+            <input v-model="group.folder_name" class="bond-batch-group-name" :disabled="working"
+              aria-label="混合合集公司分组名称" placeholder="请输入公司名称" />
+            <el-tag v-if="group.folder_name.trim() === '待确认公司'" type="warning" size="small">待确认</el-tag>
+            <span class="subtle">{{ group.file_count }} 份 · {{ sizeLabel(group.total_bytes) }}</span>
+          </div>
+          <div class="bond-actions">
+            <select value="" :disabled="working || mixedPreviewDraft.length < 2"
+              aria-label="合并公司分组" @change="mergeMixedPreviewTarget(group.folder_key, $event)">
+              <option value="">合并到其他分组…</option>
+              <option v-for="target in mixedPreviewDraft" :key="target.folder_key" :value="target.folder_key"
+                :disabled="target.folder_key === group.folder_key">{{ target.folder_name || target.folder_key }}</option>
+            </select>
+          </div>
+        </div>
+        <el-button v-if="compactFiles" link type="primary" :aria-expanded="expandedFiles.has(group.folder_key)"
+          @click="toggleFiles(group.folder_key)">{{ expandedFiles.has(group.folder_key) ? "收起文件明细" : "查看文件明细" }}</el-button>
+        <ul v-if="!compactFiles || expandedFiles.has(group.folder_key)" class="bond-batch-files">
+          <li v-for="file in group.files" :key="file.token">
+            <div>
+              <strong>{{ file.relative_path }}</strong>
+              <p v-if="file.origin_path && file.origin_path !== file.relative_path" class="subtle">来源：{{ file.origin_path }}</p>
+            </div>
+            <span class="bond-batch-file-target">
+              <select :value="group.folder_key" :disabled="working || mixedPreviewDraft.length < 2"
+                aria-label="移动混合合集材料" @change="moveMixedPreviewFile(group.folder_key, file.token, $event)">
+                <option v-for="target in mixedPreviewDraft" :key="target.folder_key" :value="target.folder_key"
+                  :disabled="target.folder_key === group.folder_key">{{ target.folder_name || target.folder_key }}</option>
+              </select>
+              {{ file.status === "problem" ? (file.error || "待补充") : sizeLabel(file.size) }}<template v-if="file.sheet_kind"> · {{ sheetKindLabels[file.sheet_kind] }}</template>
+            </span>
+          </li>
+        </ul>
+      </section>
+      <section v-if="mixedPreview.duplicates.length" class="archive-card case-panel">
+        <h2>重复内容 <small>{{ mixedPreview.duplicates.length }} 组</small></h2>
+        <p class="subtle">这些材料字节相同；跨公司重复会保留归属，同公司重复在入档时按现有流程去重并留回执。</p>
+        <ul class="bond-batch-files">
+          <li v-for="duplicate in mixedPreview.duplicates" :key="duplicate.sha256">
+            <span>{{ duplicate.paths.join(" / ") }}</span>
+            <span>SHA-256 {{ duplicate.sha256.slice(0, 12) }}…</span>
           </li>
         </ul>
       </section>
@@ -634,6 +866,13 @@ watch(uploadMode, mode => {
         <span>{{ containerStatusLabel(container.status) }} · 已接收 {{ sizeLabel(container.uploaded_bytes) }} / {{ sizeLabel(container.size) }}</span>
         <el-progress :percentage="percent(container.uploaded_bytes, container.size)" />
       </div>
+      <div v-if="!remote && uploadMode === 'mixed' && mixed" class="bond-batch-work-progress" aria-label="混合合集上传进度">
+        <span>{{ mixedStatusLabel(mixed.status) }} · {{ mixed.uploaded_files }} / {{ mixed.total_files }} 个文件 · 已接收 {{ sizeLabel(mixed.uploaded_bytes) }} / {{ sizeLabel(mixed.total_bytes) }}</span>
+        <el-progress :percentage="percent(mixed.uploaded_bytes, mixed.total_bytes)" />
+      </div>
+      <div v-else-if="!remote && uploadMode === 'mixed' && mixedFileEntries.length" class="bond-batch-summary">
+        已选择 {{ mixedFileEntries.length }} 个本地文件 · {{ sizeLabel(mixedFileEntries.reduce((sum, item) => sum + item.file.size, 0)) }}
+      </div>
       <p v-if="error" class="bond-batch-error-summary" role="alert">{{ error }}</p>
       <a v-if="error.includes('新标签页')" href="/login" target="_blank" rel="noopener">打开登录页</a>
       <el-alert v-if="notice" :title="notice" type="info" :closable="false" show-icon />
@@ -650,6 +889,7 @@ watch(uploadMode, mode => {
         <strong>{{ batchLabels[remote.status] || remote.status }}</strong>
         <span v-if="remote.source === 'container'">容器文件：{{ remote.source_name || "已导入" }} · </span>
         <span v-else-if="remote.source === 'collection'">文件夹合集：{{ remote.source_name || "已导入" }} · </span>
+        <span v-else-if="remote.source === 'mixed'">混合合集：{{ remote.source_name || "已导入" }} · </span>
         <span>已创建 {{ created }} / {{ remote.total_cases }} 个档案 · 已接收 {{ sizeLabel(received) }} / {{ sizeLabel(remote.total_bytes) }}</span>
       </div>
       <div v-if="remote?.accounting" class="bond-batch-summary" aria-label="批次对账">
@@ -681,18 +921,29 @@ watch(uploadMode, mode => {
         <p v-if="!remote && uploadMode === 'container' && !caseType" class="subtle" role="note" style="margin-right: auto;">
           还差一步：请先在上方「公司类型」下拉框选择类型，再上传或确认容器文件。
         </p>
+        <p v-if="!remote && uploadMode === 'mixed' && !caseType" class="subtle" role="note" style="margin-right: auto;">
+          还差一步：请先在上方「公司类型」下拉框选择类型，再选择混合合集。
+        </p>
+        <p v-if="!remote && uploadMode === 'mixed' && caseType && !mixedFileEntries.length && !mixed" class="subtle" role="note" style="margin-right: auto;">
+          请选择包含文件夹、Excel、压缩包的总文件夹，或选择混合文件。
+        </p>
         <el-button v-if="!remote && uploadMode === 'container' && (containerFile || container)" :disabled="working || reading" @click="discardContainer">清空容器</el-button>
-        <el-button v-if="!remote && uploadMode !== 'container' && directory.length" :disabled="working || reading" @click="reset">清空选择</el-button>
+        <el-button v-if="!remote && uploadMode === 'mixed' && (mixedFileEntries.length || mixed)" :disabled="working || reading" @click="discardMixed">清空混合合集</el-button>
+        <el-button v-if="!remote && uploadMode !== 'container' && uploadMode !== 'mixed' && directory.length" :disabled="working || reading" @click="reset">清空选择</el-button>
         <el-button v-if="processingFiles" @click="cancelPreparation">取消准备或校验</el-button>
         <el-button v-if="phase === 'uploading'" @click="pause">暂停上传</el-button>
         <el-button v-if="active && !working" type="danger" plain @click="cancelConfirm = true">取消批次</el-button>
         <el-button v-if="(demo || acceptance) && !remote && uploadMode === 'folder' && selected.files" :disabled="!ready || reading" @click="run(true)">上传一个分片后暂停</el-button>
         <el-button v-if="remote && active" type="primary" :disabled="!ready || reading" @click="run()">
-          {{ remote.source === "container" ? "继续建档并识别" : "继续断点上传" }}
+          {{ remote.source === "container" || remote.source === "mixed" ? "继续建档并识别" : "继续断点上传" }}
         </el-button>
-        <el-button v-if="!remote && uploadMode !== 'container'" type="primary" :disabled="!ready || reading" @click="run()">
+        <el-button v-if="!remote && (uploadMode === 'folder' || uploadMode === 'collection')" type="primary" :disabled="!ready || reading" @click="run()">
           {{ uploadMode === "collection" ? "创建合集批次并上传" : "创建批次并上传" }}
         </el-button>
+        <el-button v-if="!remote && uploadMode === 'mixed' && !mixedPreview" type="primary" :disabled="!ready || reading" @click="runMixed()">
+          {{ mixed?.status === "problem" ? "重新解析混合合集" : "上传并解析混合合集" }}
+        </el-button>
+        <el-button v-if="!remote && uploadMode === 'mixed' && mixedPreview" type="primary" :disabled="working || reading || mixedPreviewDirty || mixed?.status !== 'parsed'" @click="confirmMixed()">确认导入并开始建档</el-button>
         <el-button v-if="!remote && uploadMode === 'container' && !containerPreview" type="primary" :disabled="!ready || reading" @click="runContainer()">
           {{ container?.status === "problem" ? "重新解析容器" : "上传并解析容器" }}
         </el-button>

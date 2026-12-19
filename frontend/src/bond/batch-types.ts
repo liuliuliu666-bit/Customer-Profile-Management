@@ -72,7 +72,7 @@ export interface BatchSummary {
   archive_batch_id?: number | null;
   status: string;
   case_type: CaseType;
-  source?: "folder" | "collection" | "container";
+  source?: "folder" | "collection" | "container" | "mixed";
   source_name?: string;
   note?: string;
   total_cases: number;
@@ -163,6 +163,7 @@ export interface BatchContainerFile {
   sha256?: string | null;
   mime?: string;
   sheet_kind?: "smarty" | "street_view" | "duplicate_check" | null;
+  origin_path?: string;
 }
 
 export interface BatchContainerCase {
@@ -179,7 +180,7 @@ export interface BatchContainerPreview {
   cases: BatchContainerCase[];
   excluded: { path: string; reason: string }[];
   duplicates: { sha256: string; paths: string[] }[];
-  sheet?: { original_name: string; size: number; sha256: string; rows: number } | null;
+  sheet?: { original_name: string; origin_path?: string; size: number; sha256: string; rows: number } | null;
   summary: {
     companies: number;
     files: number;
@@ -190,6 +191,45 @@ export interface BatchContainerPreview {
     has_company_sheet: boolean;
     sheet_rows: number;
     warnings: number;
+    inputs?: { archives: number; spreadsheets: number; files: number };
   };
   warnings: string[];
+}
+
+/** 本地混合合集（文件夹 + Excel + 压缩包）会话；上传后可生成统一预览再确认导入。 */
+export interface BatchMixedEntry {
+  token: string;
+  relative_path: string;
+  original_name: string;
+  size: number;
+  status: string;
+  error?: string | null;
+  sha256?: string | null;
+  uploaded_bytes: number;
+  uploaded_chunks: number;
+  chunk_size: number;
+  chunk_count: number;
+  completed_chunks?: number[];
+  missing_chunks?: number[];
+}
+
+export interface BatchMixed {
+  token: string;
+  status: string;
+  case_type: CaseType;
+  note?: string;
+  batch_name?: string;
+  archive_name?: string;
+  root_name: string;
+  error?: string | null;
+  created_at?: string;
+  expires_at?: string;
+  batch_token?: string | null;
+  imported_at?: string | null;
+  total_files: number;
+  total_bytes: number;
+  uploaded_bytes: number;
+  uploaded_files: number;
+  entries?: BatchMixedEntry[];
+  preview?: BatchContainerPreview;
 }

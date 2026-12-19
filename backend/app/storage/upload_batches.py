@@ -27,7 +27,7 @@ from backend.app import storage_guard
 from backend.app.permissions import batch_scope
 from backend.app.services import company_sheet, local_recognition as recognition
 from backend.app.services import sheet_image_classifier, sorting_attachments
-from backend.app.storage import case_batches, container_archive, local_case_store
+from backend.app.storage import case_batches, container_archive, local_case_store, mixed_import
 from backend.app.storage.local_case_store import ApiError, MAX_FILES, MAX_TOTAL, iso_now, upload_file_limit
 
 CHUNK_SIZE = 8 * 1024**2          # 分片大小由服务端定义，前端按回执自适应。
@@ -36,6 +36,8 @@ MAX_BATCH_FILES = 20000
 BATCH_TTL = 72 * 3600
 CONTAINER_TTL = 72 * 3600
 CONTAINER_ACTIVE = ("uploading", "uploaded", "parsed")
+MIXED_TTL = 72 * 3600
+MIXED_ACTIVE = ("uploading", "uploaded", "parsed")
 ACTIVE_BATCH = ("uploading",)
 READY = ("uploaded", "finalized", "problem", "skipped", "missing")
 ISSUE = ("problem", "skipped", "missing")
@@ -99,6 +101,7 @@ class UploadBatchStore:
                 token TEXT PRIMARY KEY,
                 group_token TEXT NOT NULL REFERENCES upload_groups(token) ON DELETE CASCADE,
                 original_name TEXT NOT NULL, relative_path TEXT NOT NULL,
+                origin_path TEXT NOT NULL DEFAULT '',
                 size INTEGER NOT NULL, status TEXT NOT NULL, error TEXT, sha256 TEXT,
                 uploaded_bytes INTEGER NOT NULL DEFAULT 0, uploaded_chunks INTEGER NOT NULL DEFAULT 0);
                 CREATE INDEX IF NOT EXISTS upload_groups_batch ON upload_groups(batch_token);
@@ -120,7 +123,24 @@ class UploadBatchStore:
                 created_at TEXT NOT NULL, expires_at REAL NOT NULL,
                 batch_token TEXT, preview_json TEXT, imported_at TEXT);
                 CREATE INDEX IF NOT EXISTS upload_containers_owner
-                ON upload_containers(owner_id, created_at);""")
+                ON upload_containers(owner_id, created_at);
+                CREATE TABLE IF NOT EXISTS upload_mixed_sessions (
+                token TEXT PRIMARY KEY, owner_id INTEGER NOT NULL REFERENCES accounts(id),
+                case_type TEXT NOT NULL, note TEXT NOT NULL DEFAULT '',
+                batch_name TEXT NOT NULL DEFAULT '', archive_name TEXT NOT NULL DEFAULT '',
+                root_name TEXT NOT NULL DEFAULT '', status TEXT NOT NULL, error TEXT,
+                preview_json TEXT NOT NULL DEFAULT '', batch_token TEXT,
+                created_at TEXT NOT NULL, expires_at REAL NOT NULL, imported_at TEXT);
+                CREATE INDEX IF NOT EXISTS upload_mixed_sessions_owner
+                ON upload_mixed_sessions(owner_id, created_at);
+                CREATE TABLE IF NOT EXISTS upload_mixed_entries (
+                token TEXT PRIMARY KEY,
+                session_token TEXT NOT NULL REFERENCES upload_mixed_sessions(token) ON DELETE CASCADE,
+                relative_path TEXT NOT NULL, original_name TEXT NOT NULL, size INTEGER NOT NULL,
+                status TEXT NOT NULL, error TEXT, sha256 TEXT,
+                uploaded_bytes INTEGER NOT NULL DEFAULT 0, uploaded_chunks INTEGER NOT NULL DEFAULT 0);
+                CREATE INDEX IF NOT EXISTS upload_mixed_entries_session
+                ON upload_mixed_entries(session_token);""")
         with self.cases.db(write=True) as db:
             columns = {row["name"] for row in db.execute("PRAGMA table_info(upload_batches)")}
             if "number_base" not in columns:
@@ -134,6 +154,9 @@ class UploadBatchStore:
             container_columns = {row["name"] for row in db.execute("PRAGMA table_info(upload_containers)")}
             if "pdf_mode" not in container_columns:
                 db.execute("ALTER TABLE upload_containers ADD COLUMN pdf_mode TEXT NOT NULL DEFAULT 'auto'")
+            file_columns = {row["name"] for row in db.execute("PRAGMA table_info(upload_files)")}
+            if "origin_path" not in file_columns:
+                db.execute("ALTER TABLE upload_files ADD COLUMN origin_path TEXT NOT NULL DEFAULT ''")
         with self.cases.db() as db:
             closed = [row["token"] for row in db.execute(
                 "SELECT token FROM upload_batches WHERE status IN ('completed','cancelled','expired')")]
@@ -152,6 +175,7 @@ class UploadBatchStore:
     def public_file(self, row, detailed=False):
         file = {key: row[key] for key in ("token", "original_name", "relative_path", "size", "status",
                                           "error", "sha256", "uploaded_bytes", "uploaded_chunks")}
+        file["origin_path"] = row["origin_path"] if "origin_path" in row.keys() else ""
         file.update(chunk_size=CHUNK_SIZE, chunk_count=chunk_count(row["size"]))
         if detailed:
             if row["status"] in ("uploaded", "finalized"):
@@ -935,6 +959,540 @@ class UploadBatchStore:
         if directory.exists():
             shutil.rmtree(directory)
 
+    # ---- 本地混合合集 ---------------------------------------------------------
+
+    def _mixed_directory(self, session_token):
+        return self.root / "mixed" / session_token
+
+    def _discard_mixed(self, session_token):
+        directory = self._mixed_directory(session_token)
+        if directory.exists():
+            shutil.rmtree(directory)
+
+    def _read_mixed(self, session_token, user):
+        scope, params = batch_scope(user, "owner_id", "owner")
+        with self.cases.db() as db:
+            row = db.execute(
+                f"SELECT * FROM upload_mixed_sessions WHERE token=? AND ({scope})",
+                [session_token, *params]).fetchone()
+        if row is None:
+            raise ApiError(404, "混合合集任务不存在")
+        session = dict(row)
+        if session["status"] in MIXED_ACTIVE and session["expires_at"] < time.time():
+            with self.cases.db(write=True) as db:
+                db.execute("UPDATE upload_mixed_sessions SET status='expired' WHERE token=? AND status IN ('uploading','uploaded','parsed')",
+                           (session_token,))
+            session["status"] = "expired"
+            with contextlib.suppress(OSError):
+                self._discard_mixed(session_token)
+        return session
+
+    def _mixed_entry_row(self, session_token, entry_token):
+        with self.cases.db() as db:
+            row = db.execute("SELECT * FROM upload_mixed_entries WHERE token=? AND session_token=?",
+                             (entry_token, session_token)).fetchone()
+        if row is None:
+            raise ApiError(404, "混合合集文件不存在")
+        return row
+
+    def public_mixed_entry(self, row, detailed=False):
+        entry = {key: row[key] for key in (
+            "token", "relative_path", "original_name", "size", "status", "error",
+            "sha256", "uploaded_bytes", "uploaded_chunks")}
+        entry.update(chunk_size=CHUNK_SIZE, chunk_count=chunk_count(row["size"]))
+        if detailed:
+            directory = self._mixed_directory(row["session_token"]) / "entries" / row["token"]
+            if (directory / "complete.data").exists() or row["status"] in ("uploaded", "problem"):
+                indexes = list(range(entry["chunk_count"]))
+            else:
+                chunks = directory / "chunks"
+                indexes = sorted(int(path.name.split(".")[0]) for path in chunks.glob("*.chunk")) if chunks.exists() else []
+            entry.update(completed_chunks=indexes,
+                         missing_chunks=[index for index in range(entry["chunk_count"]) if index not in indexes])
+        return entry
+
+    def public_mixed(self, row, detailed=False):
+        with self.cases.db() as db:
+            entry_rows = db.execute(
+                "SELECT * FROM upload_mixed_entries WHERE session_token=? ORDER BY rowid", (row["token"],)).fetchall()
+        entries = [self.public_mixed_entry(entry, detailed) for entry in entry_rows]
+        total_bytes = sum(int(entry["size"] or 0) for entry in entries)
+        uploaded_bytes = sum(int(entry["uploaded_bytes"] or 0) for entry in entries)
+        mixed = {key: row[key] for key in (
+            "token", "status", "case_type", "note", "batch_name", "archive_name", "root_name",
+            "error", "created_at", "batch_token", "imported_at")}
+        mixed["expires_at"] = _iso(row["expires_at"])
+        mixed.update(total_files=len(entries), total_bytes=total_bytes, uploaded_bytes=uploaded_bytes,
+                     uploaded_files=sum(entry["status"] in ("uploaded", "problem") for entry in entries))
+        if detailed:
+            mixed["entries"] = entries
+        if row["preview_json"] and row["status"] in ("parsed", "imported"):
+            with contextlib.suppress(ValueError, TypeError):
+                mixed["preview"] = json.loads(row["preview_json"])
+        return mixed
+
+    def create_mixed(self, user, body):
+        case_type = body.get("case_type")
+        if case_type not in ("own", "client"):
+            raise ApiError(400, "请选择档案类型：自有公司(own) 或 客户公司(client)")
+        note = body.get("note") or ""
+        batch_name = body.get("batch_name") or ""
+        archive_name = body.get("archive_name") or ""
+        root_name = body.get("root_name") or ""
+        if (not isinstance(note, str) or len(note) > 500
+                or not isinstance(batch_name, str) or len(batch_name) > 120
+                or not isinstance(archive_name, str) or len(archive_name) > 120
+                or not isinstance(root_name, str) or len(root_name) > 240
+                or any(ord(char) < 32 or ord(char) == 127 for char in root_name)):
+            raise ApiError(400, "批次备注、名称或合集根目录无效")
+        raw_entries = body.get("entries")
+        if not isinstance(raw_entries, list) or not raw_entries:
+            raise ApiError(400, "请选择至少一个本地文件")
+        if len(raw_entries) > MAX_BATCH_FILES:
+            raise ApiError(400, f"单次混合导入最多 {MAX_BATCH_FILES:,} 个文件，请拆分后再上传")
+        allowed = set(recognition.MIME) | {".xlsm"} | mixed_import.ARCHIVE_SUFFIXES
+        prepared, paths, total_size = [], set(), 0
+        for item in raw_entries:
+            if not isinstance(item, dict):
+                raise ApiError(400, "混合合集文件清单无效")
+            raw_path = item.get("relative_path") or item.get("path") or item.get("name")
+            path = str(raw_path or "").replace("\\", "/")
+            if (not path or path.startswith("/") or re.match(r"^[A-Za-z]:", path)
+                    or "\x00" in path or len(path) > 1024):
+                raise ApiError(400, "文件相对路径无效")
+            parts = [part for part in path.split("/") if part not in ("", ".")]
+            if not parts or any(part == ".." for part in parts):
+                raise ApiError(400, "文件相对路径无效")
+            path = "/".join(parts)
+            name = parts[-1]
+            size = item.get("size")
+            if (not name or len(name) > 240 or any(ord(char) < 32 or ord(char) == 127 for char in name)
+                    or type(size) is not int or size < 0 or size > container_archive.MAX_ARCHIVE_BYTES):
+                raise ApiError(400, "文件名或文件大小无效")
+            suffix = PurePosixPath(name).suffix.lower()
+            if path in paths:
+                raise ApiError(400, "混合合集存在重复相对路径：" + path)
+            if suffix not in allowed and not mixed_import.is_archive_name(name):
+                raise ApiError(400, "文件类型不支持：" + name)
+            paths.add(path)
+            total_size += size
+            prepared.append((path, name, size))
+        if total_size > container_archive.MAX_ARCHIVE_BYTES:
+            raise ApiError(400, f"混合合集总大小超过 {container_archive.MAX_ARCHIVE_BYTES // 1024**3} GiB 限制")
+        mixed_token = token()
+        with self.cases.db(write=True) as db:
+            db.execute("""INSERT INTO upload_mixed_sessions(token,owner_id,case_type,note,batch_name,archive_name,
+                                                               root_name,status,created_at,expires_at)
+                          VALUES (?,?,?,?,?,?,?, 'uploading', ?, ?)""",
+                       (mixed_token, user["id"], case_type, note, batch_name, archive_name,
+                        (root_name.strip()[:240] or "混合合集"), iso_now(), time.time() + MIXED_TTL))
+            for path, name, size in prepared:
+                status, error = ("problem", "空文件（0 字节），待补充资料") if size == 0 else ("pending", None)
+                db.execute("""INSERT INTO upload_mixed_entries(token,session_token,relative_path,original_name,
+                                                                  size,status,error)
+                              VALUES (?,?,?,?,?,?,?)""",
+                           (token(), mixed_token, path, name, size, status, error))
+        return self.get_mixed(mixed_token, user)
+
+    @serialized
+    def get_mixed(self, mixed_token, user):
+        return self.public_mixed(self._read_mixed(mixed_token, user), detailed=True)
+
+    @serialized
+    def list_mixed(self, user, active_only=True, limit=20):
+        scope, params = batch_scope(user, "owner_id", "owner")
+        with self.cases.db() as db:
+            rows = db.execute(f"SELECT * FROM upload_mixed_sessions WHERE {scope} ORDER BY created_at DESC, token",
+                              params).fetchall()
+        items = []
+        for row in rows:
+            if row["status"] in MIXED_ACTIVE and row["expires_at"] < time.time():
+                with self.cases.db(write=True) as db:
+                    db.execute("UPDATE upload_mixed_sessions SET status='expired' WHERE token=? AND status IN ('uploading','uploaded','parsed')",
+                               (row["token"],))
+                with contextlib.suppress(OSError):
+                    self._discard_mixed(row["token"])
+                continue
+            if active_only and row["status"] not in MIXED_ACTIVE:
+                continue
+            items.append(self.public_mixed(dict(row), detailed=False))
+            if len(items) >= max(1, limit):
+                break
+        return {"items": items}
+
+    @serialized
+    def get_mixed_entry(self, mixed_token, entry_token, user):
+        self._read_mixed(mixed_token, user)
+        return self.public_mixed_entry(self._mixed_entry_row(mixed_token, entry_token), detailed=True)
+
+    def _merge_mixed_entry_chunks(self, entry_directory, size, verified=None):
+        chunks = sorted((entry_directory / "chunks").glob("*.chunk"))
+        target = entry_directory / "complete.data"
+        if len(chunks) == 1 and verified:
+            os.replace(entry_directory / "chunks" / "00000000.chunk", target)
+            return verified
+        digest = sha256()
+        total = 0
+        with target.open("wb") as output:
+            for path in chunks:
+                data = path.read_bytes()
+                total += len(data)
+                if total > size:
+                    target.unlink(missing_ok=True)
+                    raise ApiError(409, "混合合集文件分片大小不一致，请重新上传")
+                digest.update(data)
+                output.write(data)
+        if total != size:
+            target.unlink(missing_ok=True)
+            raise ApiError(409, "混合合集文件分片大小不一致，请重新上传")
+        return digest.hexdigest()
+
+    @serialized
+    def put_mixed_chunk(self, mixed_token, entry_token, index, data, checksum, user):
+        session = self._read_mixed(mixed_token, user)
+        entry = self._mixed_entry_row(mixed_token, entry_token)
+        if entry["status"] == "uploaded":
+            if type(index) is not int or index < 0 or index >= chunk_count(entry["size"]):
+                raise ApiError(404, "分片序号无效")
+            expected = min(CHUNK_SIZE, entry["size"] - index * CHUNK_SIZE)
+            if len(data) != expected:
+                raise ApiError(400, "分片大小不正确")
+            if sha256(data).hexdigest() != (checksum or "").lower():
+                raise ApiError(400, "分片 SHA256 校验失败")
+            complete = self._mixed_directory(mixed_token) / "entries" / entry_token / "complete.data"
+            if complete.exists():
+                with complete.open("rb") as source:
+                    source.seek(index * CHUNK_SIZE)
+                    if source.read(len(data)) == data:
+                        return {"entry": self.public_mixed_entry(self._mixed_entry_row(mixed_token, entry_token), detailed=True)}
+            raise ApiError(409, "混合合集已接收分片与本次内容不符，请重新上传")
+        if entry["status"] != "pending":
+            raise ApiError(409, "混合合集文件当前状态不允许继续上传")
+        if session["status"] != "uploading":
+            raise ApiError(409, "混合合集当前状态不允许继续上传")
+        if type(index) is not int or index < 0 or index >= chunk_count(entry["size"]):
+            raise ApiError(404, "分片序号无效")
+        expected = min(CHUNK_SIZE, entry["size"] - index * CHUNK_SIZE)
+        if len(data) != expected:
+            raise ApiError(400, "分片大小不正确")
+        if sha256(data).hexdigest() != (checksum or "").lower():
+            raise ApiError(400, "分片 SHA256 校验失败")
+        directory = self._mixed_directory(mixed_token) / "entries" / entry_token
+        chunk = directory / "chunks" / f"{index:08d}.chunk"
+        if chunk.exists() and chunk.read_bytes() != data:
+            raise ApiError(409, "已接收分片与本次内容不符，请重新上传")
+        if not chunk.exists():
+            storage_guard.ensure_capacity(self.cases.root, len(data))
+            chunk.parent.mkdir(parents=True, exist_ok=True)
+            atomic_bytes(chunk, data)
+            storage_guard.reserve(self.cases.root, len(data))
+        chunks = list(chunk.parent.glob("*.chunk"))
+        digest = None
+        if len(chunks) == chunk_count(entry["size"]):
+            digest = self._merge_mixed_entry_chunks(directory, entry["size"], (checksum or "").lower())
+        with self.cases.db(write=True) as db:
+            if digest:
+                db.execute("""UPDATE upload_mixed_entries SET status='uploaded', sha256=?, uploaded_bytes=?,
+                              uploaded_chunks=? WHERE token=?""",
+                           (digest, entry["size"], chunk_count(entry["size"]), entry_token))
+                remaining = db.execute("""SELECT COUNT(*) FROM upload_mixed_entries
+                                          WHERE session_token=? AND status='pending'""", (mixed_token,)).fetchone()[0]
+                if remaining == 0:
+                    db.execute("UPDATE upload_mixed_sessions SET status='uploaded' WHERE token=?", (mixed_token,))
+            else:
+                db.execute("""UPDATE upload_mixed_entries SET uploaded_bytes=?, uploaded_chunks=?
+                              WHERE token=?""",
+                           (sum(path.stat().st_size for path in chunks), len(chunks), entry_token))
+        if digest:
+            for path in chunks:
+                with contextlib.suppress(OSError):
+                    path.unlink()
+        return {"entry": self.public_mixed_entry(self._mixed_entry_row(mixed_token, entry_token), detailed=True)}
+
+    @serialized
+    def complete_mixed(self, mixed_token, user):
+        session = self._read_mixed(mixed_token, user)
+        if session["status"] in ("parsed", "imported"):
+            return {"mixed": self.get_mixed(mixed_token, user)}
+        if session["status"] not in ("uploading", "uploaded", "problem"):
+            raise ApiError(409, "混合合集当前状态不允许解析")
+        with self.cases.db() as db:
+            rows = db.execute("SELECT * FROM upload_mixed_entries WHERE session_token=? ORDER BY rowid",
+                              (mixed_token,)).fetchall()
+        if any(row["status"] in ("pending", "uploading") for row in rows):
+            raise ApiError(409, "混合合集仍有文件未上传完成")
+        directory = self._mixed_directory(mixed_token)
+        entries = [{
+            "token": row["token"], "relative_path": row["relative_path"], "original_name": row["original_name"],
+            "size": row["size"], "status": row["status"], "error": row["error"],
+            "path": directory / "entries" / row["token"] / "complete.data",
+        } for row in rows]
+        staging = directory / "staging"
+        try:
+            preview = mixed_import.prepare_mixed(
+                entries, staging, allowed_extensions=set(recognition.MIME) | {".xlsm"},
+                ensure_capacity=lambda incoming: storage_guard.ensure_capacity(self.cases.root, incoming),
+                reserve=lambda incoming: storage_guard.reserve(self.cases.root, incoming))
+            if preview.get("sheet"):
+                sheet_manifest = self._prepare_container_sheet(staging)
+                row_count = len(sheet_manifest)
+                preview["sheet"]["rows"] = row_count
+                preview["summary"]["sheet_rows"] = row_count
+                indexed, unmatched = [], []
+                for case_index, case in enumerate(preview.get("cases", [])):
+                    hit = self._match_sheet_row(sheet_manifest, case["folder_name"])
+                    if case["folder_name"] == mixed_import.PENDING_NAME:
+                        rank = 10**8 + case_index
+                    elif hit is None:
+                        rank = 10**7 + case_index
+                        unmatched.append(case["folder_name"])
+                    else:
+                        rank = hit["index"] * 1000 + case_index
+                    indexed.append((rank, case))
+                preview["cases"] = [case for _, case in sorted(indexed, key=lambda pair: pair[0])]
+                if unmatched:
+                    preview.setdefault("warnings", []).append(
+                        "以下公司分组未匹配到公司地址表，将按目录顺序排号：" + "、".join(unmatched[:5])
+                        + (" 等" if len(unmatched) > 5 else ""))
+                    preview["summary"]["warnings"] = len(preview["warnings"])
+            atomic_bytes(staging / "manifest.json", json.dumps(preview, ensure_ascii=False).encode("utf-8"))
+            with self.cases.db(write=True) as db:
+                db.execute("""UPDATE upload_mixed_sessions SET status='parsed', error=NULL, preview_json=?
+                              WHERE token=?""", (json.dumps(preview, ensure_ascii=False), mixed_token))
+        except container_archive.ContainerError as error:
+            with contextlib.suppress(OSError):
+                shutil.rmtree(staging)
+            with self.cases.db(write=True) as db:
+                db.execute("UPDATE upload_mixed_sessions SET status='problem', error=? WHERE token=?",
+                           (str(error), mixed_token))
+            raise ApiError(422, str(error)) from None
+        except ApiError as error:
+            with contextlib.suppress(OSError):
+                shutil.rmtree(staging)
+            with self.cases.db(write=True) as db:
+                db.execute("UPDATE upload_mixed_sessions SET status='problem', error=? WHERE token=?",
+                           (error.detail, mixed_token))
+            raise
+        except Exception:
+            with contextlib.suppress(OSError):
+                shutil.rmtree(staging)
+            with self.cases.db(write=True) as db:
+                db.execute("UPDATE upload_mixed_sessions SET status='problem', error=? WHERE token=?",
+                           ("混合合集解析失败，请检查文件格式和内容后重试", mixed_token))
+            raise ApiError(422, "混合合集解析失败，请检查文件格式和内容后重试") from None
+        return {"mixed": self.get_mixed(mixed_token, user)}
+
+    @serialized
+    def update_mixed_preview(self, mixed_token, body, user):
+        """确认前调整混合公司分组；只改暂存清单，不触碰业务档案。"""
+        session = self._read_mixed(mixed_token, user)
+        if session["status"] != "parsed":
+            raise ApiError(409, "只有已解析的混合合集预览允许调整分组")
+        staging = self._mixed_directory(mixed_token) / "staging"
+        manifest_path = staging / "manifest.json"
+        try:
+            preview = json.loads(manifest_path.read_bytes())
+        except (OSError, ValueError):
+            raise ApiError(409, "混合合集解析预览已缺失，请重新上传") from None
+        cases = body.get("cases") if isinstance(body, dict) else None
+        if not isinstance(cases, list) or not cases or len(cases) > MAX_BATCH_CASES:
+            raise ApiError(400, f"分组数量需在 1–{MAX_BATCH_CASES} 之间")
+        original = {file["token"]: file for case in preview.get("cases", []) for file in case.get("files", [])}
+        seen, keys, normalized = set(), set(), []
+        for case in cases:
+            if not isinstance(case, dict):
+                raise ApiError(400, "分组内容无效")
+            folder_key, folder_name = case.get("folder_key"), case.get("folder_name")
+            tokens = case.get("file_tokens", case.get("files"))
+            if (not isinstance(folder_key, str) or not folder_key.strip()
+                    or len(folder_key) > 512 or any(ord(char) < 32 or ord(char) == 127 for char in folder_key)
+                    or not isinstance(folder_name, str) or not folder_name.strip()
+                    or len(folder_name) > 255 or any(ord(char) < 32 or ord(char) == 127 for char in folder_name)
+                    or not isinstance(tokens, list) or not tokens):
+                raise ApiError(400, "分组名称或文件列表无效")
+            folder_key, folder_name = folder_key.strip(), folder_name.strip()
+            if folder_key in keys:
+                raise ApiError(400, "分组标识重复")
+            keys.add(folder_key)
+            files = []
+            for token_value in tokens:
+                if not isinstance(token_value, str) or token_value in seen or token_value not in original:
+                    raise ApiError(400, "分组只能移动当前预览中的文件且每份文件必须唯一")
+                seen.add(token_value)
+                files.append(dict(original[token_value]))
+            if len(files) > MAX_FILES:
+                raise ApiError(400, f"单个公司分组最多 {MAX_FILES} 份材料")
+            total_bytes = sum(int(file.get("size") or 0) for file in files)
+            if total_bytes > MAX_TOTAL:
+                raise ApiError(400, f"单个公司分组总大小超过 {MAX_TOTAL // 1024**2} MiB 限制")
+            normalized.append({"folder_key": folder_key, "folder_name": folder_name,
+                               "file_count": len(files), "total_bytes": total_bytes, "files": files})
+        if len(seen) != len(original):
+            raise ApiError(400, "存在未归入任何公司分组的文件，请完成分组后再保存")
+        preview["cases"] = normalized
+        preview.setdefault("summary", {})
+        preview["summary"]["companies"] = len(normalized)
+        preview["summary"]["files"] = sum(case["file_count"] for case in normalized)
+        preview["summary"]["total_bytes"] = sum(case["total_bytes"] for case in normalized)
+        atomic_bytes(manifest_path, json.dumps(preview, ensure_ascii=False).encode("utf-8"))
+        with self.cases.db(write=True) as db:
+            db.execute("UPDATE upload_mixed_sessions SET preview_json=? WHERE token=?",
+                       (json.dumps(preview, ensure_ascii=False), mixed_token))
+        return {"mixed": self.get_mixed(mixed_token, user)}
+
+    def _create_mixed_batch(self, session, preview, batch_token):
+        with self.cases.db() as db:
+            existing = db.execute("SELECT token FROM upload_batches WHERE token=?", (batch_token,)).fetchone()
+        if existing:
+            return
+        with self.cases.db(write=True) as db:
+            archive_batch_id = case_batches.create(
+                db, {"id": session["owner_id"]}, session["batch_name"], session["note"],
+                archive_name=session["archive_name"], case_type=session["case_type"])
+            day = local_case_store.beijing_day(datetime.now(timezone.utc))
+            used = [int(row["case_no"][8:]) for row in db.execute(
+                "SELECT case_no FROM cases WHERE case_no >= ? AND case_no < ?",
+                (day + "00", day + ":")) if re.fullmatch(r"[0-9]{2,4}", row["case_no"][8:])]
+            base = max(used, default=0)
+            db.execute("""INSERT INTO upload_batches(token,owner_id,case_type,note,status,source,source_name,
+                                                     created_at,expires_at,number_base,archive_batch_id)
+                          VALUES (?,?,?,?, 'uploading', 'mixed', ?, ?, ?, ?, ?)""",
+                       (batch_token, session["owner_id"], session["case_type"], session["note"],
+                        session["root_name"], iso_now(), time.time() + BATCH_TTL, base, archive_batch_id))
+            sheet = preview.get("sheet")
+            if sheet:
+                db.execute("""INSERT INTO upload_sheets(token,batch_token,original_name,size,status)
+                              VALUES (?,?,?,?,'uploading')""",
+                           (token(), batch_token, sheet["original_name"], sheet["size"]))
+            for case in preview.get("cases", []):
+                group_token = token()
+                db.execute("""INSERT INTO upload_groups(token,batch_token,folder_key,folder_name,status)
+                              VALUES (?,?,?,?, 'uploading')""",
+                           (group_token, batch_token, case["folder_key"], case["folder_name"]))
+                db.executemany("""INSERT INTO upload_files(token,group_token,original_name,relative_path,
+                                                              origin_path,size,status,error,sha256)
+                                  VALUES (?,?,?,?,?,?,?,?,?)""",
+                               [(file["token"], group_token, file["original_name"], file["relative_path"],
+                                 file.get("origin_path") or file["relative_path"], file["size"],
+                                 "problem" if file["status"] == "problem" else "pending",
+                                 file.get("error"), file.get("sha256")) for file in case["files"]])
+
+    def _hydrate_mixed_batch(self, session_token, session, preview, batch_token):
+        staging = self._mixed_directory(session_token) / "staging"
+        with self.cases.db() as db:
+            rows = db.execute("""SELECT f.token, f.status FROM upload_files f
+                                 JOIN upload_groups g ON g.token=f.group_token
+                                 WHERE g.batch_token=?""", (batch_token,)).fetchall()
+        status_by_token = {row["token"]: row["status"] for row in rows}
+        moved = []
+        for case in preview.get("cases", []):
+            for file in case.get("files", []):
+                if file.get("status") == "problem":
+                    continue
+                file_token = file["token"]
+                if status_by_token.get(file_token) in ("uploaded", "finalized"):
+                    continue
+                source = staging / "members" / f"{file_token}.data"
+                target = self.root / batch_token / file_token / "complete.data"
+                if not target.exists():
+                    if not source.is_file():
+                        raise ApiError(409, "混合合集暂存材料缺失，请重新解析")
+                    target.parent.mkdir(parents=True, exist_ok=True)
+                    os.replace(source, target)
+                actual = file_sha256(target)
+                if actual != file["sha256"]:
+                    raise ApiError(409, "混合合集材料摘要变化，请重新解析")
+                moved.append((file_token, actual, int(file["size"])))
+        if moved:
+            with self.cases.db(write=True) as db:
+                for file_token, digest, size in moved:
+                    db.execute("""UPDATE upload_files SET status='uploaded', sha256=?, uploaded_bytes=?, uploaded_chunks=?
+                                  WHERE token=? AND status='pending'""",
+                               (digest, size, chunk_count(size), file_token))
+        sheet = preview.get("sheet")
+        if sheet:
+            source_sheet = staging / "sheet"
+            target_sheet = self._sheet_directory(batch_token)
+            if not target_sheet.exists():
+                if not source_sheet.exists():
+                    raise ApiError(409, "混合合集地址表暂存结果缺失，请重新解析")
+                source_sheet.replace(target_sheet)
+            if not (target_sheet / "rows.json").is_file():
+                raise ApiError(409, "混合合集地址表解析结果缺失，请重新解析")
+            with self.cases.db(write=True) as db:
+                db.execute("""UPDATE upload_sheets SET status='parsed', error=NULL, sha256=?, uploaded_bytes=?, uploaded_chunks=?
+                              WHERE batch_token=?""",
+                           (sheet["sha256"], sheet["size"], chunk_count(sheet["size"]), batch_token))
+
+    @serialized
+    def confirm_mixed(self, mixed_token, user):
+        session = self._read_mixed(mixed_token, user)
+        if session["status"] == "imported" and session["batch_token"]:
+            return self.get(session["batch_token"], user)
+        if session["status"] != "parsed":
+            raise ApiError(409, "请先完成混合合集解析并确认预览")
+        staging = self._mixed_directory(mixed_token) / "staging"
+        manifest_path = staging / "manifest.json"
+        try:
+            preview = json.loads(manifest_path.read_bytes())
+        except (OSError, ValueError):
+            raise ApiError(409, "混合合集解析预览已缺失，请重新上传") from None
+        cases = preview.get("cases") or []
+        if not cases or len(cases) > MAX_BATCH_CASES:
+            raise ApiError(400, f"分组数量需在 1–{MAX_BATCH_CASES} 之间")
+        names, keys, total_files = {}, set(), 0
+        for case in cases:
+            key = str(case.get("folder_key") or "").strip()
+            name = str(case.get("folder_name") or "").strip()
+            files = case.get("files") or []
+            if (not key or key in keys or not name or len(name) > 255
+                    or any(ord(char) < 32 or ord(char) == 127 for char in name) or not files):
+                raise ApiError(400, "混合合集存在无效公司分组")
+            keys.add(key)
+            normalized_name = company_sheet.normalize_name(name)
+            if normalized_name in names:
+                raise ApiError(409, "存在同名公司分组，请先在预览中合并或改名：" + name)
+            names[normalized_name] = name
+            if len(files) > MAX_FILES:
+                raise ApiError(400, f"公司分组「{name}」超过每公司 {MAX_FILES} 份材料")
+            if sum(int(file.get("size") or 0) for file in files) > MAX_TOTAL:
+                raise ApiError(400, f"公司分组「{name}」总大小超过 {MAX_TOTAL // 1024**2} MiB 限制")
+            total_files += len(files)
+        if total_files > MAX_BATCH_FILES:
+            raise ApiError(400, f"每批最多 {MAX_BATCH_FILES:,} 份材料")
+        batch_token = session["batch_token"] or token()
+        if not session["batch_token"]:
+            with self.cases.db(write=True) as db:
+                db.execute("UPDATE upload_mixed_sessions SET batch_token=? WHERE token=?", (batch_token, mixed_token))
+        self._create_mixed_batch(session, preview, batch_token)
+        self._hydrate_mixed_batch(mixed_token, session, preview, batch_token)
+        with self.cases.db(write=True) as db:
+            db.execute("UPDATE upload_mixed_sessions SET status='imported', imported_at=? WHERE token=?",
+                       (iso_now(), mixed_token))
+        with contextlib.suppress(OSError):
+            self._discard_mixed(mixed_token)
+        return self.get(batch_token, user)
+
+    @serialized
+    def cancel_mixed(self, mixed_token, user):
+        session = self._read_mixed(mixed_token, user)
+        if session["status"] == "imported":
+            raise ApiError(409, "已导入批次的混合合集不能取消")
+        with self.cases.db(write=True) as db:
+            db.execute("UPDATE upload_mixed_sessions SET status='cancelled' WHERE token=?", (mixed_token,))
+        with contextlib.suppress(OSError):
+            self._discard_mixed(mixed_token)
+        return {"mixed": self.get_mixed(mixed_token, user)}
+
+    @serialized
+    def delete_mixed(self, mixed_token, user):
+        session = self._read_mixed(mixed_token, user)
+        with self.cases.db(write=True) as db:
+            db.execute("DELETE FROM upload_mixed_sessions WHERE token=?", (session["token"],))
+        with contextlib.suppress(OSError):
+            self._discard_mixed(session["token"])
+        return {"deleted": True}
+
     # ---- 分片接收 -------------------------------------------------------------
 
     def _file(self, batch_token, file_token):
@@ -1311,12 +1869,13 @@ class UploadBatchStore:
         source = batch.get("source") or "folder"
         is_container = source == "container"
         is_collection = source == "collection"
+        is_mixed = source == "mixed"
         has_sheet = self._sheet_row(batch["token"]) is not None
         sheet_entry = None
-        if has_sheet or not (is_container or is_collection):
+        if has_sheet or not (is_container or is_collection or is_mixed):
             sheet_rows = self._require_parsed_sheet(batch["token"])
             sheet_entry = self._match_sheet_row(sheet_rows, group["folder_name"])
-            if sheet_entry is None:
+            if sheet_entry is None and not is_mixed:
                 raise ApiError(409, "公司地址表中没有匹配「" + group["folder_name"] +
                                "」的行（按法人名或公司名对齐），请核对目录名与地址表后重试")
         sheet_images = []
@@ -1330,7 +1889,7 @@ class UploadBatchStore:
                 name = SHEET_IMAGE_LABELS[kind] + PurePosixPath(image["file"]).suffix.lower()
                 atomic_bytes(stage / name, data)
                 sheet_images.append((kind, name, image["sha256"]))
-        if is_container or is_collection:
+        if is_container or is_collection or is_mixed:
             present_kinds = {kind for kind, _, _ in sheet_images}
             for file in good:
                 suffix = PurePosixPath(file["original_name"]).suffix.lower()
@@ -1353,6 +1912,9 @@ class UploadBatchStore:
         elif is_collection:
             source_note = ("来源文件夹合集：" + batch.get("source_name", "") + "；"
                            if batch.get("source_name") else "来源文件夹合集；")
+        elif is_mixed:
+            source_note = ("来源混合合集：" + batch.get("source_name", "") + "；"
+                           if batch.get("source_name") else "来源混合合集；")
         else:
             source_note = ""
         note = "；".join(filter(None, [
@@ -1369,7 +1931,7 @@ class UploadBatchStore:
             if sha256(data).hexdigest() != file["sha256"]:
                 raise ApiError(409, "已接收材料摘要变化，请重新核对该公司文件")
             materials.append((file["original_name"], data))
-        if sheet_entry is not None:
+        if sheet_entry is not None and not is_mixed:
             number_hint = batch["number_base"] + sheet_entry["index"] + 1
         else:
             with self.cases.db() as db:

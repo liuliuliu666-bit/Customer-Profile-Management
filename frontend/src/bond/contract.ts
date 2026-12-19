@@ -1,4 +1,4 @@
-import type { BatchCaseResult, BatchContainer, BatchDetail, BatchFile, BatchManifest, BatchSheet, BatchSummary } from "./batch-types";
+import type { BatchCaseResult, BatchContainer, BatchDetail, BatchFile, BatchManifest, BatchMixed, BatchMixedEntry, BatchSheet, BatchSummary } from "./batch-types";
 import type { SortingBatch, SortingDelivery, SortingExportInput, SortingOriginal, SortingPlan, SortingSummary } from "./sorting-types";
 
 export interface BondUser {
@@ -1272,6 +1272,52 @@ export function createBondApi(fetcher: typeof fetch = fetch, onUnauthorized = ()
       request<{ container: BatchContainer }>(batches + "/containers/" + encodeURIComponent(token) + "/cancel", post(signal)),
     deleteUploadContainer: (token: string, signal?: AbortSignal) =>
       request<{ deleted: boolean }>(batches + "/containers/" + encodeURIComponent(token) + "/delete", post(signal)),
+    listUploadMixed: (signal?: AbortSignal, includeFinished = false) =>
+      request<{ items: BatchMixed[] }>(batches + "/mixed?active_only=" + !includeFinished, { signal }),
+    createUploadMixed: (body: { case_type: "own" | "client"; root_name: string;
+      note?: string; batch_name?: string; archive_name?: string;
+      entries: { relative_path: string; size: number }[] }, signal?: AbortSignal) =>
+      request<{ mixed: BatchMixed }>(batches + "/mixed", post(signal, body)),
+    getUploadMixed: (token: string, signal?: AbortSignal) =>
+      request<{ mixed: BatchMixed }>(batches + "/mixed/" + encodeURIComponent(token), { signal }),
+    getUploadMixedEntry: (token: string, entry: string, signal?: AbortSignal) =>
+      request<{ entry: BatchMixedEntry }>(batches + "/mixed/" + encodeURIComponent(token) + "/entries/" + encodeURIComponent(entry), { signal }),
+    putUploadMixedChunk: async (token: string, entry: string, index: number, blob: Blob, checksum: string,
+      signal?: AbortSignal) => {
+      const controller = new AbortController();
+      const abort = () => controller.abort(signal?.reason);
+      const timer = setTimeout(() => controller.abort("chunk_timeout"), 10_000);
+      signal?.addEventListener("abort", abort, { once: true });
+      if (signal?.aborted) abort();
+      try {
+        return await request<{ entry: BatchMixedEntry }>(
+          batches + "/mixed/" + encodeURIComponent(token) + "/entries/" + encodeURIComponent(entry) +
+            "/chunks/" + index, {
+            method: "PUT", body: blob, signal: controller.signal,
+            headers: { "Content-Type": "application/octet-stream", "X-Chunk-SHA256": checksum }
+          });
+      } catch (error) {
+        if (controller.signal.aborted && !signal?.aborted) {
+          throw new BondHttpError(408, "上传分片超时，正在重试");
+        }
+        throw error;
+      } finally {
+        clearTimeout(timer);
+        signal?.removeEventListener("abort", abort);
+      }
+    },
+    completeUploadMixed: (token: string, signal?: AbortSignal) =>
+      request<{ mixed: BatchMixed }>(batches + "/mixed/" + encodeURIComponent(token) + "/complete", post(signal)),
+    updateUploadMixedPreview: (token: string,
+      body: { cases: { folder_key: string; folder_name: string; file_tokens: string[] }[] }, signal?: AbortSignal) =>
+      request<{ mixed: BatchMixed }>(batches + "/mixed/" + encodeURIComponent(token) + "/preview",
+        { method: "PUT", signal, headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) }),
+    confirmUploadMixed: (token: string, signal?: AbortSignal) =>
+      request<{ batch: BatchDetail }>(batches + "/mixed/" + encodeURIComponent(token) + "/confirm", post(signal)),
+    cancelUploadMixed: (token: string, signal?: AbortSignal) =>
+      request<{ mixed: BatchMixed }>(batches + "/mixed/" + encodeURIComponent(token) + "/cancel", post(signal)),
+    deleteUploadMixed: (token: string, signal?: AbortSignal) =>
+      request<{ deleted: boolean }>(batches + "/mixed/" + encodeURIComponent(token) + "/delete", post(signal)),
     getUploadFile: (batch: string, file: string, signal?: AbortSignal) =>
       request<{ file: BatchFile }>(filePath(batch, file), { signal }),
     putUploadChunk: async (batch: string, file: string, index: number, blob: Blob, checksum: string,
