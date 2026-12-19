@@ -9,6 +9,9 @@
 - `.docx`：读取 `word/media`、`word/embeddings`；
 - `.pdf`：读取 PDF `EmbeddedFiles` 内嵌附件，或按页拆分为独立 PDF 材料。
 
+非压缩包的本地公司文件夹合集请使用同一页的「文件夹合集（无需地址表）」入口，契约见
+[`folder-collection-upload.md`](folder-collection-upload.md)；本文件只描述单文件容器协议。
+
 嵌套 ZIP 最多自动展开 1 层；7z/RAR、更深层嵌套压缩包、部分第三方 Office 专有嵌入对象仍不在支持范围；
 无法安全提取的对象会进入预览排除项，整包格式不支持或加密时拒绝解析。`xlsm` 和 `docx` 中的
 宏、ActiveX 组件不会被提取或执行。

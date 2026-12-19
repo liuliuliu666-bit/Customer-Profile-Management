@@ -62,6 +62,30 @@ test("intake grouping distinguishes independent companies from a chosen parent",
   assert.throws(() => intakeFolders(pickerMaterials([material("A/one.txt"), material("B/two.txt")]), "parent"), /一个总文件夹/);
 });
 
+test("folder collection finds company directories below month or parent folders without an address sheet", () => {
+  const selected = pickerMaterials([
+    material("外包公司自有/11.4/2026110401Bushstone Meridian Advisory LLC/Bushstone Meridian Advisory LLC——ein.pdf"),
+    material("外包公司自有/11.4/2026110401Bushstone Meridian Advisory LLC/补充/法人照片.jpg"),
+    material("外包公司自有/11.4/2026110402Vashell Crest Business Services LLC/查重.png"),
+    material("外包公司自有/11.4/直接散放.txt"),
+    material("外包公司自有/11.5/2026110501Acme LLC/注册章程.pdf")
+  ]);
+  const result = intakeFolders(selected, "collection");
+  assert.deepEqual(result.groups.map(group => [group.name, group.files.map(item => item.relativePath)]), [
+    ["2026110401Bushstone Meridian Advisory LLC",
+      ["Bushstone Meridian Advisory LLC——ein.pdf", "补充/法人照片.jpg"]],
+    ["2026110402Vashell Crest Business Services LLC", ["查重.png"]],
+    ["2026110501Acme LLC", ["注册章程.pdf"]]
+  ]);
+  assert.equal(result.groups[0].key, "外包公司自有/11.4/2026110401Bushstone Meridian Advisory LLC");
+  assert.match(result.excluded[0].reason, /未分配到公司/);
+
+  const monthRoot = intakeFolders(pickerMaterials([
+    material("11.4/2026110401Bushstone Meridian Advisory LLC/ein.pdf")
+  ]), "collection");
+  assert.equal(monthRoot.groups[0].key, "11.4/2026110401Bushstone Meridian Advisory LLC");
+});
+
 test("successive choices append complete groups while duplicate and colliding directories stay separate", async () => {
   const select = (...files) => intakeFolders(pickerMaterials(files), "companies").groups;
   const first = mergeIntakeFolders([], select(material("A/tax/ein.txt"))).groups;

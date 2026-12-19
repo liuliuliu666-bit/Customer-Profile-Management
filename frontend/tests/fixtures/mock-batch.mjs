@@ -32,7 +32,8 @@ function accounting(cases) {
 }
 
 function publicBatch({ owner, cases, ...batch }, includeCases = true, includeFiles = true) {
-  const summary = { ...batch, uploaded_bytes: sum(cases, item => sum(item.files, file => file.uploaded_bytes)) };
+  const summary = { ...batch, sheet: batch.sheet ?? null,
+    uploaded_bytes: sum(cases, item => sum(item.files, file => file.uploaded_bytes)) };
   if (!includeCases) return summary;
   const detailed = cases.map(({ files, ...item }) => {
     const received = files.filter(file => ["uploaded", "finalized"].includes(file.status)).length;
@@ -105,9 +106,10 @@ export function mockBatchRoute({ delay, now, createArchive, allowedExtensions, d
           .slice(0, limit).map(batch => publicBatch(batch, false)) });
       }
       if (request.method === "POST") {
-        const { note = "", batch_name = "", archive_name = "", case_type, cases } =
+        const { note = "", batch_name = "", archive_name = "", case_type, cases, source = "folder", source_name = "" } =
           JSON.parse((await read(request, 32 * 1024 * 1024))?.toString() || "null") ?? {};
         if (!["own", "client"].includes(case_type)) return send(400, "请选择档案类型：自有公司(own) 或 客户公司(client)");
+        if (!["folder", "collection"].includes(source)) return send(400, "批量上传来源无效");
         if (!Array.isArray(cases) || !cases.length || cases.length > limits.maxBatchCases) {
           return send(400, "每批最多 " + limits.maxBatchCases + " 个公司目录，请减少选择或拆成新批次。");
         }
@@ -137,7 +139,8 @@ export function mockBatchRoute({ delay, now, createArchive, allowedExtensions, d
         if (count > limits.maxBatchFiles || total > 50 * 1024 ** 3 || groups.some(group => group.files.some(file => file.size > 5 * 1024 ** 3))) {
           return send(400, "每批最多 20,000 份材料，请拆成新批次。");
         }
-        const batch = { token: token(), owner: user.id, case_type, note, batch_name, archive_name, cases: groups, status: "uploading",
+        const batch = { token: token(), owner: user.id, case_type, note, batch_name, archive_name,
+          source, source_name: String(source_name || ""), cases: groups, status: "uploading",
           total_cases: groups.length, total_files: count, total_bytes: total,
           created_at: new Date(now()).toISOString(), expires_at: new Date(now() + 72 * 3600000).toISOString() };
         batches.set(batch.token, batch);

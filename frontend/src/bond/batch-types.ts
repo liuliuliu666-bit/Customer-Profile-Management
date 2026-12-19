@@ -5,6 +5,9 @@ export interface BatchManifest {
   batch_name?: string;
   archive_name?: string;
   case_type: CaseType;
+  /** 文件夹合集无需地址表；普通文件夹入口仍由服务端强制校验 company_sheet。 */
+  source?: "folder" | "collection";
+  source_name?: string;
   company_sheet?: { name: string; size: number };
   cases: { folder_key: string; folder_name: string; files: {
     name: string; relative_path: string; size: number; mime: string;
@@ -69,7 +72,7 @@ export interface BatchSummary {
   archive_batch_id?: number | null;
   status: string;
   case_type: CaseType;
-  source?: "folder" | "container";
+  source?: "folder" | "collection" | "container";
   source_name?: string;
   note?: string;
   total_cases: number;

@@ -45,7 +45,19 @@ export function materialExclusion(file: File, sourcePath: string, relativePath: 
 
 export const folderIdentity = (name: string) => name.trim().normalize("NFC").toLowerCase();
 
-export type FolderSelectionMode = "companies" | "parent";
+// 与容器分组口径一致：日期序号前缀或明确公司法定后缀才视为公司目录，
+// 避免把「外包公司自有」「11.4」这类上级目录误当成公司。
+const companyDirectoryHint = /\b(?:LLC|L\.?L\.?C\.?|INC\.?|CORP(?:ORATION)?\.?|LTD\.?|LIMITED|LLP|PLLC)\b|^\d{10,}(?:\D|$)|有限责任公司|有限公司/i;
+
+export type FolderSelectionMode = "companies" | "parent" | "collection";
+
+function companyRootDepth(parts: string[]) {
+  // 第一段是用户选择的根目录，最后一段是文件名，只在中间目录查找公司层。
+  for (let index = 1; index < parts.length - 1; index += 1) {
+    if (companyDirectoryHint.test(parts[index])) return index + 1;
+  }
+  return 0;
+}
 
 /** Explicit grouping keeps nested materials inside the selected company root. */
 export function intakeFolders(selection: MaterialSelection, mode: FolderSelectionMode) {
@@ -56,11 +68,18 @@ export function intakeFolders(selection: MaterialSelection, mode: FolderSelectio
   const groups = new Map<string, DirectoryGroup>();
   const paths = new Map<string, Set<string>>();
   const excluded = [...selection.excluded];
-  const depth = mode === "parent" ? 2 : 1;
+  const markerDepths = mode === "collection"
+    ? entries.map(entry => companyRootDepth(entry.parts)).filter(Boolean)
+    : [];
+  const fallbackDepth = mode === "collection" && markerDepths.length ? Math.min(...markerDepths) : 2;
   for (const entry of entries) {
     const { file, path, parts } = entry;
+    const depth = mode === "companies" ? 1
+      : mode === "parent" ? 2 : companyRootDepth(parts) || fallbackDepth;
     if (parts.length <= depth) {
-      excluded.push({ path, reason: parts.length <= 1 ? "批量模式只接收目录中的材料" : "总文件夹直属材料未分配到公司" });
+      const reason = parts.length <= 1 ? "批量模式只接收目录中的材料"
+        : mode === "parent" ? "总文件夹直属材料未分配到公司" : "未位于公司子目录，未分配到公司";
+      excluded.push({ path, reason });
       continue;
     }
     const key = parts.slice(0, depth).join("/");

@@ -350,6 +350,13 @@ class UploadBatchStore:
             raise ApiError(400, "请选择档案类型：自有公司(own) 或 客户公司(client)")
         groups = body.get("cases")
         note = body.get("note") or ""
+        source = body.get("source") or "folder"
+        source_name = body.get("source_name") or ""
+        if source not in ("folder", "collection"):
+            raise ApiError(400, "批量上传来源无效")
+        if (not isinstance(source_name, str) or len(source_name) > 240
+                or any(ord(char) < 32 or ord(char) == 127 for char in source_name)):
+            raise ApiError(400, "文件夹合集名称需为 240 字以内")
         if not isinstance(note, str) or len(note) > 500:
             raise ApiError(400, "批次备注需为 500 字以内")
         batch_name = body.get("batch_name") or ""
@@ -395,13 +402,19 @@ class UploadBatchStore:
             prepared.append((group["folder_key"], group["folder_name"], files))
         if sum(len(files) for _, _, files in prepared) > MAX_BATCH_FILES:
             raise ApiError(400, f"每批最多 {MAX_BATCH_FILES:,} 份材料，请拆成新批次。")
-        # 「公司地址表」与材料目录是本页的两个必传入口：没有表格就没有公司顺序、
-        # 无法给档案编号排序，也没法在导出时带上每行的四张截图。
+        # 普通文件夹批次继续强制「公司地址表」；文件夹合集和单文件容器没有表单时
+        # 按目录顺序排号，并把公司目录内标准命名的截图登记为档案截图回执。
         sheet_info = body.get("company_sheet")
-        if (not isinstance(sheet_info, dict) or not isinstance(sheet_info.get("name"), str)
-                or not sheet_info["name"].strip() or type(sheet_info.get("size")) is not int
-                or not 0 < sheet_info["size"] <= MAX_SHEET_BYTES):
+        empty_sheet = sheet_info is None or (
+            isinstance(sheet_info, dict) and not str(sheet_info.get("name") or "").strip()
+            and sheet_info.get("size") == 0)
+        has_sheet = not (source == "collection" and empty_sheet)
+        if has_sheet and (not isinstance(sheet_info, dict) or not isinstance(sheet_info.get("name"), str)
+                          or not sheet_info["name"].strip() or type(sheet_info.get("size")) is not int
+                          or not 0 < sheet_info["size"] <= MAX_SHEET_BYTES):
             raise ApiError(400, "请上传「公司地址表」（xlsx 或 xlsm 任选其一）：材料目录与地址表都上传后才能进入分析")
+        if source == "collection" and not source_name.strip():
+            source_name = next((part for part in prepared[0][0].replace("\\", "/").split("/") if part), "")[:240]
         batch_token = token()
         with self.cases.db(write=True) as db:
             archive_batch_id = case_batches.create(
@@ -414,14 +427,15 @@ class UploadBatchStore:
                 "SELECT case_no FROM cases WHERE case_no >= ? AND case_no < ?",
                 (day + "00", day + ":")) if re.fullmatch(r"[0-9]{2,4}", row["case_no"][8:])]
             base = max(used, default=0)
-            db.execute("""INSERT INTO upload_batches(token,owner_id,case_type,note,status,created_at,expires_at,
-                                                     number_base,archive_batch_id)
-                           VALUES (?,?,?,?, 'uploading', ?, ?, ?, ?)""",
-                       (batch_token, user["id"], case_type, note, iso_now(), time.time() + BATCH_TTL,
-                        base, archive_batch_id))
-            db.execute("""INSERT INTO upload_sheets(token,batch_token,original_name,size,status)
-                           VALUES (?,?,?,?,'uploading')""",
-                       (token(), batch_token, sheet_info["name"].strip(), sheet_info["size"]))
+            db.execute("""INSERT INTO upload_batches(token,owner_id,case_type,note,status,source,source_name,
+                                                     created_at,expires_at,number_base,archive_batch_id)
+                           VALUES (?,?,?,?, 'uploading', ?, ?, ?, ?, ?, ?)""",
+                       (batch_token, user["id"], case_type, note, source, source_name.strip(),
+                        iso_now(), time.time() + BATCH_TTL, base, archive_batch_id))
+            if has_sheet:
+                db.execute("""INSERT INTO upload_sheets(token,batch_token,original_name,size,status)
+                               VALUES (?,?,?,?,'uploading')""",
+                           (token(), batch_token, sheet_info["name"].strip(), sheet_info["size"]))
             for folder_key, folder_name, files in prepared:
                 group_token = token()
                 db.execute("""INSERT INTO upload_groups(token,batch_token,folder_key,folder_name,status)
@@ -1292,12 +1306,14 @@ class UploadBatchStore:
         good = [file for file in files if file["status"] == "uploaded"]
         if not good:
             raise ApiError(409, "该公司没有可入库的材料（全部为空或已跳过），请补充后重试")
-        # 普通文件夹批次必须上传公司地址表；ZIP 容器可没有地址表，此时按公司
-        # 目录顺序排号，并把公司目录内的查重/地址查验/街景截图补作档案截图。
-        is_container = batch.get("source") == "container"
+        # 普通文件夹批次必须上传公司地址表；单文件容器和文件夹合集可没有地址表，
+        # 此时按公司目录顺序排号，并把公司目录内标准命名的截图补作档案截图。
+        source = batch.get("source") or "folder"
+        is_container = source == "container"
+        is_collection = source == "collection"
         has_sheet = self._sheet_row(batch["token"]) is not None
         sheet_entry = None
-        if not is_container or has_sheet:
+        if has_sheet or not (is_container or is_collection):
             sheet_rows = self._require_parsed_sheet(batch["token"])
             sheet_entry = self._match_sheet_row(sheet_rows, group["folder_name"])
             if sheet_entry is None:
@@ -1314,7 +1330,7 @@ class UploadBatchStore:
                 name = SHEET_IMAGE_LABELS[kind] + PurePosixPath(image["file"]).suffix.lower()
                 atomic_bytes(stage / name, data)
                 sheet_images.append((kind, name, image["sha256"]))
-        if is_container:
+        if is_container or is_collection:
             present_kinds = {kind for kind, _, _ in sheet_images}
             for file in good:
                 suffix = PurePosixPath(file["original_name"]).suffix.lower()
@@ -1332,7 +1348,13 @@ class UploadBatchStore:
                 present_kinds.add(kind)
         # 列自适应解析的告警（列漂移回退、缺图等）写进档案备注，提醒人工核对截图。
         sheet_warnings = "；".join((sheet_entry or {}).get("warnings") or [])
-        source_note = ("来源容器：" + batch.get("source_name", "") + "；" if is_container and batch.get("source_name") else "")
+        if is_container:
+            source_note = "来源容器：" + batch.get("source_name", "") + "；" if batch.get("source_name") else ""
+        elif is_collection:
+            source_note = ("来源文件夹合集：" + batch.get("source_name", "") + "；"
+                           if batch.get("source_name") else "来源文件夹合集；")
+        else:
+            source_note = ""
         note = "；".join(filter(None, [
             batch["note"], source_note + "来源文件夹：" + group["folder_name"],
             issues and "资料问题：" + "、".join(f"{item['name']}（{item['reason']}）" for item in issues),

@@ -71,14 +71,18 @@ export function checkNewBatchSize(groups: DirectoryGroup[]) {
 }
 
 export function batchManifest(note: string, groups: DirectoryGroup[], caseType: BatchManifest["case_type"],
-  sheet?: { name: string; size: number }, batchName = "", archiveName = ""): BatchManifest {
+  sheet?: { name: string; size: number }, batchName = "", archiveName = "",
+  source: BatchManifest["source"] = "folder", sourceName = ""): BatchManifest {
   const cleanBatchName = batchName.trim();
   const cleanArchiveName = archiveName.trim();
+  const cleanSourceName = sourceName.trim();
+  const collection = source === "collection";
   return {
     note: note.trim(), case_type: caseType,
     ...(cleanBatchName ? { batch_name: cleanBatchName } : {}),
     ...(cleanArchiveName ? { archive_name: cleanArchiveName } : {}),
-    company_sheet: sheet ?? { name: "", size: 0 },
+    ...(collection ? { source: "collection", ...(cleanSourceName ? { source_name: cleanSourceName } : {}) } : {}),
+    ...(collection ? {} : { company_sheet: sheet ?? { name: "", size: 0 } }),
     cases: checkNewBatchSize(groups).map(group => ({
       folder_key: group.key.trim(), folder_name: group.name.trim(),
       files: group.files.map(({ file, relativePath }) => ({

@@ -163,6 +163,60 @@ class UploadBatchTest(TestCase):
             self.store.finalize(batch["token"], batch["cases"][0]["token"], self.user)
         self.assertIn("公司地址表", str(blocked.exception))
 
+    def test_folder_collection_without_sheet_orders_cases_and_archives_folder_screenshots(self):
+        first_key = "11.4/2026110401Bushstone Meridian Advisory LLC"
+        second_key = "11.4/2026110402Vashell Crest Business Services LLC"
+        first_images = {
+            "Bushstone Meridian Advisory LLC——查重.png": TINY_PNG + b"1",
+            "Bushstone Meridian Advisory LLC——地址查验.png": TINY_PNG + b"2",
+            "Bushstone Meridian Advisory LLC——街景.png": TINY_PNG + b"3",
+        }
+        first_pdf = b"Company legal name: BUSHSTONE LLC\n"
+        second_pdf = b"Company legal name: VASHELL LLC\n"
+        body = {
+            "note": "合集回归", "case_type": "client", "source": "collection",
+            "cases": [
+                {"folder_key": first_key, "folder_name": first_key.split("/", 1)[1], "files": [
+                    *[{"name": name, "relative_path": name, "size": len(data), "mime": "image/png"}
+                      for name, data in first_images.items()],
+                    {"name": "Bushstone——ein.pdf", "relative_path": "Bushstone——ein.pdf",
+                     "size": len(first_pdf), "mime": "application/pdf"},
+                ]},
+                {"folder_key": second_key, "folder_name": second_key.split("/", 1)[1], "files": [
+                    {"name": "Vashell——ein.pdf", "relative_path": "Vashell——ein.pdf",
+                     "size": len(second_pdf), "mime": "application/pdf"},
+                ]},
+            ],
+        }
+        batch = self.store.create(self.user, body)
+        self.assertEqual(batch["source"], "collection")
+        self.assertEqual(batch["source_name"], "11.4")
+        self.assertIsNone(batch["sheet"])
+        self.assertEqual(batch["total_cases"], 2)
+
+        first_group, second_group = batch["cases"]
+        payloads = {**first_images, "Bushstone——ein.pdf": first_pdf,
+                    "Vashell——ein.pdf": second_pdf}
+        for group in (first_group, second_group):
+            for file in group["files"]:
+                data = payloads[file["original_name"]]
+                self.store.put_chunk(batch["token"], file["token"], 0, data,
+                                     sha256(data).hexdigest(), self.user)
+                self.store.complete(batch["token"], file["token"], self.user)
+        first = self.store.finalize(batch["token"], first_group["token"], self.user)
+        second = self.store.finalize(batch["token"], second_group["token"], self.user)
+        self.assertNotEqual(first["case_no"], second["case_no"])
+        self.assertEqual(self.store.get(batch["token"], self.user)["status"], "completed")
+        detail = self.cases.detail(first["case_no"], self.user)
+        self.assertEqual(detail["case"]["doc_count"], 4)
+        self.assertEqual({item["kind"] for item in detail["sheet_images"]},
+                         {"duplicate_check", "smarty", "street_view"})
+        self.assertIn("来源文件夹合集：11.4", detail["case"]["note"])
+
+        with self.assertRaises(ApiError) as blocked:
+            self.store.create(self.user, {**body, "source": "folder"})
+        self.assertIn("公司地址表", str(blocked.exception))
+
     def test_delete_batch_rejects_active_upload_task(self):
         batch = self.create()
         archive_batch_id = batch["archive_batch_id"]

@@ -233,10 +233,10 @@ function useContainerSelection(selection: MaterialSelection) {
   selectContainer(selection.entries[0]?.file);
 }
 
-function switchUploadMode(mode: "folder" | "container") {
+function switchUploadMode(mode: "folder" | "collection" | "container") {
   dropError.value = "";
   parentSelection.value = undefined;
-  selectionMode.value = "companies";
+  selectionMode.value = mode === "collection" ? "collection" : "companies";
   setUploadMode(mode);
 }
 
@@ -258,7 +258,7 @@ function previewParent(selection: MaterialSelection) {
   if (working.value || remote.value) return;
   dropError.value = "";
   try {
-    const candidate = intakeFolders(selection, "parent");
+    const candidate = intakeFolders(selection, selectionMode.value === "collection" ? "collection" : "parent");
     if (!candidate.groups.some(group => group.files.length)) {
       dropError.value = "没有找到含可上传材料的公司子目录，请选择包含公司文件夹的上级目录。";
       return;
@@ -282,7 +282,7 @@ function addCheckedFolders(groups: DirectoryGroup[]) {
 
 function useSelection(selection: MaterialSelection) {
   dropError.value = "";
-  if (!remote.value && selectionMode.value === "parent") previewParent(selection);
+  if (!remote.value && selectionMode.value !== "companies") previewParent(selection);
   else void selectMaterials(selection, selectionMode.value);
 }
 
@@ -352,7 +352,12 @@ onBeforeUnmount(() => {
   removeEventListener("pointerup", updateJumpState);
 });
 watch(() => remote.value?.token, token => {
-  if (token) selectionMode.value = remote.value?.cases.some(group => group.folder_key.includes("/")) ? "parent" : "companies";
+  if (token) selectionMode.value = remote.value?.source === "collection" ? "collection"
+    : remote.value?.cases.some(group => group.folder_key.includes("/")) ? "parent" : "companies";
+}, { immediate: true });
+watch(uploadMode, mode => {
+  if (mode === "collection") selectionMode.value = "collection";
+  else if (selectionMode.value === "collection") selectionMode.value = "companies";
 }, { immediate: true });
 </script>
 
@@ -400,6 +405,7 @@ watch(() => remote.value?.token, token => {
       <fieldset v-if="!remote" class="bond-folder-mode" :disabled="working || reading">
         <legend>上传方式</legend>
         <label><input type="radio" name="batch-source" value="folder" :checked="uploadMode === 'folder'" :disabled="working || reading" @change="switchUploadMode('folder')" /> 文件夹 + 公司地址表</label>
+        <label><input type="radio" name="batch-source" value="collection" :checked="uploadMode === 'collection'" :disabled="working || reading" @change="switchUploadMode('collection')" /> 文件夹合集（无需地址表）</label>
         <label><input type="radio" name="batch-source" value="container" :checked="uploadMode === 'container'" :disabled="working || reading" @change="switchUploadMode('container')" /> 单个容器文件</label>
       </fieldset>
       <template v-if="(!remote || active) && uploadMode === 'folder'">
@@ -437,6 +443,19 @@ watch(() => remote.value?.token, token => {
           <el-button v-if="active" link type="primary" :disabled="working || reading" @click="selectFiles(syntheticBatchFiles(true))">选择修改过的合成批次</el-button>
         </div>
       </template>
+      <template v-else-if="(!remote || active) && uploadMode === 'collection'">
+        <div>
+          <MaterialDropArea :disabled="working || reading"
+            :label="remote ? '重新选择原公司文件夹合集，或点击选择' : '拖入公司文件夹合集，或点击选择'"
+            picker-label="选择公司文件夹合集根目录"
+            hint="选择直接包含公司子目录的上级文件夹，例如 11.4，也可选择包含 11.4、11.5 等月份目录的总文件夹；系统按日期序号或公司后缀识别公司目录，无需公司地址表。"
+            @pick="parentPicker?.click()" @selected="useSelection" @error="dropError = $event" @reading="reading = $event">
+            <input ref="parentPicker" type="file" name="batch-collection-folder" webkitdirectory hidden
+              :disabled="working || reading" @change="choose" />
+          </MaterialDropArea>
+          <p class="subtle">每家公司对应一个档案；公司目录内的子目录和标准文件名会原样保留，查重、地址查验、街景等截图继续随档归档。</p>
+        </div>
+      </template>
       <template v-else-if="!remote && uploadMode === 'container'">
         <div>
           <MaterialDropArea :disabled="working || reading" label="拖入 ZIP / Excel / Word / PDF 容器，或点击选择"
@@ -462,7 +481,7 @@ watch(() => remote.value?.token, token => {
           </label>
         </div>
       </template>
-      <label v-if="(!remote && uploadMode === 'folder') || (remote && active)" class="bond-batch-original">
+      <label v-if="(!remote && uploadMode !== 'container') || (remote && active)" class="bond-batch-original">
         <input v-model="preserveOriginal" type="checkbox" :disabled="localRecognition || working || !!remote || !!directory.length" /> 原样上传图片
       </label>
       <ul v-if="selectionWarnings.length" class="bond-selection-warnings" aria-label="目录选择提示">
@@ -482,7 +501,7 @@ watch(() => remote.value?.token, token => {
       </ul>
     </div>
 
-    <template v-if="!remote && uploadMode === 'folder'">
+    <template v-if="!remote && uploadMode !== 'container'">
       <section v-for="group in folders" :key="group.key" class="archive-card case-panel bond-batch-group">
         <div class="case-panel-title">
           <div><h2>{{ group.name }}</h2><span class="subtle">{{ group.files.length }} 份 · {{ sizeLabel(group.files.reduce((sum, item) => sum + item.file.size, 0)) }}</span></div>
@@ -623,13 +642,14 @@ watch(() => remote.value?.token, token => {
         <p>所选目录多出 {{ extraFolders.length }} 个档案目录。{{ extraFolders.slice(0, 4).join("、") }}</p>
         <el-button :disabled="working" @click="confirmOriginalFolders">确认仅续传原批次目录</el-button>
       </div>
-      <div v-if="!remote && uploadMode === 'folder' && selected.files" class="bond-batch-summary">
+      <div v-if="!remote && uploadMode !== 'container' && selected.files" class="bond-batch-summary">
         拟创建 {{ folders.length }} 个档案 · {{ selected.files }} 份材料 · {{ sizeLabel(selected.bytes) }}
         <span>已选 {{ folders.length }} / {{ maxBatchCases }}</span>
       </div>
       <div v-if="remote" class="bond-batch-summary" aria-label="批次进度">
         <strong>{{ batchLabels[remote.status] || remote.status }}</strong>
         <span v-if="remote.source === 'container'">容器文件：{{ remote.source_name || "已导入" }} · </span>
+        <span v-else-if="remote.source === 'collection'">文件夹合集：{{ remote.source_name || "已导入" }} · </span>
         <span>已创建 {{ created }} / {{ remote.total_cases }} 个档案 · 已接收 {{ sizeLabel(received) }} / {{ sizeLabel(remote.total_bytes) }}</span>
       </div>
       <div v-if="remote?.accounting" class="bond-batch-summary" aria-label="批次对账">
@@ -652,11 +672,17 @@ watch(() => remote.value?.token, token => {
             ? "还差一步：请先在上方「公司类型」下拉框选择类型，才能创建批次。"
             : "还差一份材料：请在上方「公司地址表」窗口选择地址表文件（xlsx 或 xlsm 任选其一），材料目录与地址表都传齐后才能创建批次。" }}
         </p>
+        <p v-if="!remote && uploadMode === 'collection' && !caseType" class="subtle" role="note" style="margin-right: auto;">
+          还差一步：请先在上方「公司类型」下拉框选择类型，再选择或确认文件夹合集。
+        </p>
+        <p v-if="!remote && uploadMode === 'collection' && caseType && !directory.length" class="subtle" role="note" style="margin-right: auto;">
+          请选择直接包含公司子目录的上级文件夹，例如 11.4。
+        </p>
         <p v-if="!remote && uploadMode === 'container' && !caseType" class="subtle" role="note" style="margin-right: auto;">
           还差一步：请先在上方「公司类型」下拉框选择类型，再上传或确认容器文件。
         </p>
         <el-button v-if="!remote && uploadMode === 'container' && (containerFile || container)" :disabled="working || reading" @click="discardContainer">清空容器</el-button>
-        <el-button v-if="!remote && uploadMode === 'folder' && directory.length" :disabled="working || reading" @click="reset">清空选择</el-button>
+        <el-button v-if="!remote && uploadMode !== 'container' && directory.length" :disabled="working || reading" @click="reset">清空选择</el-button>
         <el-button v-if="processingFiles" @click="cancelPreparation">取消准备或校验</el-button>
         <el-button v-if="phase === 'uploading'" @click="pause">暂停上传</el-button>
         <el-button v-if="active && !working" type="danger" plain @click="cancelConfirm = true">取消批次</el-button>
@@ -664,7 +690,9 @@ watch(() => remote.value?.token, token => {
         <el-button v-if="remote && active" type="primary" :disabled="!ready || reading" @click="run()">
           {{ remote.source === "container" ? "继续建档并识别" : "继续断点上传" }}
         </el-button>
-        <el-button v-if="!remote && uploadMode === 'folder'" type="primary" :disabled="!ready || reading" @click="run()">创建批次并上传</el-button>
+        <el-button v-if="!remote && uploadMode !== 'container'" type="primary" :disabled="!ready || reading" @click="run()">
+          {{ uploadMode === "collection" ? "创建合集批次并上传" : "创建批次并上传" }}
+        </el-button>
         <el-button v-if="!remote && uploadMode === 'container' && !containerPreview" type="primary" :disabled="!ready || reading" @click="runContainer()">
           {{ container?.status === "problem" ? "重新解析容器" : "上传并解析容器" }}
         </el-button>

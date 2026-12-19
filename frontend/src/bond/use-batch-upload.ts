@@ -41,7 +41,7 @@ function createBatchUpload() {
   const selectionExclusions = ref<MaterialSelection["excluded"]>([]);
   const processing = ref<{ name: string; doneFiles: number; doneBytes: number; totalFiles: number; totalBytes: number }>();
   const sheetFile = ref<File>();
-  const uploadMode = ref<"folder" | "container">("folder");
+  const uploadMode = ref<"folder" | "collection" | "container">("folder");
   const container = ref<BatchContainer>();
   const containerFile = ref<File>();
   const pdfMode = ref<"auto" | "attachments" | "pages">("auto");
@@ -56,16 +56,28 @@ function createBatchUpload() {
     sum + (group.files?.reduce((bytes, file) => bytes + file.uploaded_bytes, 0) ?? group.uploaded_bytes), 0) ?? 0);
   const created = computed(() => remote.value?.cases.filter(group => group.status === "queued" && group.case_no).length ?? 0);
   const containerPreview = computed(() => container.value?.preview);
-  // 文件夹批次仍要求材料目录与公司地址表齐全；单文件容器可自带公司目录和可选地址表，
-  // 确认导入后由服务端先排好分组，再复用同一套逐案建档协议。
-  const sheetReady = computed(() => remote.value?.source === "container"
+  // 地址表只在普通「文件夹 + 地址表」入口强制；文件夹合集和单文件容器可自带分组，
+  // 确认导入后由服务端按目录顺序排号，再复用同一套逐案建档协议。
+  const collectionWithoutSheet = computed(() => remote.value?.source === "collection"
+    || (!remote.value && uploadMode.value === "collection"));
+  const sheetReady = computed(() => remote.value?.source === "container" || collectionWithoutSheet.value
     || remote.value?.sheet?.status === "parsed" || Boolean(sheetFile.value));
-  const sheetParsed = computed(() => remote.value?.source === "container"
+  const sheetParsed = computed(() => remote.value?.source === "container" || collectionWithoutSheet.value
     || remote.value?.sheet?.status === "parsed");
+  const collectionSource = computed(() => {
+    if (uploadMode.value !== "collection") return "";
+    const roots = [...new Set(folders.value.map(group => pathParts(group.key)[0]).filter(Boolean))];
+    if (!roots.length) return "";
+    return (roots.length === 1 ? roots[0] : `${roots[0]} 等 ${roots.length} 个文件夹`).slice(0, 240);
+  });
   const ready = computed(() => {
     if (working.value) return false;
-    if (remote.value) return active.value && (remote.value.source === "container" || validated.value) && sheetReady.value;
+    // 容器确认时成员已由服务端接管；文件夹合集仍保存于本地，续传前必须重选并核对摘要。
+    if (remote.value) return active.value
+      && (remote.value.source === "container" || validated.value)
+      && sheetReady.value;
     if (uploadMode.value === "container") return Boolean(caseType.value && containerFile.value);
+    if (uploadMode.value === "collection") return Boolean(caseType.value && folders.value.length);
     return Boolean(caseType.value && folders.value.length && sheetReady.value);
   });
   let matched: MatchedFiles = new Map();
@@ -112,13 +124,13 @@ function createBatchUpload() {
     pdfMode.value = "auto";
   }
 
-  function setUploadMode(mode: "folder" | "container") {
+  function setUploadMode(mode: "folder" | "collection" | "container") {
     if (disposed || working.value || remote.value || mode === uploadMode.value) return;
     uploadMode.value = mode;
     error.value = "";
     notice.value = "";
-    if (mode === "container") forgetFiles();
-    else clearContainer();
+    forgetFiles();
+    if (mode !== "container") clearContainer();
   }
 
   /** 选择单文件容器：浏览器只做后缀和大小检查，解析、宏隔离与分组在服务端完成。 */
@@ -255,6 +267,9 @@ function createBatchUpload() {
         validated.value = true;
         clearContainer();
         if (isActive(batch)) notice.value = "容器材料已导入，点击继续创建档案并排队识别。";
+      } else if (batch.source === "collection") {
+        uploadMode.value = "collection";
+        if (isActive(batch)) notice.value = "请重新选择原上级目录，核对后可继续上传。";
       } else {
         uploadMode.value = "folder";
         if (isActive(batch)) notice.value = "请重新选择原目录，核对后可继续上传。";
@@ -417,7 +432,7 @@ function createBatchUpload() {
   async function uploadSheet(token: string, operation: AbortController) {
     const sheet = remote.value?.sheet;
     if (!sheet) {
-      if (remote.value?.source === "container") return;
+      if (remote.value?.source === "container" || remote.value?.source === "collection") return;
       throw new Error("请先选择「公司地址表」（xlsx 或 xlsm 任选其一），两份材料齐全后才能开始分析");
     }
     if (sheet.status === "parsed") return;
@@ -618,9 +633,14 @@ function createBatchUpload() {
         }
       }
       if (!remote.value && caseType.value) {
-        if (!sheetFile.value) throw new Error("请先选择「公司地址表」（xlsx 或 xlsm 任选其一）：材料目录与地址表都上传后才能进入分析");
+        if (uploadMode.value === "folder" && !sheetFile.value) {
+          throw new Error("请先选择「公司地址表」（xlsx 或 xlsm 任选其一）：材料目录与地址表都上传后才能进入分析");
+        }
+        const collection = uploadMode.value === "collection";
         const manifest = batchManifest(note.value, folders.value, caseType.value,
-          { name: sheetFile.value.name, size: sheetFile.value.size }, batchName.value, archiveName.value);
+          collection || !sheetFile.value ? undefined : { name: sheetFile.value.name, size: sheetFile.value.size },
+          batchName.value, archiveName.value, collection ? "collection" : "folder",
+          collection ? collectionSource.value : "");
         const { batch } = await api.createUploadBatch(manifest, signal).catch(failure => {
           if (!(failure instanceof BondHttpError) || failure.status !== 422) throw failure;
           throw new Error(describeManifestErrors(failure.detail, manifest) || failure.message);

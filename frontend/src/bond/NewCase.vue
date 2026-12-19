@@ -39,7 +39,7 @@ function created(result: CaseUploadResult) {
       </div>
       <aside class="bond-intake-aside" aria-label="上传帮助">
         <section class="archive-card case-panel">
-          <h2>{{ mode === "single" ? "建议上传" : "整理公司目录与单文件容器" }}</h2>
+          <h2>{{ mode === "single" ? "建议上传" : "整理公司目录、文件夹合集与单文件容器" }}</h2>
           <ol v-if="mode === 'single'">
             <li>公司注册文件（Articles / Certificate）</li>
             <li>EIN 税号信（CP575 / CP575G）</li>
@@ -48,14 +48,15 @@ function created(result: CaseUploadResult) {
           </ol>
           <ol v-else>
             <li>每家公司使用一个文件夹，保留内部子目录。</li>
-            <li>可同时拖入多个公司目录，也可逐个添加。</li>
+            <li>没有地址表时使用「文件夹合集（无需地址表）」，选择直接包含公司子目录的上级文件夹，例如 11.4。</li>
+            <li>可同时拖入多个公司目录，也可逐个添加；有公司地址表时继续使用「文件夹 + 公司地址表」。</li>
             <li>如果只有单个文件，使用「单个容器文件」；支持 ZIP 公司目录、XLSX/XLSM 与 DOCX 内嵌附件、PDF EmbeddedFiles 或按页拆分。</li>
           </ol>
         </section>
         <section class="archive-card case-panel">
           <h2>{{ mode === "single" ? "识别与校验" : "上传和续传" }}</h2>
           <p class="subtle">{{ mode === "single" ? "提交后在档案详情核对字段和来源。缺件或有冲突的材料可转人工复核。"
-            : "文件夹批次在后台切换页面可继续上传，刷新后重新选择原目录可续传；ZIP/Office/PDF 容器先给出解析预览，可调整公司分组，确认后才建档和识别。" }}</p>
+            : "文件夹批次和文件夹合集在后台切换页面可继续上传，刷新后重新选择原目录可续传；ZIP/Office/PDF 容器先给出解析预览，可调整公司分组，确认后才建档和识别。" }}</p>
         </section>
       </aside>
     </div>

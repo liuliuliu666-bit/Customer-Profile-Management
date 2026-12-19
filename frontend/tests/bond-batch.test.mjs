@@ -65,6 +65,48 @@ test("batch protocol checks hashes, resumes from missing chunks and preserves fi
   }
 });
 
+test("folder collection API accepts a no-sheet parent collection and preserves source metadata", async () => {
+  const server = createMockBackend({ batchDelay: 0 });
+  server.listen(0, "127.0.0.1");
+  await once(server, "listening");
+  const base = "http://127.0.0.1:" + server.address().port;
+  try {
+    const login = await fetch(base + "/api/auth/login", { method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ username: admin.username, password }) });
+    const cookie = login.headers.get("set-cookie").split(";", 1)[0];
+    const owner = createBondApi((path, options) => {
+      const headers = new Headers(options.headers);
+      headers.set("Cookie", cookie);
+      return fetch(base + path, { ...options, headers });
+    });
+    const firstFile = new File([bytes], "Bushstone——ein.pdf", { type: "application/pdf" });
+    const secondFile = new File([bytes], "Vashell——查重.png", { type: "image/png" });
+    const manifest = batchManifest("合集回归", [
+      { key: "11.4/2026110401Bushstone Meridian Advisory LLC",
+        name: "2026110401Bushstone Meridian Advisory LLC",
+        files: [{ file: firstFile, relativePath: firstFile.name }], rejected: [] },
+      { key: "11.4/2026110402Vashell Crest Business Services LLC",
+        name: "2026110402Vashell Crest Business Services LLC",
+        files: [{ file: secondFile, relativePath: secondFile.name }], rejected: [] }
+    ], "own", undefined, "", "", "collection", "11.4");
+    const { batch } = await owner.createUploadBatch(manifest);
+    assert.equal(batch.source, "collection");
+    assert.equal(batch.source_name, "11.4");
+    assert.equal(batch.sheet, null);
+    assert.equal(batch.total_cases, 2);
+    for (const group of batch.cases) {
+      const uploaded = await uploadBatchFile(owner, batch.token, group.files[0],
+        new File([bytes], group.files[0].original_name));
+      assert.equal(uploaded.status, "uploaded");
+      const receipt = await owner.finalizeUploadCase(batch.token, group.token);
+      assert.equal(receipt.status, "queued");
+    }
+    assert.equal((await owner.getUploadBatch(batch.token)).batch.status, "completed");
+  } finally {
+    await new Promise(resolve => { server.close(resolve); server.closeAllConnections(); });
+  }
+});
+
 test("directory grouping follows the old first-level rule and shows exclusions, zero-byte files and nested paths", () => {
   const direct = new File(["synthetic"], "root.txt");
   Object.defineProperty(direct, "webkitRelativePath", { value: "BOND 合成批次/root.txt" });
@@ -80,6 +122,10 @@ test("directory grouping follows the old first-level rule and shows exclusions, 
   const named = batchManifest(" test ", groups, "own", undefined, " 自定义日期批次 ", " 自定义大档案 ");
   assert.equal(named.batch_name, "自定义日期批次");
   assert.equal(named.archive_name, "自定义大档案");
+  const collection = batchManifest(" test ", [groups[1]], "own", undefined, "", "", "collection", " 11.4 ");
+  assert.equal(collection.source, "collection");
+  assert.equal(collection.source_name, "11.4");
+  assert.equal("company_sheet" in collection, false);
 });
 
 test("Office material is included while unsupported formats stay out of the manifest", () => {
