@@ -49,7 +49,7 @@ function created(result: CaseUploadResult) {
           <ol v-else>
             <li>每家公司使用一个文件夹，保留内部子目录。</li>
             <li>可同时拖入多个公司目录，也可逐个添加。</li>
-            <li>如果只有单个文件，使用「单个容器文件」；支持 ZIP 公司目录、XLSX/XLSM 与 DOCX 内嵌附件、PDF EmbeddedFiles。</li>
+            <li>如果只有单个文件，使用「单个容器文件」；支持 ZIP 公司目录、XLSX/XLSM 与 DOCX 内嵌附件、PDF EmbeddedFiles 或按页拆分。</li>
           </ol>
         </section>
         <section class="archive-card case-panel">

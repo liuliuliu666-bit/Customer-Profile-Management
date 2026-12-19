@@ -80,6 +80,7 @@ export function mockBatchRoute({ delay, now, createArchive, allowedExtensions, d
     const count = Math.max(1, Math.ceil(container.size / chunkSize));
     const value = { token: container.token, status: container.status, case_type: container.case_type,
       note: container.note, batch_name: container.batch_name, archive_name: container.archive_name,
+      pdf_mode: container.pdf_mode || "auto",
       original_name: container.original_name, size: container.size, error: container.error ?? null,
       sha256: container.sha256 ?? null, uploaded_bytes: container.uploaded_bytes, uploaded_chunks: container.uploaded_chunks,
       created_at: container.created_at, expires_at: container.expires_at, chunk_size: chunkSize, chunk_count: count,
@@ -155,12 +156,14 @@ export function mockBatchRoute({ delay, now, createArchive, allowedExtensions, d
         if (request.method === "POST") {
           const body = JSON.parse((await read(request, 64 * 1024))?.toString() || "null") ?? {};
           if (!["own", "client"].includes(body.case_type)) return send(400, "请选择档案类型：自有公司(own) 或 客户公司(client)");
+          if (body.pdf_mode && !["auto", "attachments", "pages"].includes(body.pdf_mode)) return send(400, "PDF 处理方式无效");
           if (typeof body.name !== "string" || !/\.(zip|xlsx|xlsm|docx|pdf)$/i.test(body.name)
               || !Number.isSafeInteger(body.size) || body.size < 1) {
             return send(400, "请选择一个 ZIP、XLSX/XLSM、DOCX 或 PDF 容器文件");
           }
           const item = { token: token(), owner: user.id, status: "uploading", case_type: body.case_type,
             note: String(body.note || ""), batch_name: String(body.batch_name || ""), archive_name: String(body.archive_name || ""),
+            pdf_mode: body.pdf_mode || "auto",
             original_name: body.name, size: body.size, chunks: new Map(), uploaded_bytes: 0, uploaded_chunks: 0,
             created_at: new Date(now()).toISOString(), expires_at: new Date(now() + 72 * 3600000).toISOString(), previewToken: token() };
           containers.set(item.token, item);

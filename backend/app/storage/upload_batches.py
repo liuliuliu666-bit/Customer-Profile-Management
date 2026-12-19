@@ -113,6 +113,7 @@ class UploadBatchStore:
                 token TEXT PRIMARY KEY, owner_id INTEGER NOT NULL REFERENCES accounts(id),
                 case_type TEXT NOT NULL, note TEXT NOT NULL DEFAULT '',
                 batch_name TEXT NOT NULL DEFAULT '', archive_name TEXT NOT NULL DEFAULT '',
+                pdf_mode TEXT NOT NULL DEFAULT 'auto',
                 original_name TEXT NOT NULL, size INTEGER NOT NULL, status TEXT NOT NULL,
                 error TEXT, sha256 TEXT,
                 uploaded_bytes INTEGER NOT NULL DEFAULT 0, uploaded_chunks INTEGER NOT NULL DEFAULT 0,
@@ -130,6 +131,9 @@ class UploadBatchStore:
                 db.execute("ALTER TABLE upload_batches ADD COLUMN source TEXT NOT NULL DEFAULT 'folder'")
             if "source_name" not in columns:
                 db.execute("ALTER TABLE upload_batches ADD COLUMN source_name TEXT NOT NULL DEFAULT ''")
+            container_columns = {row["name"] for row in db.execute("PRAGMA table_info(upload_containers)")}
+            if "pdf_mode" not in container_columns:
+                db.execute("ALTER TABLE upload_containers ADD COLUMN pdf_mode TEXT NOT NULL DEFAULT 'auto'")
         with self.cases.db() as db:
             closed = [row["token"] for row in db.execute(
                 "SELECT token FROM upload_batches WHERE status IN ('completed','cancelled','expired')")]
@@ -454,7 +458,7 @@ class UploadBatchStore:
 
     def public_container(self, row, detailed=False):
         container = {key: row[key] for key in (
-            "token", "status", "case_type", "note", "batch_name", "archive_name",
+            "token", "status", "case_type", "note", "batch_name", "archive_name", "pdf_mode",
             "original_name", "size", "error", "sha256", "uploaded_bytes", "uploaded_chunks",
             "created_at", "batch_token", "imported_at")}
         container["expires_at"] = _iso(row["expires_at"])
@@ -480,6 +484,9 @@ class UploadBatchStore:
         note = body.get("note") or ""
         batch_name = body.get("batch_name") or ""
         archive_name = body.get("archive_name") or ""
+        pdf_mode = body.get("pdf_mode") or "auto"
+        if pdf_mode not in ("auto", "attachments", "pages"):
+            raise ApiError(400, "PDF 处理方式无效")
         if (not isinstance(note, str) or len(note) > 500
                 or not isinstance(batch_name, str) or len(batch_name) > 120
                 or not isinstance(archive_name, str) or len(archive_name) > 120):
@@ -497,9 +504,9 @@ class UploadBatchStore:
         container_token = token()
         with self.cases.db(write=True) as db:
             db.execute("""INSERT INTO upload_containers(token,owner_id,case_type,note,batch_name,archive_name,
-                                                       original_name,size,status,created_at,expires_at)
-                          VALUES (?,?,?,?,?,?,?,?, 'uploading', ?, ?)""",
-                       (container_token, user["id"], case_type, note, batch_name, archive_name,
+                                                       pdf_mode,original_name,size,status,created_at,expires_at)
+                          VALUES (?,?,?,?,?,?,?,?,?, 'uploading', ?, ?)""",
+                       (container_token, user["id"], case_type, note, batch_name, archive_name, pdf_mode,
                         clean_name, size, iso_now(), time.time() + CONTAINER_TTL))
         return self.get_container(container_token, user)
 
@@ -676,7 +683,7 @@ class UploadBatchStore:
                 complete, staging, allowed_extensions=set(recognition.MIME),
                 ensure_capacity=lambda incoming: storage_guard.ensure_capacity(self.cases.root, incoming),
                 reserve=lambda incoming: storage_guard.reserve(self.cases.root, incoming),
-                outer_name=container["original_name"])
+                outer_name=container["original_name"], pdf_mode=container.get("pdf_mode") or "auto")
             if preview.get("sheet"):
                 sheet_manifest = self._prepare_container_sheet(staging)
                 row_count = len(sheet_manifest)

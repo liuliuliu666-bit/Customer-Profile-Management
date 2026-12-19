@@ -72,8 +72,9 @@ class ContainerDocumentTest(TestCase):
         self.user, _ = self.cases.login("owner", "synthetic-pass")
         self.store = UploadBatchStore(self.cases)
 
-    def upload(self, data, name):
-        container = self.store.create_container(self.user, {"name": name, "size": len(data), "case_type": "own"})
+    def upload(self, data, name, **options):
+        container = self.store.create_container(
+            self.user, {"name": name, "size": len(data), "case_type": "own", **options})
         token = container["token"]
         for index in range(max(1, (len(data) + CHUNK_SIZE - 1) // CHUNK_SIZE)):
             part = data[index * CHUNK_SIZE:(index + 1) * CHUNK_SIZE]
@@ -139,6 +140,51 @@ class ContainerDocumentTest(TestCase):
         batch = self.store.confirm_container(preview["token"], self.user)
         receipt = self.store.finalize(batch["token"], batch["cases"][0]["token"], self.user)
         self.assertEqual(self.cases.detail(receipt["case_no"], self.user)["case"]["doc_count"], 2)
+
+    def test_pdf_auto_mode_splits_pages_when_no_embeddings(self):
+        document = fitz.open()
+        document.new_page()
+        document.new_page()
+        document.new_page()
+        payload = document.tobytes()
+        document.close()
+        preview = self.upload(payload, "Scan Batch.pdf", pdf_mode="auto")
+        shown = preview["preview"]
+        self.assertEqual(shown["container_kind"], "pdf")
+        self.assertEqual(len(shown["cases"]), 1)
+        case = shown["cases"][0]
+        self.assertEqual(case["folder_name"], "Scan Batch")
+        self.assertEqual(case["file_count"], 3)
+        self.assertTrue(all(item["relative_path"].startswith("pdf-pages/") for item in case["files"]))
+        self.assertTrue(all(item["relative_path"].endswith(".pdf") for item in case["files"]))
+        self.assertTrue(any("按页拆分" in warning for warning in shown["warnings"]))
+        batch = self.store.confirm_container(preview["token"], self.user)
+        receipt = self.store.finalize(batch["token"], batch["cases"][0]["token"], self.user)
+        self.assertEqual(self.cases.detail(receipt["case_no"], self.user)["case"]["doc_count"], 3)
+
+    def test_pdf_attachments_mode_rejects_pdf_without_embeddings(self):
+        document = fitz.open()
+        document.new_page()
+        payload = document.tobytes()
+        document.close()
+        with self.assertRaises(ApiError) as blocked:
+            self.upload(payload, "Single.pdf", pdf_mode="attachments")
+        self.assertEqual(blocked.exception.status, 422)
+        self.assertIn("未包含内嵌附件", str(blocked.exception))
+
+    def test_pdf_pages_mode_splits_pages_even_when_attachments_exist(self):
+        document = fitz.open()
+        document.new_page()
+        document.new_page()
+        document.embfile_add("att1", b"attachment", filename="notes.txt")
+        payload = document.tobytes()
+        document.close()
+        preview = self.upload(payload, "Mixed.pdf", pdf_mode="pages")
+        shown = preview["preview"]
+        case = shown["cases"][0]
+        self.assertEqual(case["file_count"], 2)
+        self.assertTrue(all(item["relative_path"].startswith("pdf-pages/") for item in case["files"]))
+        self.assertFalse(any(item["original_name"] == "notes.txt" for item in case["files"]))
 
     def test_office_container_without_embedded_material_returns_clear_error(self):
         buffer = io.BytesIO()

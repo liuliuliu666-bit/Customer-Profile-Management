@@ -1233,7 +1233,7 @@ export function createBondApi(fetcher: typeof fetch = fetch, onUnauthorized = ()
     listUploadContainers: (signal?: AbortSignal, includeFinished = false) =>
       request<{ items: BatchContainer[] }>(batches + "/containers?active_only=" + !includeFinished, { signal }),
     createUploadContainer: (body: { name: string; size: number; case_type: "own" | "client";
-      note?: string; batch_name?: string; archive_name?: string }, signal?: AbortSignal) =>
+      pdf_mode?: "auto" | "attachments" | "pages"; note?: string; batch_name?: string; archive_name?: string }, signal?: AbortSignal) =>
       request<{ container: BatchContainer }>(batches + "/containers", post(signal, body)),
     getUploadContainer: (token: string, signal?: AbortSignal) =>
       request<{ container: BatchContainer }>(batches + "/containers/" + encodeURIComponent(token), { signal }),

@@ -17,7 +17,7 @@ import zipfile
 
 from defusedxml import ElementTree as ET
 
-from backend.app.storage.local_case_store import upload_file_limit
+from backend.app.storage.local_case_store import MAX_FILES, upload_file_limit
 
 OUTER_SUFFIXES = {".zip", ".xlsx", ".xlsm", ".docx", ".pdf"}
 OOXML_SUFFIXES = {".xlsx", ".xlsm", ".docx"}
@@ -721,7 +721,38 @@ def _extract_docx(outer_path, writer, allowed_extensions, warnings, excluded, ou
                                original_name, payload, suffix, group, semantic)
 
 
-def _extract_pdf(outer_path, writer, allowed_extensions, warnings, excluded, outer_name=None):
+def _split_pdf_pages(document, writer, warnings, excluded, group, pdf_mode):
+    import fitz
+    page_count = int(document.page_count)
+    if page_count < 1:
+        raise ContainerDocumentError("PDF 没有可拆分页面")
+    if page_count > MAX_FILES:
+        raise ContainerDocumentError(f"PDF 共 {page_count} 页，超过每公司 {MAX_FILES} 份材料上限")
+    start_count = writer.count
+    limit = upload_file_limit(".pdf")
+    for index in range(page_count):
+        single = fitz.open()
+        try:
+            single.insert_pdf(document, from_page=index, to_page=index)
+            payload = single.tobytes()
+        except Exception:
+            excluded.append({"path": f"pdf:page:{index + 1}", "reason": "PDF 页面拆分失败"})
+            continue
+        finally:
+            single.close()
+        if len(payload) > limit:
+            excluded.append({"path": f"pdf:page:{index + 1}",
+                             "reason": f"拆分页超过 {limit // 1024**2} MiB 上限"})
+            continue
+        writer.add([group, "pdf-pages", f"第{index + 1:03d}页.pdf"], payload)
+    created = writer.count - start_count
+    if created == 0:
+        raise ContainerDocumentError("PDF 页面拆分后没有可导入材料")
+    prefix = "PDF 未包含内嵌附件，" if pdf_mode == "auto" else ""
+    warnings.append(prefix + f"已按页拆分为 {created} 份材料，请确认是否作为独立材料导入")
+
+
+def _extract_pdf(outer_path, writer, allowed_extensions, warnings, excluded, outer_name=None, pdf_mode="auto"):
     try:
         import fitz
     except ImportError:
@@ -738,8 +769,13 @@ def _extract_pdf(outer_path, writer, allowed_extensions, warnings, excluded, out
             names = list(document.embfile_names())
         except Exception:
             names = []
+        if pdf_mode not in ("auto", "attachments", "pages"):
+            raise ContainerDocumentError("PDF 处理方式无效")
+        if pdf_mode == "pages" or (pdf_mode == "auto" and not names):
+            _split_pdf_pages(document, writer, warnings, excluded, group, pdf_mode)
+            return
         if not names:
-            raise ContainerDocumentError("PDF 未包含内嵌附件；当前仅支持 EmbeddedFiles 提取，扫描页拆分待后续支持")
+            raise ContainerDocumentError("PDF 未包含内嵌附件；如需按页拆分，请选择“按页拆分”")
         start_count = writer.count
         for index, name in enumerate(names, 1):
             try:
@@ -761,11 +797,14 @@ def _extract_pdf(outer_path, writer, allowed_extensions, warnings, excluded, out
                 _write_payload(writer, allowed_extensions, excluded, f"pdf:{name}",
                                [group, "pdf-attachments"], original_name, data, actual_suffix, group, "")
         if writer.count == start_count:
+            if pdf_mode == "auto" and document.page_count:
+                _split_pdf_pages(document, writer, warnings, excluded, group, pdf_mode)
+                return
             raise ContainerDocumentError("PDF 内嵌附件均不是可导入格式")
 
 
 def normalize_document_container(outer_path, normalized_zip, *, allowed_extensions,
-                                 max_total, max_files=MAX_NORMALIZED_FILES, outer_name=None):
+                                 max_total, max_files=MAX_NORMALIZED_FILES, outer_name=None, pdf_mode="auto"):
     """把 XLSX/XLSM、DOCX、PDF 容器的内嵌材料写成临时 ZIP。
 
     返回 ``{"kind", "warnings", "excluded", "extracted_files"}``；标准化 ZIP
@@ -782,7 +821,7 @@ def normalize_document_container(outer_path, normalized_zip, *, allowed_extensio
         elif kind == "docx":
             _extract_docx(outer_path, writer, allowed, warnings, excluded, outer_name=outer_name)
         elif kind == "pdf":
-            _extract_pdf(outer_path, writer, allowed, warnings, excluded, outer_name=outer_name)
+            _extract_pdf(outer_path, writer, allowed, warnings, excluded, outer_name=outer_name, pdf_mode=pdf_mode)
         else:
             raise ContainerDocumentError("该文件不是 Office/PDF 容器")
         if writer.count == 0:

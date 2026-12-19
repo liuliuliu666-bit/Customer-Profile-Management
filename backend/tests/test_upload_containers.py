@@ -209,6 +209,17 @@ class UploadContainerTest(TestCase):
         self.assertEqual(flat_shown["cases"][0]["folder_name"], "待确认公司")
         self.assertIn("未发现公司目录", " ".join(flat_shown["warnings"]))
 
+        prefixed = zip_bytes({
+            "Alpha LLC——ein.pdf": b"%PDF-1.4\nalpha\n%%EOF\n",
+            "Alpha LLC——查重.png": TINY_PNG,
+            "Beta LLC——ein.pdf": b"%PDF-1.4\nbeta\n%%EOF\n",
+            "Beta LLC——查重.png": TINY_PNG,
+        })
+        prefixed_shown = self.upload(prefixed, name="prefixed.zip")["preview"]
+        self.assertEqual([case["folder_name"] for case in prefixed_shown["cases"]], ["Alpha LLC", "Beta LLC"])
+        self.assertEqual([case["file_count"] for case in prefixed_shown["cases"]], [2, 2])
+        self.assertIn("按文件名公司前缀", " ".join(prefixed_shown["warnings"]))
+
         dated = zip_bytes({"20261104/Acme/a.txt": b"one", "20261104/Beta/b.txt": b"two"})
         dated_shown = self.upload(dated, name="dated.zip")["preview"]
         self.assertEqual([case["folder_name"] for case in dated_shown["cases"]], ["Acme", "Beta"])

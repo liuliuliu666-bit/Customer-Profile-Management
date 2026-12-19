@@ -7,9 +7,9 @@
 - `.zip`：外层 ZIP 内按公司目录分组，可选根层公司地址表；
 - `.xlsx` / `.xlsm`：读取 `xl/media`、`xl/embeddings` 和工作表/单元格关系；
 - `.docx`：读取 `word/media`、`word/embeddings`；
-- `.pdf`：读取 PDF `EmbeddedFiles` 内嵌附件。
+- `.pdf`：读取 PDF `EmbeddedFiles` 内嵌附件，或按页拆分为独立 PDF 材料。
 
-7z/RAR、嵌套 ZIP、PDF 合并扫描页按页拆分、部分第三方 Office 专有嵌入对象仍不在支持范围；
+7z/RAR、嵌套 ZIP、部分第三方 Office 专有嵌入对象仍不在支持范围；
 无法安全提取的对象会进入预览排除项，整包格式不支持或加密时拒绝解析。`xlsm` 和 `docx` 中的
 宏、ActiveX 组件不会被提取或执行。
 
@@ -36,7 +36,7 @@
 | ZIP | 公司目录内全部支持格式材料，根层唯一可解析 `xlsx/xlsm` 可作为公司地址表 | 按公司目录分组，保留内部相对路径 |
 | XLSX / XLSM | `xl/media` 图片、`xl/embeddings` 内嵌文件；解析 DISPIMG、绘图锚点和 OLE 对象关系 | 按工作表行公司名分组；表头含查重/街景/地址查验/房产信息/法人信誉等时生成对应业务文件名，并在 `relative_path` 保留工作表与单元格位置 |
 | DOCX | `word/media` 图片、`word/embeddings` 内嵌附件；OLE Package/Ole10Native 尝试按文件字节恢复 | 按文档文件名分组，`relative_path` 保留 `word-media` / `word-embeddings` 来源 |
-| PDF | `EmbeddedFiles` 附件 | 按 PDF 文件名分组，`relative_path` 保留 `pdf-attachments` 来源 |
+| PDF | `EmbeddedFiles` 附件，或按页拆分为单页 PDF | 按 PDF 文件名分组；附件保留 `pdf-attachments`，拆分页保留 `pdf-pages/第NNN页.pdf` 来源 |
 
 XLSX/XLSM 的表格行分组按 A 列公司名（或带公司后缀的单元格）推断；无法确定的成员进入
 “待确认公司”或文档名分组，不静默塞入已有公司。公司目录名带日期序号前缀时，地址表匹配
@@ -48,8 +48,9 @@ XLSX/XLSM 的表格行分组按 A 列公司名（或带公司后缀的单元格�
    （如 `2026110401`）时，以该层目录作为公司根目录；公司内部子目录保留在 `relative_path`。
 2. 没有公司标志时，按文件分布最多的目录层推断公司根目录；根级直属材料不静默塞入某家公司，
    列入排除项。
-3. 找不到任何公司目录的扁平 ZIP 会合并为“待确认公司”并在预览中明确提示，必须由用户再点
-   “确认导入并开始建档”才会进入业务库。
+3. 找不到任何公司目录的扁平 ZIP 会优先按标准文件名中的“公司——类型”前缀分组；无法识别
+   前缀的文件归入“待确认公司”，并在预览中明确提示，必须由用户再点“确认导入并开始建档”
+   才会进入业务库。
 4. ZIP 根层的唯一可解析 `xlsx/xlsm` 自动识别为「公司地址表」；公司目录内部的表格仍按普通
    材料处理。地址表按现有表头/行序解析；预览阶段会校验每个公司目录都能匹配到地址表行，
    匹配不到时拒绝确认，避免建到一半才失败。
@@ -70,14 +71,14 @@ XLSX/XLSM 的表格行分组按 A 列公司名（或带公司后缀的单元格�
   隐藏/系统文件列入预览排除项；超过安全压缩比（64 MiB 起按 500 倍）的成员按压缩炸弹拒绝。
 - Office 宏、ActiveX、脚本和可执行文件不执行、不进入材料；单个损坏成员不丢弃整包，会保留在
   公司预览中标记为待补充并进入后续资料问题回执。
-- PDF 只读取 `EmbeddedFiles`，不渲染或执行脚本；没有内嵌附件的 PDF 会提示当前不支持按页拆分。
+- PDF 支持三种处理方式：`auto` 优先提取 `EmbeddedFiles`、无附件时按页拆分；`attachments` 仅提取内嵌附件；`pages` 强制按页拆分。PDF 不执行脚本，页面拆分受每公司 200 份材料和单文件 40 MiB 限制。
 
 ## API
 
 - `POST /api/upload-batches/containers`：创建容器上传会话，参数 `name`、`size`、`case_type`、
-  `note`、`batch_name`、`archive_name`。
+  `pdf_mode`（`auto` / `attachments` / `pages`）、`note`、`batch_name`、`archive_name`。
 - `PUT /api/upload-batches/containers/{token}/chunks/{index}`：分片上传，校验 `X-Chunk-SHA256`。
-- `POST /api/upload-batches/containers/{token}/complete`：按外层格式解析并返回预览。
+- `POST /api/upload-batches/containers/{token}/complete`：按外层格式和 `pdf_mode` 解析并返回预览。
 - `POST /api/upload-batches/containers/{token}/confirm`：确认后生成普通批次并返回 `batch`。
 - `GET /api/upload-batches/containers/{token}`、`GET /api/upload-batches/containers`、
   `POST .../cancel`、`POST .../delete`：状态读取、恢复和清理。
@@ -94,6 +95,5 @@ pnpm --dir frontend typecheck
 pnpm --dir frontend build
 ```
 
-合成用例覆盖：ZIP 多公司目录、XLSX 工作表行/单元格图片与内嵌附件、DOCX 媒体/内嵌对象与
-坏对象排除、PDF EmbeddedFiles、重复内容提示、空/坏文件、嵌套/未知排除、越界路径/绝对路径/
+合成用例覆盖：ZIP 多公司目录与扁平文件名前缀分组、XLSX 工作表行/单元格图片与内嵌附件、DOCX 媒体/内嵌对象与坏对象排除、PDF EmbeddedFiles 与按页拆分、重复内容提示、空/坏文件、嵌套/未知排除、越界路径/绝对路径/
 符号链接/加密/超限拒绝、分片续传/幂等、跨账号隔离、HTTP 路由和确认后复用 finalize 建档。

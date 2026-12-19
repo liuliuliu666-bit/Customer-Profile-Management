@@ -13,7 +13,7 @@ import { localRecognition } from "./recognition-mode";
 
 const { available, remote, directory, caseType, note, batchName, archiveName, phase, error, notice, storageNotice, fileErrors, caseErrors, caseIssues, activeFile, activeCase,
   active, working, folders, created, ready, validated, preserveOriginal, extraFolders, selectionWarnings, selectionExclusions, processing, processingFiles, received,
-  sheetFile, sheetReady, sheetParsed, selectSheet, uploadMode, container, containerFile, containerPreview, selectContainer, setUploadMode, discardContainer, runContainer, confirmContainer,
+  sheetFile, sheetReady, sheetParsed, selectSheet, uploadMode, container, containerFile, containerPreview, pdfMode, selectContainer, setUploadMode, discardContainer, runContainer, confirmContainer,
   restore, selectFiles, selectMaterials, selectGroups, removeDirectory, confirmOriginalFolders, run, pause, cancelPreparation, updateBatch, refreshRecognition, deleteBatch, deleteBatches, reset } = useBatchUpload();
 const demo = import.meta.env.VITE_BOND_DEMO === "1";
 const acceptance = import.meta.env.VITE_BOND_LOCAL_RECOGNITION === "acceptance";
@@ -77,6 +77,7 @@ const excluded = computed(() => [
   })))
 ]);
 const containerSummary = computed(() => containerPreview.value ? containerPreviewNotice(containerPreview.value) : "");
+const isPdfContainer = computed(() => /\.pdf$/i.test(containerFile.value?.name || container.value?.original_name || ""));
 const sheetKindLabels: Record<string, string> = { smarty: "地址查验截图", street_view: "街景截图", duplicate_check: "查重截图" };
 const busyText = computed(() => ({
   idle: "", restoring: "正在读取可恢复批次", preparing: "正在整理目录和准备图片",
@@ -354,7 +355,7 @@ watch(() => remote.value?.token, token => {
         <div>
           <MaterialDropArea :disabled="working || reading" label="拖入 ZIP / Excel / Word / PDF 容器，或点击选择"
             picker-label="选择容器文件"
-            hint="ZIP 按公司目录分组；XLSX/XLSM、DOCX 提取内嵌附件和图片；PDF 提取 EmbeddedFiles。上传后先预览，确认后才创建档案。"
+            hint="ZIP 按公司目录分组；XLSX/XLSM、DOCX 提取内嵌附件和图片；PDF 提取 EmbeddedFiles 或按页拆分。上传后先预览，确认后才创建档案。"
             @pick="containerPicker?.click()" @selected="useContainerSelection" @error="dropError = $event" @reading="reading = $event">
             <input ref="containerPicker" type="file" name="batch-container" :accept="containerAccept" hidden
               :disabled="working || reading" @change="chooseContainer" />
@@ -364,6 +365,15 @@ watch(() => remote.value?.token, token => {
           <div v-if="demo" class="bond-batch-demo-actions">
             <el-button link type="primary" :disabled="working || reading" @click="selectContainer(syntheticContainerFile())">使用合成容器文件</el-button>
           </div>
+        </div>
+        <div v-if="isPdfContainer && !containerPreview" class="bond-upload-fields" style="max-width: 460px;">
+          <label>PDF 处理方式
+            <select v-model="pdfMode" name="pdf_mode" :disabled="working || Boolean(container)">
+              <option value="auto">自动：优先内嵌附件，否则按页拆分</option>
+              <option value="attachments">仅提取内嵌附件</option>
+              <option value="pages">按页拆分每页为一份材料</option>
+            </select>
+          </label>
         </div>
       </template>
       <label v-if="(!remote && uploadMode === 'folder') || (remote && active)" class="bond-batch-original">

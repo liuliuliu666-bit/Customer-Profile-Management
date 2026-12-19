@@ -350,9 +350,10 @@ test("container API uploads chunks previews and confirms into the existing final
     });
     const local = new Blob(["synthetic container bytes"]);
     const { container } = await owner.createUploadContainer({
-      name: "11.4.zip", size: local.size, case_type: "own", note: "容器回归"
+      name: "11.4.zip", size: local.size, case_type: "own", note: "容器回归", pdf_mode: "auto"
     });
     assert.equal(container.status, "uploading");
+    assert.equal(container.pdf_mode, "auto");
     const part = local.slice(0, container.chunk_size);
     const uploaded = await owner.putUploadContainerChunk(container.token, 0, part, await sha256Hex(part));
     assert.equal(uploaded.container.status, local.size <= container.chunk_size ? "uploaded" : "uploading");

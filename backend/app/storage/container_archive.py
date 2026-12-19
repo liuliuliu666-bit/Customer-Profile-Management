@@ -1,14 +1,14 @@
-"""ZIP 单文件容器的安全展开、公司目录分组和导入预览。
+"""单文件容器的标准化展开、公司目录分组和导入预览。
 
-入口是 ``prepare_archive``：读取已合并的外层 ZIP，在不越过本地授权目录和
-解压预算的前提下，把成员展开到临时目录，并生成可供前端确认的标准清单。
+入口是 ``prepare_archive``：识别 ZIP/Office/PDF 外层容器，在不越过本地授权目录和
+解压预算的前提下，把成员标准化并展开到临时目录，生成可供前端确认的标准清单。
 该层不写业务数据库；确认导入、档案编号和识别队列由 ``UploadBatchStore``
 衔接。安全边界优先于容错：越界路径、符号链接、加密包和超预算容器整包拒绝，
 单个损坏或空文件则保留在清单里标记为待补充，避免用户误以为材料已成功入库。
 """
 from __future__ import annotations
 
-from collections import defaultdict
+from collections import Counter, defaultdict
 from hashlib import sha256
 from pathlib import Path, PurePosixPath
 import re
@@ -159,8 +159,25 @@ def _sort_key(value):
     return (str(value).casefold(), str(value))
 
 
+def _flat_group_label(value):
+    text = re.sub(r"[\x00-\x1f\x7f]+", "", str(value or "")).strip(" .")
+    return text[:100] or "待确认公司"
+
+
+def _flat_name_prefix(name):
+    """扁平 ZIP 中按标准材料名（公司——类型.ext）提取公司前缀。"""
+    stem = PurePosixPath(name or "").stem.strip()
+    for separator in ("——", "--", "—", " - "):
+        if separator in stem:
+            prefix = stem.split(separator, 1)[0].strip(" _-—")
+            if (len(prefix) >= 3 and not re.fullmatch(r"[\d\s._-]+", prefix)
+                    and prefix.casefold() not in {"file", "document", "材料", "附件"}):
+                return prefix
+    return ""
+
+
 def prepare_archive(archive_path, staging_dir, *, allowed_extensions,
-                    ensure_capacity=None, reserve=None, outer_name=None) -> dict:
+                    ensure_capacity=None, reserve=None, outer_name=None, pdf_mode="auto") -> dict:
     """识别外层容器并返回标准文件清单。
 
     ZIP 直接安全展开；XLSX/XLSM、DOCX 和 PDF 先由 ``container_documents``
@@ -187,7 +204,7 @@ def prepare_archive(archive_path, staging_dir, *, allowed_extensions,
         try:
             meta = container_documents.normalize_document_container(
                 archive_path, normalized, allowed_extensions=allowed_extensions,
-                max_total=MAX_EXPANDED_BYTES, outer_name=outer_name)
+                max_total=MAX_EXPANDED_BYTES, outer_name=outer_name, pdf_mode=pdf_mode)
         except container_documents.ContainerDocumentError as error:
             raise ContainerError(str(error)) from None
         result = _prepare_zip_archive(normalized, staging_dir, allowed_extensions=allowed_extensions,
@@ -291,22 +308,48 @@ def _prepare_zip_archive(archive_path, staging_dir, *, allowed_extensions,
         sheet_candidates = []
         warnings = []
         flat_mode = bool(non_sheet and not has_grouped)
+        flat_prefixes = {}
+        if flat_mode:
+            raw_prefixes = {id(item): _flat_name_prefix(item["name"]) for item in non_sheet}
+            counts = Counter(prefix.casefold() for prefix in raw_prefixes.values() if prefix)
+            canonical = {}
+            for prefix in raw_prefixes.values():
+                if prefix:
+                    canonical.setdefault(prefix.casefold(), prefix)
+            for item in non_sheet:
+                prefix = raw_prefixes.get(id(item), "")
+                if prefix and (counts[prefix.casefold()] >= 2 or COMPANY_HINT.search(prefix)):
+                    flat_prefixes[id(item)] = _flat_group_label(canonical[prefix.casefold()])
+        flat_named = 0
+        flat_pending = 0
         for item in entries:
             if item["is_sheet_candidate"]:
                 sheet_candidates.append(item)
                 continue
             if not item["prefix"]:
                 if flat_mode:
-                    item["prefix"] = ["__flat__"]
-                    item["relative_path"] = "/".join(item["parts"])
+                    named = flat_prefixes.get(id(item), "")
+                    if named:
+                        item["prefix"] = [named]
+                        item["relative_path"] = item["name"]
+                        flat_named += 1
+                    else:
+                        item["prefix"] = ["__flat__"]
+                        item["relative_path"] = "/".join(item["parts"])
+                        flat_pending += 1
                 else:
                     excluded.append({"path": item["path"], "reason": "根目录直属材料未分配到公司"})
                     continue
             else:
                 item["relative_path"] = "/".join(item["parts"][len(item["prefix"]):])
             groups["/".join(item["prefix"])].append(item)
-        if flat_mode and any(item["prefix"] == ["__flat__"] for item in entries):
-            warnings.append("压缩包未发现公司目录，已按单一待确认公司分组；请确认分组后再导入。")
+        if flat_named:
+            warnings.append(
+                "压缩包未发现公司目录，已按文件名公司前缀分为 "
+                f"{len({key for key in groups if key != '__flat__'})} 组；请确认分组后再导入。")
+        if flat_pending:
+            warnings.append(
+                f"压缩包未发现公司目录，另有 {flat_pending} 份材料未能按公司前缀识别，已归入待确认公司；请确认分组后再导入。")
 
         total_size = sum(item["size"] for item in entries)
         if total_size > MAX_EXPANDED_BYTES:

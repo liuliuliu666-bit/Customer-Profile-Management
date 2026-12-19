@@ -132,6 +132,7 @@ export interface BatchContainer {
   note?: string;
   batch_name?: string;
   archive_name?: string;
+  pdf_mode?: "auto" | "attachments" | "pages" | string;
   original_name: string;
   size: number;
   error?: string | null;

@@ -44,6 +44,7 @@ function createBatchUpload() {
   const uploadMode = ref<"folder" | "container">("folder");
   const container = ref<BatchContainer>();
   const containerFile = ref<File>();
+  const pdfMode = ref<"auto" | "attachments" | "pages">("auto");
   const currentUser = session.state.user;
   const epoch = session.state.epoch;
   const storagePrefix = "bond:batch-sha256:v1:" + currentUser?.id + ":" + currentUser?.role + ":";
@@ -108,6 +109,7 @@ function createBatchUpload() {
   function clearContainer() {
     container.value = undefined;
     containerFile.value = undefined;
+    pdfMode.value = "auto";
   }
 
   function setUploadMode(mode: "folder" | "container") {
@@ -136,6 +138,7 @@ function createBatchUpload() {
     forgetFiles();
     container.value = undefined;
     containerFile.value = file;
+    pdfMode.value = "auto";
   }
 
   async function discardContainer() {
@@ -481,7 +484,7 @@ function createBatchUpload() {
       let state = container.value;
       if (!state || ["cancelled", "expired", "imported"].includes(state.status)) {
         const created = await api.createUploadContainer({
-          name: local.name, size: local.size, case_type: selectedType,
+          name: local.name, size: local.size, case_type: selectedType, pdf_mode: pdfMode.value,
           note: note.value.trim(), batch_name: batchName.value.trim(), archive_name: archiveName.value.trim()
         }, signal);
         if (!isCurrent(operation)) return;
@@ -863,7 +866,7 @@ function createBatchUpload() {
   return { available, remote, directory, caseType, note, batchName, archiveName, phase, error, notice, storageNotice, fileErrors, caseErrors, caseIssues, activeFile, activeCase,
     active, working, folders, created, ready, validated, preserveOriginal, extraFolders, selectionWarnings, selectionExclusions,
     processing, processingFiles, received, sheetFile, sheetReady, sheetParsed, selectSheet,
-    uploadMode, container, containerFile, containerPreview, selectContainer, setUploadMode, discardContainer, runContainer, confirmContainer,
+    uploadMode, container, containerFile, containerPreview, pdfMode, selectContainer, setUploadMode, discardContainer, runContainer, confirmContainer,
     restore, selectFiles, selectMaterials, selectGroups, removeDirectory,
     confirmOriginalFolders, run, pause, cancelPreparation, updateBatch, refreshRecognition, deleteBatch, deleteBatches, reset, releasePage, dispose };
 }
