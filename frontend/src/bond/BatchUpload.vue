@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, ref, shallowRef, watch } from "vue";
 import { maxBatchCases, syntheticBatchFiles, type DirectoryGroup } from "./batch-directory";
-import { containerPreviewNotice, containerStatusLabel } from "./batch-container";
+import { containerExtensions, containerPreviewNotice, containerStatusLabel } from "./batch-container";
 import { describeRecognitionFailure } from "./batch-errors";
 import { fileIsReady } from "./batch-transfer";
 import { caseDetailPath, caseTypeLabel, formatDateTime } from "./contract";
@@ -46,6 +46,7 @@ const folderPicker = ref<HTMLInputElement>();
 const parentPicker = ref<HTMLInputElement>();
 const sheetPicker = ref<HTMLInputElement>();
 const containerPicker = ref<HTMLInputElement>();
+const containerAccept = containerExtensions.join(",");
 const parentSelection = shallowRef<ReturnType<typeof intakeFolders>>();
 const expandedFiles = ref(new Set<string>());
 const compactFiles = computed(() => (remote.value?.total_cases ?? containerPreview.value?.cases.length ?? folders.value.length) >= 500);
@@ -80,7 +81,7 @@ const sheetKindLabels: Record<string, string> = { smarty: "地址查验截图", 
 const busyText = computed(() => ({
   idle: "", restoring: "正在读取可恢复批次", preparing: "正在整理目录和准备图片",
   checking: "正在核对文件 SHA-256",
-  uploading: uploadMode.value === "container" ? "正在分片上传并解析 ZIP 容器" : "正在分片上传并逐案创建档案",
+  uploading: uploadMode.value === "container" ? "正在分片上传并解析容器" : "正在分片上传并逐案创建档案",
   pausing: "正在同步服务端进度", saving: "正在提交批次操作"
 })[phase.value]);
 const batchLabels: Record<string, string> = { uploading: "可继续上传", failed: "待恢复", completed: "批次已完成", cancelled: "批次已取消", expired: "批次已过期" };
@@ -129,7 +130,7 @@ function chooseContainer(event: Event) {
   input.value = "";
   if (!files.length) return;
   if (files.length !== 1) {
-    dropError.value = "一次只能选择一个 ZIP 容器文件";
+    dropError.value = "一次只能选择一个容器文件";
     return;
   }
   dropError.value = "";
@@ -139,7 +140,7 @@ function chooseContainer(event: Event) {
 function useContainerSelection(selection: MaterialSelection) {
   dropError.value = "";
   if (selection.entries.length !== 1) {
-    dropError.value = "一次只能选择一个 ZIP 容器文件";
+    dropError.value = "一次只能选择一个容器文件";
     return;
   }
   selectContainer(selection.entries[0]?.file);
@@ -312,7 +313,7 @@ watch(() => remote.value?.token, token => {
       <fieldset v-if="!remote" class="bond-folder-mode" :disabled="working || reading">
         <legend>上传方式</legend>
         <label><input type="radio" name="batch-source" value="folder" :checked="uploadMode === 'folder'" :disabled="working || reading" @change="switchUploadMode('folder')" /> 文件夹 + 公司地址表</label>
-        <label><input type="radio" name="batch-source" value="container" :checked="uploadMode === 'container'" :disabled="working || reading" @change="switchUploadMode('container')" /> 单个 ZIP 容器</label>
+        <label><input type="radio" name="batch-source" value="container" :checked="uploadMode === 'container'" :disabled="working || reading" @change="switchUploadMode('container')" /> 单个容器文件</label>
       </fieldset>
       <template v-if="(!remote || active) && uploadMode === 'folder'">
         <fieldset class="bond-folder-mode" :disabled="working || reading">
@@ -351,17 +352,17 @@ watch(() => remote.value?.token, token => {
       </template>
       <template v-else-if="!remote && uploadMode === 'container'">
         <div>
-          <MaterialDropArea :disabled="working || reading" label="拖入 ZIP 容器，或点击选择"
-            picker-label="选择 ZIP 容器"
-            hint="一个 ZIP 可包含多家公司目录；上传后先预览分组、重复、损坏和未知项，确认后才创建档案。"
+          <MaterialDropArea :disabled="working || reading" label="拖入 ZIP / Excel / Word / PDF 容器，或点击选择"
+            picker-label="选择容器文件"
+            hint="ZIP 按公司目录分组；XLSX/XLSM、DOCX 提取内嵌附件和图片；PDF 提取 EmbeddedFiles。上传后先预览，确认后才创建档案。"
             @pick="containerPicker?.click()" @selected="useContainerSelection" @error="dropError = $event" @reading="reading = $event">
-            <input ref="containerPicker" type="file" name="batch-container" accept=".zip,application/zip" hidden
+            <input ref="containerPicker" type="file" name="batch-container" :accept="containerAccept" hidden
               :disabled="working || reading" @change="chooseContainer" />
           </MaterialDropArea>
-          <p v-if="containerFile" class="subtle">ZIP 容器：{{ containerFile.name }} · {{ sizeLabel(containerFile.size) }}<template v-if="container"> · {{ containerStatusLabel(container.status) }} · 已接收 {{ sizeLabel(container.uploaded_bytes) }}</template></p>
-          <p v-else class="subtle">外层 ZIP 只做安全展开和预览；识别、归属、地址证据、人工复核与材料包导出继续复用现有链路。</p>
+          <p v-if="containerFile" class="subtle">容器文件：{{ containerFile.name }} · {{ sizeLabel(containerFile.size) }}<template v-if="container"> · {{ containerStatusLabel(container.status) }} · 已接收 {{ sizeLabel(container.uploaded_bytes) }}</template></p>
+          <p v-else class="subtle">外层文件只做安全解析和预览；识别、归属、地址证据、人工复核与材料包导出继续复用现有链路。</p>
           <div v-if="demo" class="bond-batch-demo-actions">
-            <el-button link type="primary" :disabled="working || reading" @click="selectContainer(syntheticContainerFile())">使用合成 ZIP 容器</el-button>
+            <el-button link type="primary" :disabled="working || reading" @click="selectContainer(syntheticContainerFile())">使用合成容器文件</el-button>
           </div>
         </div>
       </template>
@@ -493,7 +494,7 @@ watch(() => remote.value?.token, token => {
         <span>{{ processing.name }} · {{ processing.doneFiles }} / {{ processing.totalFiles }} 份 · {{ sizeLabel(processing.doneBytes) }} / {{ sizeLabel(processing.totalBytes) }}</span>
         <el-progress :percentage="percent(processing.doneBytes, processing.totalBytes)" />
       </div>
-      <div v-if="!remote && uploadMode === 'container' && container" class="bond-batch-work-progress" aria-label="ZIP 容器上传进度">
+      <div v-if="!remote && uploadMode === 'container' && container" class="bond-batch-work-progress" aria-label="容器上传进度">
         <span>{{ containerStatusLabel(container.status) }} · 已接收 {{ sizeLabel(container.uploaded_bytes) }} / {{ sizeLabel(container.size) }}</span>
         <el-progress :percentage="percent(container.uploaded_bytes, container.size)" />
       </div>
@@ -511,7 +512,7 @@ watch(() => remote.value?.token, token => {
       </div>
       <div v-if="remote" class="bond-batch-summary" aria-label="批次进度">
         <strong>{{ batchLabels[remote.status] || remote.status }}</strong>
-        <span v-if="remote.source === 'container'">ZIP 容器：{{ remote.source_name || "已导入" }} · </span>
+        <span v-if="remote.source === 'container'">容器文件：{{ remote.source_name || "已导入" }} · </span>
         <span>已创建 {{ created }} / {{ remote.total_cases }} 个档案 · 已接收 {{ sizeLabel(received) }} / {{ sizeLabel(remote.total_bytes) }}</span>
       </div>
       <div v-if="remote?.accounting" class="bond-batch-summary" aria-label="批次对账">
@@ -535,7 +536,7 @@ watch(() => remote.value?.token, token => {
             : "还差一份材料：请在上方「公司地址表」窗口选择地址表文件（xlsx 或 xlsm 任选其一），材料目录与地址表都传齐后才能创建批次。" }}
         </p>
         <p v-if="!remote && uploadMode === 'container' && !caseType" class="subtle" role="note" style="margin-right: auto;">
-          还差一步：请先在上方「公司类型」下拉框选择类型，再上传或确认 ZIP 容器。
+          还差一步：请先在上方「公司类型」下拉框选择类型，再上传或确认容器文件。
         </p>
         <el-button v-if="!remote && uploadMode === 'container' && (containerFile || container)" :disabled="working || reading" @click="discardContainer">清空容器</el-button>
         <el-button v-if="!remote && uploadMode === 'folder' && directory.length" :disabled="working || reading" @click="reset">清空选择</el-button>
@@ -548,7 +549,7 @@ watch(() => remote.value?.token, token => {
         </el-button>
         <el-button v-if="!remote && uploadMode === 'folder'" type="primary" :disabled="!ready || reading" @click="run()">创建批次并上传</el-button>
         <el-button v-if="!remote && uploadMode === 'container' && !containerPreview" type="primary" :disabled="!ready || reading" @click="runContainer()">
-          {{ container?.status === "problem" ? "重新解析 ZIP 容器" : "上传并解析 ZIP 容器" }}
+          {{ container?.status === "problem" ? "重新解析容器" : "上传并解析容器" }}
         </el-button>
         <el-button v-if="!remote && uploadMode === 'container' && containerPreview" type="primary" :disabled="working || reading" @click="confirmContainer()">确认导入并开始建档</el-button>
       </div>

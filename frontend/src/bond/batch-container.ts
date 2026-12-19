@@ -1,7 +1,14 @@
-// ZIP 单文件容器上传的状态映射和展示辅助。
-// 容器分片协议复用 batch-transfer 的分片重试；这里只把容器状态适配为文件状态，
-// 不在浏览器解压 ZIP，避免把潜在压缩炸弹和归属分组逻辑放到客户端。
+// 单文件容器上传的状态映射和展示辅助。
+// 容器分片协议复用 batch-transfer 的分片重试；浏览器不解析 ZIP/Office/PDF，
+// 解包、宏隔离、路径校验和归属分组都在服务端完成。
 import type { BatchContainer, BatchContainerPreview, BatchFile } from "./batch-types";
+
+export const containerExtensions = [".zip", ".xlsx", ".xlsm", ".docx", ".pdf"] as const;
+
+export function isContainerFilename(name: string) {
+  const lower = name.trim().toLowerCase();
+  return containerExtensions.some(extension => lower.endsWith(extension));
+}
 
 export function containerAsUploadFile(state: BatchContainer): BatchFile {
   const status = state.status === "parsed" || state.status === "imported"
@@ -25,8 +32,8 @@ export function containerAsUploadFile(state: BatchContainer): BatchFile {
 
 export function containerStatusLabel(status: string) {
   return ({
-    uploading: "正在上传 ZIP",
-    uploaded: "ZIP 已上传 · 待解析",
+    uploading: "正在上传容器文件",
+    uploaded: "容器已上传 · 待解析",
     parsed: "解析完成 · 待确认导入",
     problem: "解析失败",
     imported: "已导入批次",

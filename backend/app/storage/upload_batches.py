@@ -1,7 +1,7 @@
-"""真实批量入档的批次存储：目录分片、ZIP 容器预览与逐案终结。
+"""真实批量入档的批次存储：目录分片、单文件容器预览与逐案终结。
 
 批次、公司组和文件状态存单档 Store 同库的 SQLite 表，分片与合并文件落
-在 Store 根目录的 upload-batches/ 下。ZIP 容器先安全展开到隔离 staging，
+在 Store 根目录的 upload-batches/ 下。ZIP/Office/PDF 容器先展开到隔离 staging，
 用户确认后转换成同一套上传组/文件并在原有 finalize 中建档；不另建识别链路。
 终结时把一家公司已合并的材料交给 Store.store_upload 建档并排队单档识别
 （复用既有 Worker、字段提取和证据定位）。终结回执、档案和任务同事务提交，
@@ -428,7 +428,7 @@ class UploadBatchStore:
                                  file["status"], file["error"]) for file in files])
         return self.get(batch_token, user)
 
-    # ---- 单文件 ZIP 容器 -----------------------------------------------------
+    # ---- 单文件容器 ---------------------------------------------------------
 
     def _container_directory(self, container_token):
         return self.root / "containers" / container_token
@@ -488,11 +488,12 @@ class UploadBatchStore:
         size = body.get("size")
         clean_name = original_name.strip() if isinstance(original_name, str) else ""
         if (not clean_name or "/" in clean_name or "\\" in clean_name
-                or len(clean_name) > 240 or Path(clean_name).suffix.lower() != ".zip"
+                or len(clean_name) > 240
+                or Path(clean_name).suffix.lower() not in container_archive.SUPPORTED_CONTAINER_SUFFIXES
                 or any(ord(char) < 32 or ord(char) == 127 for char in clean_name)):
-            raise ApiError(400, "请选择一个 ZIP 容器文件")
+            raise ApiError(400, "请选择一个 ZIP、XLSX/XLSM、DOCX 或 PDF 容器文件")
         if type(size) is not int or not 0 < size <= container_archive.MAX_ARCHIVE_BYTES:
-            raise ApiError(400, f"ZIP 容器大小需在 1 B 至 {container_archive.MAX_ARCHIVE_BYTES // 1024**3} GiB 之间")
+            raise ApiError(400, f"容器文件大小需在 1 B 至 {container_archive.MAX_ARCHIVE_BYTES // 1024**3} GiB 之间")
         container_token = token()
         with self.cases.db(write=True) as db:
             db.execute("""INSERT INTO upload_containers(token,owner_id,case_type,note,batch_name,archive_name,
@@ -531,7 +532,7 @@ class UploadBatchStore:
         return {"items": items}
 
     def _merge_container_chunks(self, directory, chunks, size, verified=None):
-        """按块合并 ZIP，避免把整包读入内存；返回整包 SHA-256。"""
+        """按块合并容器文件，避免把整包读入内存；返回整包 SHA-256。"""
         indexes = sorted(int(path.name.split(".")[0]) for path in chunks)
         target = directory / "complete.zip"
         if len(indexes) == 1 and verified:
@@ -545,12 +546,12 @@ class UploadBatchStore:
                 total += len(data)
                 if total > size:
                     target.unlink(missing_ok=True)
-                    raise ApiError(409, "ZIP 容器合并大小不一致，请重新上传")
+                    raise ApiError(409, "容器合并大小不一致，请重新上传")
                 digest.update(data)
                 output.write(data)
         if total != size:
             target.unlink(missing_ok=True)
-            raise ApiError(409, "ZIP 容器合并大小不一致，请重新上传")
+            raise ApiError(409, "容器合并大小不一致，请重新上传")
         return digest.hexdigest()
 
     @serialized
@@ -661,7 +662,7 @@ class UploadBatchStore:
         if not complete.exists():
             chunks = list((directory / "chunks").glob("*.chunk")) if (directory / "chunks").exists() else []
             if len(chunks) != chunk_count(container["size"]):
-                raise ApiError(409, "ZIP 容器分片尚未上传完整")
+                raise ApiError(409, "容器分片尚未上传完整")
             archive_digest = self._merge_container_chunks(directory, chunks, container["size"])
             with self.cases.db(write=True) as db:
                 db.execute("UPDATE upload_containers SET status='uploaded', sha256=?, uploaded_bytes=?, uploaded_chunks=? WHERE token=?",
@@ -674,7 +675,8 @@ class UploadBatchStore:
             preview = container_archive.prepare_archive(
                 complete, staging, allowed_extensions=set(recognition.MIME),
                 ensure_capacity=lambda incoming: storage_guard.ensure_capacity(self.cases.root, incoming),
-                reserve=lambda incoming: storage_guard.reserve(self.cases.root, incoming))
+                reserve=lambda incoming: storage_guard.reserve(self.cases.root, incoming),
+                outer_name=container["original_name"])
             if preview.get("sheet"):
                 sheet_manifest = self._prepare_container_sheet(staging)
                 row_count = len(sheet_manifest)
@@ -686,7 +688,7 @@ class UploadBatchStore:
                     raise container_archive.ContainerError(
                         "以下公司目录未匹配公司地址表：" + "、".join(unmatched[:5])
                         + (" 等" if len(unmatched) > 5 else "")
-                        + "。请核对 ZIP 内目录名与地址表，或移除地址表后重试")
+                        + "。请核对容器内目录名与地址表，或移除地址表后重试")
             atomic_bytes(staging / "manifest.json", json.dumps(preview, ensure_ascii=False).encode("utf-8"))
             with self.cases.db(write=True) as db:
                 db.execute("""UPDATE upload_containers SET status='parsed', error=NULL, sha256=?,
@@ -709,8 +711,8 @@ class UploadBatchStore:
             with contextlib.suppress(OSError):
                 shutil.rmtree(staging)
             with self.cases.db(write=True) as db:
-                db.execute("UPDATE upload_containers SET status='problem', error=? WHERE token=?", ("ZIP 容器解析失败，请检查压缩包后重试", container_token))
-            raise ApiError(422, "ZIP 容器解析失败，请检查压缩包后重试") from None
+                db.execute("UPDATE upload_containers SET status='problem', error=? WHERE token=?", ("容器解析失败，请检查文件格式和内容后重试", container_token))
+            raise ApiError(422, "容器解析失败，请检查文件格式和内容后重试") from None
         return {"container": self.get_container(container_token, user)}
 
     def _create_container_batch(self, container, preview, batch_token):
@@ -767,12 +769,12 @@ class UploadBatchStore:
                 target = self.root / batch_token / file_token / "complete.data"
                 if not target.exists():
                     if not source.exists():
-                        raise ApiError(409, "容器成员解压缓存缺失，请重新解析 ZIP")
+                        raise ApiError(409, "容器成员解压缓存缺失，请重新解析容器")
                     target.parent.mkdir(parents=True, exist_ok=True)
                     os.replace(source, target)
                 actual = file_sha256(target)
                 if actual != file.get("sha256"):
-                    raise ApiError(409, "容器成员摘要变化，请重新解析 ZIP")
+                    raise ApiError(409, "容器成员摘要变化，请重新解析容器")
                 moved.append((file_token, actual, file["size"]))
         if moved:
             with self.cases.db(write=True) as db:
@@ -786,10 +788,10 @@ class UploadBatchStore:
             target_sheet = self._sheet_directory(batch_token)
             if not target_sheet.exists():
                 if not source_sheet.exists():
-                    raise ApiError(409, "容器内公司地址表解析结果缺失，请重新解析 ZIP")
+                    raise ApiError(409, "容器内公司地址表解析结果缺失，请重新解析容器")
                 source_sheet.replace(target_sheet)
             if not (target_sheet / "rows.json").exists():
-                raise ApiError(409, "容器内公司地址表解析结果缺失，请重新解析 ZIP")
+                raise ApiError(409, "容器内公司地址表解析结果缺失，请重新解析容器")
             with self.cases.db(write=True) as db:
                 db.execute("""UPDATE upload_sheets SET status='parsed', error=NULL, sha256=?, uploaded_bytes=?, uploaded_chunks=?
                               WHERE batch_token=?""",
@@ -801,13 +803,13 @@ class UploadBatchStore:
         if container["status"] == "imported" and container["batch_token"]:
             return self.get(container["batch_token"], user)
         if container["status"] != "parsed":
-            raise ApiError(409, "请先完成 ZIP 容器解析并确认预览")
+            raise ApiError(409, "请先完成容器解析并确认预览")
         staging = self._container_directory(container_token) / "staging"
         manifest_path = staging / "manifest.json"
         try:
             preview = json.loads(manifest_path.read_bytes())
         except (OSError, ValueError):
-            raise ApiError(409, "容器解析预览已缺失，请重新上传 ZIP") from None
+            raise ApiError(409, "容器解析预览已缺失，请重新上传容器") from None
         batch_token = container["batch_token"]
         if not batch_token:
             batch_token = token()

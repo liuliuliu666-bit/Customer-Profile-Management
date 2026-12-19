@@ -171,6 +171,7 @@ export interface BatchContainerCase {
 
 export interface BatchContainerPreview {
   version?: number;
+  container_kind?: "zip" | "xlsx" | "docx" | "pdf" | string;
   cases: BatchContainerCase[];
   excluded: { path: string; reason: string }[];
   duplicates: { sha256: string; paths: string[] }[];

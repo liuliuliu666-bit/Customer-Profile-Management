@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { once } from "node:events";
 import { createBondApi } from "../src/bond/contract.ts";
 import { batchManifest, checkNewBatchSize, describeManifestErrors, extraResumeFolders, groupDirectoryFiles, matchResumeBatch, maxBatchCases, syntheticBatchFiles } from "../src/bond/batch-directory.ts";
-import { containerAsUploadFile, containerPreviewNotice } from "../src/bond/batch-container.ts";
+import { containerAsUploadFile, containerPreviewNotice, isContainerFilename } from "../src/bond/batch-container.ts";
 import { describeBatchFailure, describeRecognitionFailure } from "../src/bond/batch-errors.ts";
 import { checkSkippedFile, fileDigest, sha256Hex, skippableFileReason, uploadBatchFile, verifyBatchFiles } from "../src/bond/batch-transfer.ts";
 import { folderLimitMessage, proposeFolderRange } from "../src/bond/folder-range.ts";
@@ -311,6 +311,12 @@ test("container upload state adapts to chunk protocol and preview notice", () =>
   const base = { token: "container", status: "uploading", case_type: "own", original_name: "11.4.zip",
     size: 256, uploaded_bytes: 128, uploaded_chunks: 1, chunk_size: 128, chunk_count: 2,
     completed_chunks: [0], missing_chunks: [1], expires_at: "2026-12-21T00:00:00Z" };
+  assert.equal(isContainerFilename("materials.zip"), true);
+  assert.equal(isContainerFilename("materials.xlsx"), true);
+  assert.equal(isContainerFilename("materials.xlsm"), true);
+  assert.equal(isContainerFilename("materials.docx"), true);
+  assert.equal(isContainerFilename("materials.pdf"), true);
+  assert.equal(isContainerFilename("materials.exe"), false);
   const uploading = containerAsUploadFile(base);
   assert.equal(uploading.status, "uploading");
   assert.deepEqual(uploading.missing_chunks, [1]);

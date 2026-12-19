@@ -3,6 +3,14 @@
 > 负责人离职完整交接见 [`docs/PROJECT-HANDOFF-20261201.md`](docs/PROJECT-HANDOFF-20261201.md)。接手先阅读该文件和未提交 WIP 快照。
 > 新 GPT 会话直接按 [`docs/AI-SESSION-HANDOFF.md`](docs/AI-SESSION-HANDOFF.md) 开场。
 
+## 2026-12-18 单文件 Office/PDF 容器解析扩展
+
+- 单文件容器入口扩展支持 `.xlsx` / `.xlsm` / `.docx` / `.pdf`：XLSX/XLSM 只读提取 `xl/media`、`xl/embeddings`，解析 DISPIMG、绘图锚点和 OLE 对象，按工作表行公司名分组并按表头生成查重/街景/地址查验等业务文件名；DOCX 提取 `word/media`、`word/embeddings`；PDF 读取 `EmbeddedFiles`。
+- 提取的 Office/PDF 材料先标准化为临时 ZIP，再复用 ZIP 的路径安全校验、解压预算、重复检测、公司分组、预览确认、`upload_batches`、`finalize`、Worker 识别和导出链路。Office 宏、ActiveX、脚本不执行；OLE Package/Ole10Native 按文件字节和文件名提示尝试恢复，无法安全恢复的对象进入排除项。
+- 前端容器入口、文件选择、帮助文案和合成接口同步接受 ZIP、XLSX/XLSM、DOCX、PDF；单文件容器预览仍保留成员来源路径（工作表/单元格、`word-media`、`word-embeddings`、`pdf-attachments`）。
+- 本轮仍不支持 7z/RAR、嵌套 ZIP、PDF 合并扫描页按页拆分，以及部分第三方 Office 专有嵌入对象；这类文件会在预览排除或返回明确错误。
+- 验证：`backend/tests` 501 项通过（新增 Office/PDF 容器回归）；前端 87 项、`pnpm typecheck`、`pnpm build` 通过；5189 合成体验用真实浏览器完成 DOCX 容器选择、分片上传、预览确认、建档和批次完成检查。真实授权 Office/PDF 样板与部署环境磁盘配额仍需补跑验收。
+
 ## 2026-12-18 单文件 ZIP 容器批量上传
 
 - 批量上传页新增“单个 ZIP 容器”入口：浏览器只做后缀/大小选择，ZIP 分片上传后由服务端安全展开、校验路径/符号链接/加密/压缩炸弹与解压预算，再展示公司分组、重复内容、待补充件、未知/系统排除项和可选公司地址表预览；用户确认后才创建上传批次。

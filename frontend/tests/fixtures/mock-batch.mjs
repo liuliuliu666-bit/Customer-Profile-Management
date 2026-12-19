@@ -67,7 +67,7 @@ export function mockBatchRoute({ delay, now, createArchive, allowedExtensions, d
   function containerPreview(container) {
     const content = containerContent(container.original_name, container.previewToken ?? "preview");
     const fileToken = container.previewToken ?? token();
-    const folderName = container.original_name.replace(/\.zip$/i, "").replace(/[\\/]+/g, " ").trim() || "待确认公司";
+    const folderName = container.original_name.replace(/\.(zip|xlsx|xlsm|docx|pdf)$/i, "").replace(/[\\/]+/g, " ").trim() || "待确认公司";
     const file = { token: fileToken, original_name: "formation.txt", relative_path: "formation.txt",
       size: content.length, status: "ready", error: null, sha256: sha(content), mime: "text/plain" };
     return { version: 1, cases: [{ folder_key: folderName, folder_name: folderName, file_count: 1,
@@ -155,8 +155,9 @@ export function mockBatchRoute({ delay, now, createArchive, allowedExtensions, d
         if (request.method === "POST") {
           const body = JSON.parse((await read(request, 64 * 1024))?.toString() || "null") ?? {};
           if (!["own", "client"].includes(body.case_type)) return send(400, "请选择档案类型：自有公司(own) 或 客户公司(client)");
-          if (typeof body.name !== "string" || !/\.zip$/i.test(body.name) || !Number.isSafeInteger(body.size) || body.size < 1) {
-            return send(400, "请选择一个 ZIP 容器文件");
+          if (typeof body.name !== "string" || !/\.(zip|xlsx|xlsm|docx|pdf)$/i.test(body.name)
+              || !Number.isSafeInteger(body.size) || body.size < 1) {
+            return send(400, "请选择一个 ZIP、XLSX/XLSM、DOCX 或 PDF 容器文件");
           }
           const item = { token: token(), owner: user.id, status: "uploading", case_type: body.case_type,
             note: String(body.note || ""), batch_name: String(body.batch_name || ""), archive_name: String(body.archive_name || ""),

@@ -3,7 +3,7 @@
 import { computed, inject, onBeforeUnmount, provide, ref, shallowRef, watch, type InjectionKey, type ShallowRef } from "vue";
 import { BondHttpError, type CaseType } from "./contract";
 import { batchManifest, checkNewBatchSize, describeManifestErrors, extraResumeFolders, groupDirectoryFiles, matchResumeBatch, type DirectoryGroup } from "./batch-directory";
-import { containerAsUploadFile, containerPreviewNotice } from "./batch-container";
+import { containerAsUploadFile, containerPreviewNotice, isContainerFilename } from "./batch-container";
 import { checkSkippedFile, fileHasIssue, skippableFileReason, uploadBatchFile, verifyBatchFiles } from "./batch-transfer";
 import { describeBatchFailure } from "./batch-errors";
 import { compressMaterial } from "./compress-material";
@@ -55,7 +55,7 @@ function createBatchUpload() {
     sum + (group.files?.reduce((bytes, file) => bytes + file.uploaded_bytes, 0) ?? group.uploaded_bytes), 0) ?? 0);
   const created = computed(() => remote.value?.cases.filter(group => group.status === "queued" && group.case_no).length ?? 0);
   const containerPreview = computed(() => container.value?.preview);
-  // 文件夹批次仍要求材料目录与公司地址表齐全；ZIP 容器可自带公司目录和可选地址表，
+  // 文件夹批次仍要求材料目录与公司地址表齐全；单文件容器可自带公司目录和可选地址表，
   // 确认导入后由服务端先排好分组，再复用同一套逐案建档协议。
   const sheetReady = computed(() => remote.value?.source === "container"
     || remote.value?.sheet?.status === "parsed" || Boolean(sheetFile.value));
@@ -119,17 +119,17 @@ function createBatchUpload() {
     else clearContainer();
   }
 
-  /** 选择 ZIP 容器：浏览器只做后缀和大小检查，安全展开与公司分组在服务端完成。 */
+  /** 选择单文件容器：浏览器只做后缀和大小检查，解析、宏隔离与分组在服务端完成。 */
   function selectContainer(file: File | undefined) {
     if (disposed || working.value || remote.value || !file) return;
     error.value = "";
     notice.value = "";
-    if (!/\.zip$/i.test(file.name)) {
-      error.value = "单文件容器请选择 ZIP 文件（.zip）";
+    if (!isContainerFilename(file.name)) {
+      error.value = "单文件容器请选择 ZIP、XLSX/XLSM、DOCX 或 PDF 文件";
       return;
     }
     if (!file.size) {
-      error.value = "ZIP 文件为空，请重新选择";
+      error.value = "容器文件为空，请重新选择";
       return;
     }
     uploadMode.value = "container";
@@ -148,7 +148,7 @@ function createBatchUpload() {
     }
     clearContainer();
     error.value = "";
-    notice.value = token ? "已清除 ZIP 容器解析结果，未创建任何档案。" : "";
+    notice.value = token ? "已清除容器解析结果，未创建任何档案。" : "";
   }
 
   /** 选择「公司地址表」xlsx/xlsm：与材料目录并排的第二个上传口。 */
@@ -237,7 +237,7 @@ function createBatchUpload() {
           if (!isCurrent(operation)) return;
           uploadMode.value = "container";
           container.value = detail;
-          notice.value = "已恢复上次 ZIP 容器解析预览，确认后即可导入。";
+          notice.value = "已恢复上次容器解析预览，确认后即可导入。";
         }
         listed = true;
         return;
@@ -251,7 +251,7 @@ function createBatchUpload() {
         uploadMode.value = "container";
         validated.value = true;
         clearContainer();
-        if (isActive(batch)) notice.value = "ZIP 容器材料已导入，点击继续创建档案并排队识别。";
+        if (isActive(batch)) notice.value = "容器材料已导入，点击继续创建档案并排队识别。";
       } else {
         uploadMode.value = "folder";
         if (isActive(batch)) notice.value = "请重新选择原目录，核对后可继续上传。";
@@ -419,7 +419,7 @@ function createBatchUpload() {
     }
     if (sheet.status === "parsed") return;
     if (remote.value?.source === "container") {
-      throw new Error("容器内公司地址表尚未完成解析，请重新解析 ZIP");
+      throw new Error("容器内公司地址表尚未完成解析，请重新解析容器");
     }
     const local = sheetFile.value;
     if (!local) throw new Error("请先选择「公司地址表」（xlsx 或 xlsm 任选其一），两份材料齐全后才能开始分析");
@@ -466,7 +466,7 @@ function createBatchUpload() {
     }
   }
 
-  /** 上传并解析 ZIP 容器；确认前只生成预览，不创建公司档案。 */
+  /** 上传并解析容器文件；确认前只生成预览，不创建公司档案。 */
   async function runContainer() {
     if (disposed || working.value || uploadMode.value !== "container" || !containerFile.value || !caseType.value) return;
     const operation = begin("uploading");
@@ -514,7 +514,7 @@ function createBatchUpload() {
           }
         });
         if (!isCurrent(operation)) return;
-        // 最后一个分片由服务端就地合并为 uploaded；再调用 complete 做 ZIP 安全展开和分组预览。
+        // 最后一个分片由服务端就地合并为 uploaded；再调用 complete 做安全解析和分组预览。
         if (container.value?.status !== "parsed") {
           const { container: parsed } = await api.completeUploadContainer(containerToken, signal);
           if (!isCurrent(operation)) return;
@@ -522,7 +522,7 @@ function createBatchUpload() {
         }
       }
       if (container.value?.status !== "parsed" || !container.value.preview) {
-        throw new Error(container.value?.error || "ZIP 容器未完成解析，请检查文件后重试");
+        throw new Error(container.value?.error || "容器未完成解析，请检查文件后重试");
       }
       notice.value = "容器解析完成：" + containerPreviewNotice(container.value.preview);
     } catch (failure) {
@@ -536,7 +536,7 @@ function createBatchUpload() {
           } catch { /* 保留当前预览，错误详情已在上方展示 */ }
         }
       } else {
-        notice.value = "ZIP 上传已暂停，已接收分片会保留。";
+        notice.value = "容器上传已暂停，已接收分片会保留。";
       }
     } finally {
       end(operation);
@@ -561,7 +561,7 @@ function createBatchUpload() {
       uploadMode.value = "container";
       applyRemote(batch);
       validated.value = true;
-      notice.value = "ZIP 容器已导入，正在创建公司档案并排队识别。";
+      notice.value = "容器已导入，正在创建公司档案并排队识别。";
       imported = true;
     } catch (failure) {
       if (isCurrent(operation) && !signal.aborted) error.value = message(failure);

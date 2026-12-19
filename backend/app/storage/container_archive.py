@@ -18,10 +18,12 @@ import zipfile
 import zlib
 
 from backend.app.services import company_sheet, local_recognition as recognition, sorting_attachments
+from backend.app.storage import container_documents
 from backend.app.storage.local_case_store import MAX_FILES, MAX_TOTAL, upload_file_limit
 
 # 外层容器与解压后预算。压缩包按整个上传链路限制；展开后的总量仍受
 # 服务器本地容量保护，避免只检查单个公司而放过压缩炸弹。
+SUPPORTED_CONTAINER_SUFFIXES = set(container_documents.OUTER_SUFFIXES)
 MAX_ARCHIVE_BYTES = 4 * 1024**3
 MAX_EXPANDED_BYTES = 16 * 1024**3
 MAX_CONTAINER_MEMBERS = 50_000
@@ -158,18 +160,55 @@ def _sort_key(value):
 
 
 def prepare_archive(archive_path, staging_dir, *, allowed_extensions,
-                    ensure_capacity=None, reserve=None) -> dict:
-    """安全展开 ZIP 并返回标准清单。
+                    ensure_capacity=None, reserve=None, outer_name=None) -> dict:
+    """识别外层容器并返回标准文件清单。
 
-    输出结构：``cases`` 按公司分组，``excluded`` 记录未支持/系统成员，
-    ``duplicates`` 按摘要列出重复内容，``sheet`` 是可选公司地址表。
-    每个可导入成员已落到 ``staging_dir/members/<token>.data``，确认导入时由
-    存储层移动，不重复解压；已落盘但未确认的文件由容器 TTL 和删除入口清理。
+    ZIP 直接安全展开；XLSX/XLSM、DOCX 和 PDF 先由 ``container_documents``
+    只读提取内嵌附件/媒体到临时标准化 ZIP，再复用同一套路径校验、公司分组、
+    预算和摘要逻辑。输出 ``cases``、``excluded``、``duplicates``、``sheet``
+    和 ``summary``；每个可导入成员落到 staging，确认后才会进入业务库。
     """
     archive_path = Path(archive_path)
     staging_dir = Path(staging_dir)
     if not archive_path.is_file():
-        raise ContainerError("容器上传文件不存在，请重新上传 ZIP")
+        raise ContainerError("容器上传文件不存在，请重新上传")
+    try:
+        kind = container_documents.detect_container_kind(archive_path, outer_name=outer_name)
+    except container_documents.ContainerDocumentError as error:
+        raise ContainerError(str(error)) from None
+    if kind == "zip":
+        result = _prepare_zip_archive(archive_path, staging_dir, allowed_extensions=allowed_extensions,
+                                       ensure_capacity=ensure_capacity, reserve=reserve)
+        result["container_kind"] = "zip"
+        return result
+    normalized = staging_dir.parent / "normalized-container.zip"
+    normalized.unlink(missing_ok=True)
+    try:
+        try:
+            meta = container_documents.normalize_document_container(
+                archive_path, normalized, allowed_extensions=allowed_extensions,
+                max_total=MAX_EXPANDED_BYTES, outer_name=outer_name)
+        except container_documents.ContainerDocumentError as error:
+            raise ContainerError(str(error)) from None
+        result = _prepare_zip_archive(normalized, staging_dir, allowed_extensions=allowed_extensions,
+                                       ensure_capacity=ensure_capacity, reserve=reserve, fixed_group_depth=1)
+    finally:
+        normalized.unlink(missing_ok=True)
+    result["container_kind"] = meta["kind"]
+    result["warnings"] = list(dict.fromkeys([*meta.get("warnings", []), *result.get("warnings", [])]))
+    result["excluded"] = [*meta.get("excluded", []), *result.get("excluded", [])]
+    result["summary"]["ignored_files"] = len(result["excluded"])
+    result["summary"]["warnings"] = len(result["warnings"])
+    return result
+
+
+def _prepare_zip_archive(archive_path, staging_dir, *, allowed_extensions,
+                         ensure_capacity=None, reserve=None, fixed_group_depth=None) -> dict:
+    """安全展开 ZIP 并返回标准清单；供外层 ZIP 和 Office/PDF 标准化 ZIP 复用。"""
+    archive_path = Path(archive_path)
+    staging_dir = Path(staging_dir)
+    if not archive_path.is_file():
+        raise ContainerError("容器上传文件不存在，请重新上传")
     if staging_dir.exists():
         for child in staging_dir.iterdir():
             if child.is_dir():
@@ -230,7 +269,9 @@ def prepare_archive(archive_path, staging_dir, *, allowed_extensions,
         non_sheet = [item for item in entries if item["suffix"] not in (".xlsx", ".xlsm")]
         marker_depths = [len(marker) for item in non_sheet
                          if (marker := _company_marker_prefix(item["parts"]))]
-        if marker_depths:
+        if fixed_group_depth:
+            fallback_depth = fixed_group_depth
+        elif marker_depths:
             fallback_depth = min(marker_depths)
         else:
             depth_counts = defaultdict(int)
