@@ -3,6 +3,13 @@
 > 负责人离职完整交接见 [`docs/PROJECT-HANDOFF-20261201.md`](docs/PROJECT-HANDOFF-20261201.md)。接手先阅读该文件和未提交 WIP 快照。
 > 新 GPT 会话直接按 [`docs/AI-SESSION-HANDOFF.md`](docs/AI-SESSION-HANDOFF.md) 开场。
 
+## 2026-12-19 州 Certified Copies 漏分类与低置信候选状态修复
+
+- 实际档案 `20261219091` 的 `PAX TRANSIT TRADERS INC` 并非主体冲突：此前只有 EIN 来源进入公司候选，得分 80 低于阈值 90。复核 8 份材料发现 `1339` 是加州州务卿 Business Programs Division 的 Certified Copies，正文有 `Entity Name`、`Entity No`、`Formed In: CALIFORNIA`、`Stock Corporation - CA - General` 和 `Date Filed`，但被误分为 `other`。
+- `intake_rules.classify()` 新增受栏目约束的 Certified Copies 登记识别：必须同时命中 Certified Copies、州机关、Entity Name 和 Entity No，才归为 `registration`；随后沿用既有主体/登记解析得到公司名、CA、州登记号、成立日期和公司类型，防止泛化接受普通认证副本。
+- 单候选低分时 `candidate_groups.status` 改为 `low_confidence`，前端显示“低置信候选”；`competing` 仅用于分差不足的多候选竞争。只读回放 `20261219091` 已从 `low_confidence` 恢复为 `extracted`，来源包含 Certified Copies 与 EIN 两份原件。
+- 验证：后端完整 `524` 项、前端 `93` 项、`pnpm typecheck`、`pnpm build` 通过；新增 Certified Copies 正式登记锚点和单来源低置信状态回归。服务重启后需对该档案执行一次重新识别，使已固化旧快照更新。
+
 ## 2026-12-19 公司主体候选级裁决与可操作复核
 
 - 新增 `company_name.py` 统一全半角、空白、标点、法定后缀（`LLC`/`L.L.C.`/`L L C` 等）和保守的 `O/0`、`I/1`、`RN/M` OCR 变体比较键；原始 OCR 文本、来源坐标和人工确认值不改写。

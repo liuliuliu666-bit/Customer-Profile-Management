@@ -3,6 +3,7 @@ import type { CaseFieldCandidateGroup } from "./contract";
 const statusLabels: Record<string, string> = {
   suggested: "建议候选",
   competing: "评分竞争",
+  low_confidence: "低置信候选",
   review: "待复核",
   conflict: "冲突硬失败",
   adopted: "已人工采用",

@@ -214,7 +214,7 @@ export interface CaseFieldCandidateGroup {
   normalized_value?: string;
   group_key?: string;
   rejected?: boolean;
-  status?: "suggested" | "competing" | "review" | "conflict" | "adopted" | "rejected" | string;
+  status?: "suggested" | "competing" | "low_confidence" | "review" | "conflict" | "adopted" | "rejected" | string;
   score?: number;
   reasons?: string[];
   hard_reason?: string | null;

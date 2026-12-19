@@ -9,6 +9,7 @@ test("candidate labels distinguish conflict scope, OCR variants and model recomm
   assert.equal(candidateReasonLabel("registry_conflict"), "登记号/州互斥");
   assert.equal(variantKindLabel("ocr_variant"), "OCR 变体，已合并");
   assert.equal(candidateGroupLabel({ status: "conflict", agent_recommended: true }), "模型建议");
+  assert.equal(candidateGroupLabel({ status: "low_confidence", agent_recommended: false }), "低置信候选");
   assert.equal(mergedVariantLabel({ variants: [
     { value: "ALPHA LLC", sources: [] },
     { value: "ALPHA L.L.C.", variant_kind: "format_variant", sources: [] },

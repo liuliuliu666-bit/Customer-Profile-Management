@@ -6,7 +6,7 @@ from unittest import TestCase
 
 from backend.app.agents import field_review
 from backend.app.agents.recognition import Candidate, Evidence
-from backend.app.services import company_name, local_recognition as recognition
+from backend.app.services import company_name, demo, intake_rules, local_recognition as recognition
 
 
 def boxes(lines):
@@ -50,6 +50,56 @@ class CompanyCandidateReviewTest(TestCase):
         self.assertTrue({"format_variant", "ocr_variant"} & kinds)
         self.assertTrue(all(not source.get("rejected") for source in group["sources"]))
         self.assertTrue(all(source["page"] == 1 and source["bbox"] for source in company["sources"]))
+
+    def test_single_ein_candidate_is_low_confidence_not_margin_competition(self):
+        docs = documents("ein.pdf")
+        case_texts = texts(["INTERNAL REVENUE SERVICE", "LEGAL NAME: SOLO HOLDINGS INC",
+                            "EIN: 99-1234567"])
+        fields, _, _ = recognition.extract_case(docs, case_texts, originals=None)
+        company = company_field(fields)
+        self.assertEqual((company["value"], company["status"]), ("", "low_confidence"))
+        self.assertEqual(len(company["candidate_groups"]), 1)
+        self.assertEqual(company["candidate_groups"][0]["status"], "low_confidence")
+        self.assertEqual(company["candidate_groups"][0]["score"], 80)
+
+    def test_california_certified_copies_supplies_registration_anchor(self):
+        def located(text, left, top, right, bottom):
+            return [text, 1, (left, top, right, bottom)]
+
+        rows = [
+            located("California Secretary of State", .2926, .0572, .7736, .0955),
+            located("Business Programs Division", .118, .09, .40, .11),
+            located("Certified Copies", .08, .12, .25, .14),
+            located("Entity Name:", .1181, .2075, .2179, .2249),
+            located("PAX TRANSIT TRADERS INC", .2272, .2075, .4493, .2248),
+            located("Formed In:", .1181, .226, .20, .243),
+            located("CALIFORNIA", .2272, .226, .33, .243),
+            located("Entity No.:", .1181, .2436, .1997, .2610),
+            located("B20260368783", .2100, .2435, .3208, .2609),
+            located("Date Filed", .2875, .3485, .3655, .3659),
+            located("08/12/2026", .2875, .3655, .3692, .3828),
+            located("Stock Corporation - CA - General", .08, .42, .55, .44),
+        ]
+        regions = [demo.Region(text, page, location) for text, page, location in rows]
+        kind, _, route, subtype = intake_rules.classify(regions, "synthetic.pdf")
+        self.assertEqual((kind, route["state"], route["rule"], subtype),
+                         ("registration", "CA", "company_ca", "registration"))
+
+        docs = documents("certified-copies.pdf", "ein.pdf")
+        case_texts = {
+            1: {"rows": rows, "pages": ["pdf_text"]},
+            2: {"rows": boxes(["INTERNAL REVENUE SERVICE", "LEGAL NAME: PAX TRANSIT TRADERS INC",
+                               "EIN: 42-4439570"]), "pages": ["pdf_text"]},
+        }
+        fields, _, documents_meta = recognition.extract_case(docs, case_texts, originals=None)
+        by_key = {field["key"]: field for field in fields}
+        self.assertEqual(documents_meta[1]["doc_type"], "registration")
+        for key, value in (("company.name", "PAX TRANSIT TRADERS INC"), ("company.state", "CA"),
+                           ("company.registration_no", "B20260368783"),
+                           ("company.filing_date", "2026-08-12"), ("company.entity_type", "Corporation")):
+            self.assertEqual(by_key[key]["value"], value, key)
+            self.assertEqual(by_key[key]["status"], "extracted", key)
+        self.assertEqual({source["document_id"] for source in by_key["company.name"]["sources"]}, {1, 2})
 
     def test_two_files_with_different_companies_remain_archive_conflict(self):
         docs = documents("alpha.pdf", "beta.pdf")

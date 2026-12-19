@@ -3,6 +3,8 @@
 ## 公司主体候选级裁决与可操作复核（2026-12-19）
 
 - 公司名称先归一化再判断主体冲突。`company_name.py` 统一全半角、空白、短横线、标点和法定后缀（`LLC` / `L.L.C.` / `L L C` 等），并对本机常见 `O/0`、`I/1`、`RN/M` 混淆生成保守比较键；原始 OCR 字符串不改写，候选组保留每个原始值和来源坐标。
+- 加州州务卿 `Business Programs Division` 的 `Certified Copies` 页面若同时出现 `Entity Name` 与 `Entity No`，归为正式 `registration`，由既有空间邻接规则读取 Entity Name、Entity Number、`Date Filed`、州机关和公司类型，参与主体、州与登记号锚点；不再落为 `other`。`Entity Type: Stock Corporation` 与公司名前后的 `INC` 也互证类型。
+- 单来源候选未过公司名阈值时，候选组状态记为 `low_confidence`（低置信候选）；只有多个有效候选分差不足时才标为 `competing`（评分竞争），避免界面把“只有一条来源但分数不够”误写成竞争。
 - `sorting_subject.subject_analysis()` 只在单文件内分组。单文件出现多个规范化名称时，仅该文件的候选带 `document_subject_conflict`；其他文件一致候选继续参与 `field_confidence.decide`。只有不同文件给出不同名称、登记号/州形成互斥锚点或税号锚点互斥时，才设置存档级 `conflict`，不自动选择。
 - 唯一登记锚点继续参与确认：明确州、州登记号或成立日期、法定后缀与同一公司名形成唯一组合时，即使另一份 EIN 文件内部存在名称歧义，也保留一致文件的高可信候选；真正不明的候选仍留待人工。境外/非公司材料及已有地址、证件归属边界不变。
 - 公司名字段输出 `candidate_groups`：每组含规范化展示值、状态、是否被拒、硬失败原因、有效来源、被拒来源及已归并的格式/OCR 变体。字段同时保留旧 `candidates` 兼容结构；字段级 `conflict_scope` 和 `conflict_reasons` 明确单文件歧义、跨文件主体冲突、登记锚点互斥或税号互斥。

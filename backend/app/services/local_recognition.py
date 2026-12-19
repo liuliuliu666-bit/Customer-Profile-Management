@@ -1057,8 +1057,12 @@ def _company_candidate_views(group, approved, held, decision_note):
         if accepted_items:
             status = "suggested"
         elif viable:
-            status = "competing" if decision_note in {field_confidence.REASONS["margin"],
-                                                       field_confidence.REASONS["low"]} else "review"
+            if decision_note == field_confidence.REASONS["low"]:
+                status = "low_confidence"
+            elif decision_note == field_confidence.REASONS["margin"]:
+                status = "competing"
+            else:
+                status = "review"
         else:
             status = "conflict"
         groups.append({

@@ -364,8 +364,16 @@ def classify(rows, filename, *, evidence_only=False):
         return ("ein_notice", demo.company_candidates(rows),
                 {"state": None, "rule": "federal_ein", "reason": "federal_scope"}, "ein_notice")
 
+    # 加州州务卿 Certified Copies 回执会展示 Entity Name / Entity No 等正式登记栏，
+    # 但它没有 Articles/Receipt 标题；须同时有机关与实体栏位才归为州登记材料。
+    certified_registration = bool(
+        re.search(r"\bCERTIFIED\s+COPIES?\b", page_text)
+        and re.search(r"\b(?:BUSINESS\s+PROGRAMS\s+DIVISION|SECRETARY\s+OF\s+STATE)\b", page_text)
+        and re.search(r"\bENTITY\s+NAME\b", page_text)
+        and re.search(r"\bENTITY\s+(?:NO\.?|NUMBER)\b", page_text)
+    )
     matched = [(name, demo.literal(pattern, top)) for name, pattern in REGISTRATION_TITLES]
-    subtype = next((name for name, match in matched if match), None)
+    subtype = "registration" if certified_registration else next((name for name, match in matched if match), None)
     if not subtype:
         full = body(" ".join(row.text for row in rows))
         if contact_note_body(full):
