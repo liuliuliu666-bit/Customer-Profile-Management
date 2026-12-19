@@ -546,6 +546,29 @@ function createBatchUpload() {
     }
   }
 
+  /** 保存预览中的公司改名、文件移动和新增分组；只更新暂存清单。 */
+  async function updateContainerGroups(cases: { folder_key: string; folder_name: string; file_tokens: string[] }[]) {
+    if (disposed || working.value || !container.value || container.value.status !== "parsed") return false;
+    const operation = begin("saving");
+    const signal = operation.signal;
+    error.value = "";
+    notice.value = "";
+    try {
+      await verifyUploadSession(signal);
+      if (!isCurrent(operation)) return false;
+      const { container: fresh } = await api.updateUploadContainerPreview(container.value.token, { cases }, signal);
+      if (!isCurrent(operation)) return false;
+      container.value = fresh;
+      notice.value = "容器分组调整已保存，请核对预览后再确认导入。";
+      return true;
+    } catch (failure) {
+      if (isCurrent(operation) && !signal.aborted) error.value = message(failure);
+      return false;
+    } finally {
+      end(operation);
+    }
+  }
+
   /** 确认容器预览后创建上传批次，再恒用原有逐案建档/识别链路。 */
   async function confirmContainer() {
     if (disposed || working.value || !container.value || container.value.status !== "parsed") return;
@@ -866,7 +889,7 @@ function createBatchUpload() {
   return { available, remote, directory, caseType, note, batchName, archiveName, phase, error, notice, storageNotice, fileErrors, caseErrors, caseIssues, activeFile, activeCase,
     active, working, folders, created, ready, validated, preserveOriginal, extraFolders, selectionWarnings, selectionExclusions,
     processing, processingFiles, received, sheetFile, sheetReady, sheetParsed, selectSheet,
-    uploadMode, container, containerFile, containerPreview, pdfMode, selectContainer, setUploadMode, discardContainer, runContainer, confirmContainer,
+    uploadMode, container, containerFile, containerPreview, pdfMode, selectContainer, setUploadMode, discardContainer, updateContainerGroups, runContainer, confirmContainer,
     restore, selectFiles, selectMaterials, selectGroups, removeDirectory,
     confirmOriginalFolders, run, pause, cancelPreparation, updateBatch, refreshRecognition, deleteBatch, deleteBatches, reset, releasePage, dispose };
 }

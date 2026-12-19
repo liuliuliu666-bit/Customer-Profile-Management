@@ -55,7 +55,7 @@ function created(result: CaseUploadResult) {
         <section class="archive-card case-panel">
           <h2>{{ mode === "single" ? "识别与校验" : "上传和续传" }}</h2>
           <p class="subtle">{{ mode === "single" ? "提交后在档案详情核对字段和来源。缺件或有冲突的材料可转人工复核。"
-            : "文件夹批次在后台切换页面可继续上传，刷新后重新选择原目录可续传；ZIP/Office/PDF 容器先给出解析预览，确认后才建档和识别。" }}</p>
+            : "文件夹批次在后台切换页面可继续上传，刷新后重新选择原目录可续传；ZIP/Office/PDF 容器先给出解析预览，可调整公司分组，确认后才建档和识别。" }}</p>
         </section>
       </aside>
     </div>

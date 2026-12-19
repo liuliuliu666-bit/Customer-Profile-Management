@@ -9,7 +9,7 @@
 - `.docx`：读取 `word/media`、`word/embeddings`；
 - `.pdf`：读取 PDF `EmbeddedFiles` 内嵌附件，或按页拆分为独立 PDF 材料。
 
-7z/RAR、嵌套 ZIP、部分第三方 Office 专有嵌入对象仍不在支持范围；
+嵌套 ZIP 最多自动展开 1 层；7z/RAR、更深层嵌套压缩包、部分第三方 Office 专有嵌入对象仍不在支持范围；
 无法安全提取的对象会进入预览排除项，整包格式不支持或加密时拒绝解析。`xlsm` 和 `docx` 中的
 宏、ActiveX 组件不会被提取或执行。
 
@@ -21,7 +21,7 @@
   → 原有 finalize → Store.store_upload 建档 → Worker OCR/分类/归属/地址复核
 ```
 
-- 浏览器不在客户端解包 Office/PDF/ZIP，也不把成员路径直接用作磁盘路径。
+- 浏览器不在客户端解包 Office/PDF/ZIP，也不把成员路径直接用作磁盘路径。预览页可以修改公司分组名称、移动文件或新增公司分组，调整通过服务端预览接口保存后再确认导入。
 - Office/PDF 提取结果先落到标准化临时 ZIP，再复用 ZIP 的路径校验、公司分组、压缩预算、
   重复检测和摘要逻辑；确认前不创建 `cases`、不排队识别。
 - 确认后复用现有逐公司 `finalize`，重复项、问题件、编号顺序、地址证据、人工复核、
@@ -49,8 +49,8 @@ XLSX/XLSM 的表格行分组按 A 列公司名（或带公司后缀的单元格�
 2. 没有公司标志时，按文件分布最多的目录层推断公司根目录；根级直属材料不静默塞入某家公司，
    列入排除项。
 3. 找不到任何公司目录的扁平 ZIP 会优先按标准文件名中的“公司——类型”前缀分组；无法识别
-   前缀的文件归入“待确认公司”，并在预览中明确提示，必须由用户再点“确认导入并开始建档”
-   才会进入业务库。
+   前缀的文件归入“待确认公司”，并在预览中明确提示。预览页可继续改名、移动文件或新增分组，
+   点击“应用分组调整”保存后再点“确认导入并开始建档”才会进入业务库。
 4. ZIP 根层的唯一可解析 `xlsx/xlsm` 自动识别为「公司地址表」；公司目录内部的表格仍按普通
    材料处理。地址表按现有表头/行序解析；预览阶段会校验每个公司目录都能匹配到地址表行，
    匹配不到时拒绝确认，避免建到一半才失败。
@@ -67,8 +67,7 @@ XLSX/XLSM 的表格行分组按 A 列公司名（或带公司后缀的单元格�
 
 - 外层容器最大 4 GiB，解压后总量最大 16 GiB；每批最多 500 家公司、20,000 份材料；
   每家公司最多 200 份、512 MiB；常规单文件 40 MiB（`xlsx/xlsm` 按现有总上限 512 MiB）。
-- 绝对路径、`..`、NUL、符号链接和加密 ZIP/PDF 整包返回 422；嵌套压缩包、未知扩展名和
-  隐藏/系统文件列入预览排除项；超过安全压缩比（64 MiB 起按 500 倍）的成员按压缩炸弹拒绝。
+- 绝对路径、`..`、NUL、符号链接和加密 ZIP/PDF 整包返回 422；嵌套 ZIP 最多展开 1 层，嵌套内再次出现的压缩包、未知扩展名和隐藏/系统文件列入排除项；嵌套 ZIP 的越界路径、超预算或压缩炸弹拒绝，损坏或加密嵌套 ZIP 作为排除项保留。超过安全压缩比（64 MiB 起按 500 倍）的成员按压缩炸弹拒绝。
 - Office 宏、ActiveX、脚本和可执行文件不执行、不进入材料；单个损坏成员不丢弃整包，会保留在
   公司预览中标记为待补充并进入后续资料问题回执。
 - PDF 支持三种处理方式：`auto` 优先提取 `EmbeddedFiles`、无附件时按页拆分；`attachments` 仅提取内嵌附件；`pages` 强制按页拆分。PDF 不执行脚本，页面拆分受每公司 200 份材料和单文件 40 MiB 限制。
@@ -79,6 +78,7 @@ XLSX/XLSM 的表格行分组按 A 列公司名（或带公司后缀的单元格�
   `pdf_mode`（`auto` / `attachments` / `pages`）、`note`、`batch_name`、`archive_name`。
 - `PUT /api/upload-batches/containers/{token}/chunks/{index}`：分片上传，校验 `X-Chunk-SHA256`。
 - `POST /api/upload-batches/containers/{token}/complete`：按外层格式和 `pdf_mode` 解析并返回预览。
+- `PUT /api/upload-batches/containers/{token}/preview`：在确认前应用分组改名、文件移动或新增分组；只更新容器暂存清单。
 - `POST /api/upload-batches/containers/{token}/confirm`：确认后生成普通批次并返回 `batch`。
 - `GET /api/upload-batches/containers/{token}`、`GET /api/upload-batches/containers`、
   `POST .../cancel`、`POST .../delete`：状态读取、恢复和清理。
@@ -95,5 +95,5 @@ pnpm --dir frontend typecheck
 pnpm --dir frontend build
 ```
 
-合成用例覆盖：ZIP 多公司目录与扁平文件名前缀分组、XLSX 工作表行/单元格图片与内嵌附件、DOCX 媒体/内嵌对象与坏对象排除、PDF EmbeddedFiles 与按页拆分、重复内容提示、空/坏文件、嵌套/未知排除、越界路径/绝对路径/
+合成用例覆盖：ZIP 多公司目录、扁平文件名前缀分组、一层嵌套 ZIP 与预览分组改名/移动文件、XLSX 工作表行/单元格图片与内嵌附件、DOCX 媒体/内嵌对象与坏对象排除、PDF EmbeddedFiles 与按页拆分、重复内容提示、空/坏文件、嵌套/未知排除、越界路径/绝对路径/
 符号链接/加密/超限拒绝、分片续传/幂等、跨账号隔离、HTTP 路由和确认后复用 finalize 建档。

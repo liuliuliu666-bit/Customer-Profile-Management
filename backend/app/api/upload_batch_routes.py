@@ -19,7 +19,7 @@ PATH = re.compile(r"/api/upload-batches(?:/([a-f0-9]{32})"
                   r"|/cases/([a-f0-9]{32})/finalize|/cancel|/delete)?)?")
 CONTAINER_PATH = re.compile(
     r"/api/upload-batches/containers(?:/([a-f0-9]{32})"
-    r"(?:/chunks/(\d{1,9})|/(complete|confirm|cancel|delete))?)?")
+    r"(?:/chunks/(\d{1,9})|/(complete|confirm|preview|cancel|delete))?)?")
 
 
 def dispatch(handler, batches, path, query, user):
@@ -41,18 +41,21 @@ def dispatch(handler, batches, path, query, user):
             return handler.json(batches.list_containers(user, active_only, limit))
         if method == "POST":
             return handler.json({"container": batches.create_container(user, handler.read_json(64 * 1024))}, 201)
-        raise ApiError(404, "ZIP 容器上传入口不存在")
+        raise ApiError(404, "容器上传入口不存在")
     container_match = CONTAINER_PATH.fullmatch(path)
     if container_match:
         container_token, chunk_index, action = container_match.groups()
         if container_token is None:
-            raise ApiError(404, "ZIP 容器上传入口不存在")
+            raise ApiError(404, "容器上传入口不存在")
         if chunk_index is not None and method == "PUT":
             data = handler.body(CHUNK_SIZE + 1024)
             return handler.json(batches.put_container_chunk(
                 container_token, int(chunk_index), data, handler.headers.get("X-Chunk-SHA256"), user))
         if action == "complete" and method == "POST":
             return handler.json(batches.complete_container(container_token, user))
+        if action == "preview" and method == "PUT":
+            return handler.json({"container": batches.update_container_preview(
+                container_token, handler.read_json(64 * 1024), user)})
         if action == "confirm" and method == "POST":
             return handler.json({"batch": batches.confirm_container(container_token, user)})
         if action == "cancel" and method == "POST":
@@ -61,7 +64,7 @@ def dispatch(handler, batches, path, query, user):
             return handler.json(batches.delete_container(container_token, user))
         if method == "GET":
             return handler.json({"container": batches.get_container(container_token, user)})
-        raise ApiError(404, "ZIP 容器操作不存在")
+        raise ApiError(404, "容器操作不存在")
     match = PATH.fullmatch(path)
     if not match:
         raise ApiError(404, "批量上传入口不存在")

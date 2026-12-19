@@ -17,7 +17,7 @@
 - 本地 OCR 优先使用 `rapidocr==3.10.1` 内置的 PP-OCRv6 small ONNX 模型；旧环境缺少新版包时自动回退 `rapidocr-onnxruntime` 的 PP-OCRv4。可用 `BOND_OCR_ENGINE=rapidocr3` 或 `legacy` 强制指定引擎。适配器统一向字段提取、分拣和证据定位返回原有的 `(hits, elapsed)` 协议。
 - 图片和扫描 PDF 进入 RapidOCR 前执行保持几何不变的安全预处理：长边不足 1200 像素时在总像素预算内最高放大 3 倍；低对比度图做 CLAHE 与亮度归一化；模糊图做轻度锐化。空白或极低对比度图片跳过增强，增强图无文本时回退原图。预处理不旋转、不裁剪，证据坐标仍与原件预览一致。
 - 单次最多 200 份、合计 512 MiB，常规单份限 40 MiB。XLSX 允许到单次总上限，读取另受 XML、输出行和字符预算约束。工作簿嵌图保留在原件内，需读取时按原表对应关系复核。HEIC/HEIF 照片受支持（依赖 pillow-heif 解码）。
-- ZIP 在本地核验成员路径、解压预算与摘要，再把归属清楚的成员送入正常上传入口。保留 ZIP 与成员路径对照。相同摘要只证明字节一致，跨目录归属按公司登记、EIN 或其他独立证据复核。单文件 ZIP 容器的分组、预览、确认和截图归档契约见 [`container-upload.md`](container-upload.md)。
+- ZIP 在本地核验成员路径、解压预算与摘要，最多自动展开一层嵌套 ZIP，再把归属清楚的成员送入正常上传入口。保留 ZIP 与成员路径对照。相同摘要只证明字节一致，跨目录归属按公司登记、EIN 或其他独立证据复核。单文件 ZIP 容器的分组、预览、确认和截图归档契约见 [`container-upload.md`](container-upload.md)。
 - 单文件 Office/PDF 容器由 `container_documents.py` 只读提取：XLSX/XLSM 读取 `xl/media`、`xl/embeddings`、DISPIMG 和单元格/绘图锚点，DOCX 读取 `word/media`、`word/embeddings`（含 OLE Package 恢复尝试），PDF 读取 `EmbeddedFiles` 或按页拆分；宏、ActiveX 和脚本不执行。提取结果标准化为临时 ZIP 后复用同一套路径校验、分组和限额。
 - 公司目录、Excel 单元格或独立附件中的截图（如 `——查重.png`、`——地址查验.png`、`——街景.png`、`——房产信息.png`）在 OCR 尚无正文时可按标准文件名兜底归类；有正文时仍以正文证据优先，模糊或矛盾保留待复核。ZIP 容器确认时同步把查重/地址查验/街景图登记到档案截图，识别阶段继续用正文复核。
 - 批传目录选择器标记公司目录的 200 份和 512 MiB 上限，新批次提交前复核相同限额。嵌套目录的归属由用户选定公司目录层级。

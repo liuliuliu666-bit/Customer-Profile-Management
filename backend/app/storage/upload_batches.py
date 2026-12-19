@@ -722,6 +722,71 @@ class UploadBatchStore:
             raise ApiError(422, "容器解析失败，请检查文件格式和内容后重试") from None
         return {"container": self.get_container(container_token, user)}
 
+    @serialized
+    def update_container_preview(self, container_token, body, user):
+        """在确认导入前调整容器分组：改名、移动文件或新增自定义公司组。
+
+        只改 staging 清单和预览 JSON，不触碰业务库；确认时仍重新校验文件摘要、
+        限额和地址表匹配，避免客户端分组调整绕过原有入档边界。
+        """
+        container = self._read_container(container_token, user)
+        if container["status"] != "parsed":
+            raise ApiError(409, "只有已解析的容器预览允许调整分组")
+        staging = self._container_directory(container_token) / "staging"
+        manifest_path = staging / "manifest.json"
+        try:
+            preview = json.loads(manifest_path.read_bytes())
+        except (OSError, ValueError):
+            raise ApiError(409, "容器解析预览已缺失，请重新上传容器") from None
+        cases = body.get("cases") if isinstance(body, dict) else None
+        if not isinstance(cases, list) or not cases or len(cases) > MAX_BATCH_CASES:
+            raise ApiError(400, f"分组数量需在 1–{MAX_BATCH_CASES} 之间")
+        original = {file["token"]: file for case in preview.get("cases", [])
+                    for file in case.get("files", [])}
+        seen, keys, normalized = set(), set(), []
+        for case in cases:
+            if not isinstance(case, dict):
+                raise ApiError(400, "分组内容无效")
+            folder_key = case.get("folder_key")
+            folder_name = case.get("folder_name")
+            tokens = case.get("file_tokens", case.get("files"))
+            if (not isinstance(folder_key, str) or not folder_key.strip()
+                    or len(folder_key) > 512 or any(ord(char) < 32 or ord(char) == 127 for char in folder_key)
+                    or not isinstance(folder_name, str) or not folder_name.strip()
+                    or len(folder_name) > 255 or any(ord(char) < 32 or ord(char) == 127 for char in folder_name)
+                    or not isinstance(tokens, list) or not tokens):
+                raise ApiError(400, "分组名称或文件列表无效")
+            folder_key = folder_key.strip()
+            folder_name = folder_name.strip()
+            if folder_key in keys:
+                raise ApiError(400, "分组标识重复")
+            keys.add(folder_key)
+            files = []
+            for token_value in tokens:
+                if not isinstance(token_value, str) or token_value in seen or token_value not in original:
+                    raise ApiError(400, "分组只能移动当前预览中的文件且每份文件必须唯一")
+                seen.add(token_value)
+                files.append(dict(original[token_value]))
+            if len(files) > MAX_FILES:
+                raise ApiError(400, f"单个公司分组最多 {MAX_FILES} 份材料")
+            total_bytes = sum(int(file.get("size") or 0) for file in files)
+            if total_bytes > MAX_TOTAL:
+                raise ApiError(400, f"单个公司分组总大小超过 {MAX_TOTAL // 1024**2} MiB 限制")
+            normalized.append({"folder_key": folder_key, "folder_name": folder_name,
+                               "file_count": len(files), "total_bytes": total_bytes, "files": files})
+        if len(seen) != len(original):
+            raise ApiError(400, "存在未归入任何公司分组的文件，请完成分组后再保存")
+        preview["cases"] = normalized
+        preview.setdefault("summary", {})
+        preview["summary"]["companies"] = len(normalized)
+        preview["summary"]["files"] = sum(case["file_count"] for case in normalized)
+        preview["summary"]["total_bytes"] = sum(case["total_bytes"] for case in normalized)
+        atomic_bytes(manifest_path, json.dumps(preview, ensure_ascii=False).encode("utf-8"))
+        with self.cases.db(write=True) as db:
+            db.execute("UPDATE upload_containers SET preview_json=? WHERE token=?",
+                       (json.dumps(preview, ensure_ascii=False), container_token))
+        return self.get_container(container_token, user)
+
     def _create_container_batch(self, container, preview, batch_token):
         with self.cases.db() as db:
             existing = db.execute("SELECT token FROM upload_batches WHERE token=?", (batch_token,)).fetchone()

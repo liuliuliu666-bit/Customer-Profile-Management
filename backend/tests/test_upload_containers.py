@@ -224,6 +224,59 @@ class UploadContainerTest(TestCase):
         dated_shown = self.upload(dated, name="dated.zip")["preview"]
         self.assertEqual([case["folder_name"] for case in dated_shown["cases"]], ["Acme", "Beta"])
 
+    def test_nested_zip_expands_one_level_and_limits_depth(self):
+        inner = zip_bytes({
+            "11.4/Alpha LLC/a.txt": b"Alpha material",
+            "11.4/Beta LLC/b.txt": b"Beta material",
+            "deeper.zip": b"not further expanded",
+        })
+        outer = zip_bytes({"batch/companies.zip": inner})
+        preview = self.upload(outer, name="nested.zip")
+        shown = preview["preview"]
+        self.assertEqual([case["folder_name"] for case in shown["cases"]], ["Alpha LLC", "Beta LLC"])
+        self.assertIn("已自动展开 1 个嵌套 ZIP", " ".join(shown["warnings"]))
+        deeper = [item for item in shown["excluded"] if item["path"].endswith("companies/deeper.zip")]
+        self.assertTrue(deeper)
+        self.assertIn("最多展开 1 层", deeper[0]["reason"])
+
+    def test_nested_zip_rejects_unsafe_member_paths(self):
+        inner = zip_bytes({"../evil.txt": b"x"})
+        outer = zip_bytes({"companies.zip": inner})
+        with self.assertRaises(ApiError) as blocked:
+            self.upload(outer, name="unsafe-nested.zip")
+        self.assertEqual(blocked.exception.status, 422)
+        self.assertIn("嵌套 ZIP", str(blocked.exception))
+        self.assertIn("越界", str(blocked.exception))
+
+    def test_container_preview_groups_can_be_renamed_and_files_moved(self):
+        source = zip_bytes({
+            "11.4/Alpha LLC/a.txt": b"alpha one",
+            "11.4/Alpha LLC/a2.txt": b"alpha two",
+            "11.4/Beta LLC/b.txt": b"beta one",
+            "11.4/Beta LLC/b2.txt": b"beta two",
+        })
+        container = self.upload(source, name="groups.zip")
+        preview = container["preview"]
+        by_name = {case["folder_name"]: [item["token"] for item in case["files"]] for case in preview["cases"]}
+        cases = [
+            {"folder_key": "11.4/Alpha LLC", "folder_name": "Alpha Holdings",
+             "file_tokens": [*by_name["Alpha LLC"], by_name["Beta LLC"][0]]},
+            {"folder_key": "custom-beta", "folder_name": "Beta Records",
+             "file_tokens": [by_name["Beta LLC"][1]]},
+        ]
+        updated = self.store.update_container_preview(container["token"], {"cases": cases}, self.user)
+        shown = updated["preview"]
+        self.assertEqual([(case["folder_name"], case["file_count"]) for case in shown["cases"]],
+                         [("Alpha Holdings", 3), ("Beta Records", 1)])
+        with self.assertRaises(ApiError) as incomplete:
+            self.store.update_container_preview(container["token"], {"cases": cases[:1]}, self.user)
+        self.assertEqual(incomplete.exception.status, 400)
+        batch = self.store.confirm_container(container["token"], self.user)
+        self.assertEqual([(case["folder_name"], case["file_count"]) for case in batch["cases"]],
+                         [("Alpha Holdings", 3), ("Beta Records", 1)])
+        receipt = self.store.finalize(batch["token"], batch["cases"][0]["token"], self.user)
+        self.assertEqual(self.cases.detail(receipt["case_no"], self.user)["case"]["doc_count"], 3)
+
     def test_container_chunks_resume_validate_owner_and_are_visible_only_to_owner(self):
         data = b"x" * (CHUNK_SIZE + 9)
         container = self.store.create_container(self.user, {"name": "multi.zip", "size": len(data), "case_type": "client"})
@@ -295,12 +348,24 @@ class UploadContainerHTTPTest(TestCase):
                     self.assertEqual(response.status, 200)
                     preview = json.loads(response.read())["container"]
                     self.assertEqual(preview["preview"]["summary"]["companies"], 1)
+                    source_case = preview["preview"]["cases"][0]
+                    connection.request(
+                        "PUT", "/api/upload-batches/containers/" + container["token"] + "/preview",
+                        json.dumps({"cases": [{"folder_key": source_case["folder_key"],
+                                               "folder_name": "Renamed LLC",
+                                               "file_tokens": [item["token"] for item in source_case["files"]]}]}),
+                        {**base_headers, "Content-Type": "application/json"})
+                    response = connection.getresponse()
+                    self.assertEqual(response.status, 200)
+                    renamed = json.loads(response.read())["container"]
+                    self.assertEqual(renamed["preview"]["cases"][0]["folder_name"], "Renamed LLC")
                     connection.request("POST", "/api/upload-batches/containers/" + container["token"] + "/confirm",
                                        b"", base_headers)
                     response = connection.getresponse()
                     self.assertEqual(response.status, 200)
                     batch = json.loads(response.read())["batch"]
                     self.assertEqual(batch["source"], "container")
+                    self.assertEqual(batch["cases"][0]["folder_name"], "Renamed LLC")
                     self.assertEqual(batch["cases"][0]["files"][0]["status"], "uploaded")
                 finally:
                     server.shutdown()

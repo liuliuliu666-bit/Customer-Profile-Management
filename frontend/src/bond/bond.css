@@ -244,6 +244,10 @@ h1, h2, p { margin: 0; }
 .bond-global-batch > div:first-child { display: flex; gap: 8px 12px; flex-wrap: wrap; }
 .bond-global-batch .el-progress { min-width: 100px; flex: 1; }
 .bond-batch-settings select { min-width: 0; }
+.bond-batch-demo-actions input { min-height: 34px; padding: 5px 8px; border: 1px solid #bdc9d9; border-radius: 5px; font: inherit; }
+.bond-batch-group-name { box-sizing: border-box; min-width: 220px; max-width: 100%; padding: 4px 8px; border: 1px solid #bdc9d9; border-radius: 5px; background: #fff; color: var(--bond-ink); font: inherit; font-weight: 700; }
+.bond-batch-file-target { display: flex; align-items: center; justify-content: flex-end; flex-wrap: wrap; gap: 8px; }
+.bond-batch-file-target select { max-width: 190px; min-height: 30px; padding: 3px 6px; border: 1px solid #bdc9d9; border-radius: 4px; background: #fff; font: inherit; }
 .bond-batch-original, .bond-batch-work-progress { overflow-wrap: anywhere; }
 .bond-batch-work-progress .el-progress { margin-top: 4px; }
 .bond-batch-case-issues { margin: 6px 0; padding-left: 20px; color: #9c4c21; overflow-wrap: anywhere; }

@@ -12,7 +12,9 @@ from collections import Counter, defaultdict
 from hashlib import sha256
 from pathlib import Path, PurePosixPath
 import re
+import shutil
 import stat
+import tempfile
 import uuid
 import zipfile
 import zlib
@@ -176,6 +178,118 @@ def _flat_name_prefix(name):
     return ""
 
 
+def _copy_zip_entry(source_archive, info, target_archive, name):
+    target = zipfile.ZipInfo(name, date_time=info.date_time)
+    target.compress_type = zipfile.ZIP_DEFLATED
+    target.external_attr = info.external_attr
+    with source_archive.open(info) as source, target_archive.open(target, "w") as sink:
+        shutil.copyfileobj(source, sink, READ_BLOCK)
+
+
+def _contains_nested_zip(archive_path):
+    try:
+        with zipfile.ZipFile(archive_path) as archive:
+            for info in archive.infolist():
+                if info.is_dir():
+                    continue
+                parts, problem = _normalize_member(info)
+                if problem or _ignored_reason(parts):
+                    continue
+                if _safe_suffix(parts[-1]) == ".zip":
+                    return True
+    except (zipfile.BadZipFile, OSError):
+        return False
+    return False
+
+
+def _check_zip_ratio(info, label):
+    compressed = int(info.compress_size or 0)
+    if (info.file_size >= RATIO_MIN_BYTES and compressed > 0
+            and info.file_size / compressed > MAX_COMPRESSION_RATIO):
+        raise ContainerError(f"ZIP 成员「{label}」压缩比异常，疑似压缩炸弹")
+
+
+def _expand_nested_zips(outer_path, expanded_path, staging_dir):
+    """把外层 ZIP 的一层嵌套 ZIP 展开到等价临时 ZIP。
+
+    深度限制为一层：嵌套 ZIP 内再次出现的压缩包保留为普通成员，后续清单会将其
+    列入排除项。所有成员路径、加密状态、成员数和展开总量都在写入前校验。
+    """
+    staging_dir.parent.mkdir(parents=True, exist_ok=True)
+    total_size = 0
+    entry_count = 0
+    nested_count = 0
+    excluded_nested = []
+    try:
+        with zipfile.ZipFile(outer_path) as outer, zipfile.ZipFile(
+                expanded_path, "w", zipfile.ZIP_DEFLATED, allowZip64=True) as target:
+            for info in outer.infolist():
+                if info.is_dir():
+                    continue
+                parts, problem = _normalize_member(info)
+                if problem:
+                    raise ContainerError(problem)
+                path = "/".join(parts)
+                ignored = _ignored_reason(parts)
+                if not ignored and _safe_suffix(parts[-1]) == ".zip":
+                    _check_zip_ratio(info, path)
+                    temp_name = tempfile.NamedTemporaryFile(
+                        delete=False, dir=staging_dir.parent, suffix=".nested.zip").name
+                    nested_path = Path(temp_name)
+                    try:
+                        with outer.open(info) as source, nested_path.open("wb") as sink:
+                            shutil.copyfileobj(source, sink, READ_BLOCK)
+                        try:
+                            nested = zipfile.ZipFile(nested_path)
+                        except (zipfile.BadZipFile, OSError):
+                            excluded_nested.append({"path": path, "reason": "嵌套 ZIP 损坏或不是有效 ZIP"})
+                            continue
+                        with nested:
+                            if any(not item.is_dir() and item.flag_bits & 0x1 for item in nested.infolist()):
+                                excluded_nested.append({"path": path, "reason": "嵌套 ZIP 已加密，请先解密后重新上传"})
+                                continue
+                            for item in nested.infolist():
+                                if item.is_dir():
+                                    continue
+                                nested_parts, nested_problem = _normalize_member(item)
+                                if nested_problem:
+                                    raise ContainerError(f"嵌套 ZIP「{path}」{nested_problem}")
+                                nested_stem = _flat_group_label(PurePosixPath(parts[-1]).stem)
+                                combined = "/".join([*parts[:-1], *([nested_stem] if parts[:-1] else []),
+                                                     *nested_parts])
+                                if len(combined) > 1024:
+                                    raise ContainerError(f"嵌套 ZIP「{path}」成员路径超限")
+                                total_size += int(item.file_size or 0)
+                                entry_count += 1
+                                if entry_count > MAX_CONTAINER_MEMBERS:
+                                    raise ContainerError(f"嵌套 ZIP 展开后成员过多，超过 {MAX_CONTAINER_MEMBERS:,} 项限制")
+                                if total_size > MAX_EXPANDED_BYTES:
+                                    raise ContainerError(
+                                        f"嵌套 ZIP 展开后总大小超过 {MAX_EXPANDED_BYTES // 1024**3} GiB 限制")
+                                _check_zip_ratio(item, f"{path}!{combined}")
+                                _copy_zip_entry(nested, item, target, combined)
+                        nested_count += 1
+                    except ContainerError:
+                        raise
+                    except (zipfile.BadZipFile, zlib.error, EOFError, RuntimeError, OSError):
+                        raise ContainerError(f"嵌套 ZIP「{path}」读取失败，请重新打包后上传") from None
+                    finally:
+                        nested_path.unlink(missing_ok=True)
+                    continue
+                total_size += int(info.file_size or 0)
+                entry_count += 1
+                if entry_count > MAX_CONTAINER_MEMBERS:
+                    raise ContainerError(f"ZIP 成员过多，超过 {MAX_CONTAINER_MEMBERS:,} 项限制")
+                if total_size > MAX_EXPANDED_BYTES:
+                    raise ContainerError(f"ZIP 解压后总大小超过 {MAX_EXPANDED_BYTES // 1024**3} GiB 限制")
+                _check_zip_ratio(info, path)
+                _copy_zip_entry(outer, info, target, path)
+    except ContainerError:
+        expanded_path.unlink(missing_ok=True)
+        raise
+    return nested_count, excluded_nested
+
+
 def prepare_archive(archive_path, staging_dir, *, allowed_extensions,
                     ensure_capacity=None, reserve=None, outer_name=None, pdf_mode="auto") -> dict:
     """识别外层容器并返回标准文件清单。
@@ -194,8 +308,24 @@ def prepare_archive(archive_path, staging_dir, *, allowed_extensions,
     except container_documents.ContainerDocumentError as error:
         raise ContainerError(str(error)) from None
     if kind == "zip":
-        result = _prepare_zip_archive(archive_path, staging_dir, allowed_extensions=allowed_extensions,
-                                       ensure_capacity=ensure_capacity, reserve=reserve)
+        if _contains_nested_zip(archive_path):
+            expanded = staging_dir.parent / "expanded-container.zip"
+            expanded.unlink(missing_ok=True)
+            try:
+                nested_count, nested_excluded = _expand_nested_zips(archive_path, expanded, staging_dir)
+                result = _prepare_zip_archive(expanded, staging_dir, allowed_extensions=allowed_extensions,
+                                               ensure_capacity=ensure_capacity, reserve=reserve)
+            finally:
+                expanded.unlink(missing_ok=True)
+            if nested_count:
+                result["warnings"].append(f"已自动展开 {nested_count} 个嵌套 ZIP（最多 1 层）")
+            if nested_excluded:
+                result["excluded"] = [*nested_excluded, *result.get("excluded", [])]
+                result["summary"]["ignored_files"] = len(result["excluded"])
+            result["summary"]["warnings"] = len(result["warnings"])
+        else:
+            result = _prepare_zip_archive(archive_path, staging_dir, allowed_extensions=allowed_extensions,
+                                           ensure_capacity=ensure_capacity, reserve=reserve)
         result["container_kind"] = "zip"
         return result
     normalized = staging_dir.parent / "normalized-container.zip"
@@ -265,7 +395,9 @@ def _prepare_zip_archive(archive_path, staging_dir, *, allowed_extensions,
             name = parts[-1]
             suffix = _safe_suffix(name)
             if suffix in NESTED_SUFFIXES:
-                excluded.append({"path": path, "reason": "嵌套压缩包暂不支持，请在外层解包后重新上传"})
+                reason = ("嵌套 ZIP 最多展开 1 层，请先解开更深层压缩包" if suffix == ".zip"
+                          else "压缩格式暂不支持，请先解包后重新上传")
+                excluded.append({"path": path, "reason": reason})
                 continue
             if suffix not in allowed_extensions:
                 excluded.append({"path": path, "reason": "文件类型不支持"})

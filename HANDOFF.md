@@ -3,6 +3,12 @@
 > 负责人离职完整交接见 [`docs/PROJECT-HANDOFF-20261201.md`](docs/PROJECT-HANDOFF-20261201.md)。接手先阅读该文件和未提交 WIP 快照。
 > 新 GPT 会话直接按 [`docs/AI-SESSION-HANDOFF.md`](docs/AI-SESSION-HANDOFF.md) 开场。
 
+## 2026-12-18 嵌套 ZIP 与容器预览分组修正
+
+- 外层 ZIP 支持自动展开一层嵌套 ZIP：保留外层目录上下文与成员相对路径；嵌套内再次出现的压缩包、未知格式和隐藏/系统文件列入排除项。嵌套 ZIP 的越界路径、超预算、压缩炸弹整包拒绝；损坏或加密的嵌套 ZIP 作为排除项保留。
+- 容器解析预览新增分组编辑：可修改公司分组名称、把文件移动到其他分组、新增公司分组；`PUT /api/upload-batches/containers/{token}/preview` 只更新暂存清单，确认导入后再复用既有 `upload_batches`、`finalize`、识别和导出链路。
+- 验证：`backend/tests` 507 项通过（新增嵌套 ZIP 和预览分组编辑回归）；前端 87 项、`pnpm typecheck`、`pnpm build` 通过。真实授权嵌套包与分组编辑仍需在部署环境验收。
+
 ## 2026-12-18 单文件 Office/PDF 容器解析扩展
 
 - 单文件容器入口扩展支持 `.xlsx` / `.xlsm` / `.docx` / `.pdf`：XLSX/XLSM 只读提取 `xl/media`、`xl/embeddings`，解析 DISPIMG、绘图锚点和 OLE 对象，按工作表行公司名分组并按表头生成查重/街景/地址查验等业务文件名；DOCX 提取 `word/media`、`word/embeddings`；PDF 读取 `EmbeddedFiles`。

@@ -364,9 +364,16 @@ test("container API uploads chunks previews and confirms into the existing final
     const parsed = await owner.completeUploadContainer(container.token);
     assert.equal(parsed.container.status, "parsed");
     assert.equal(parsed.container.preview.summary.companies, 1);
+    const sourceCase = parsed.container.preview.cases[0];
+    const renamed = await owner.updateUploadContainerPreview(container.token, { cases: [{
+      folder_key: sourceCase.folder_key, folder_name: "Renamed LLC",
+      file_tokens: sourceCase.files.map(item => item.token)
+    }] });
+    assert.equal(renamed.container.preview.cases[0].folder_name, "Renamed LLC");
     const { batch } = await owner.confirmUploadContainer(container.token);
     assert.equal(batch.source, "container");
     assert.equal(batch.source_name, "11.4.zip");
+    assert.equal(batch.cases[0].folder_name, "Renamed LLC");
     assert.equal(batch.cases[0].files[0].status, "uploaded");
     const receipt = await owner.finalizeUploadCase(batch.token, batch.cases[0].token);
     assert.equal(receipt.status, "queued");

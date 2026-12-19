@@ -1262,6 +1262,10 @@ export function createBondApi(fetcher: typeof fetch = fetch, onUnauthorized = ()
     },
     completeUploadContainer: (token: string, signal?: AbortSignal) =>
       request<{ container: BatchContainer }>(batches + "/containers/" + encodeURIComponent(token) + "/complete", post(signal)),
+    updateUploadContainerPreview: (token: string,
+      body: { cases: { folder_key: string; folder_name: string; file_tokens: string[] }[] }, signal?: AbortSignal) =>
+      request<{ container: BatchContainer }>(batches + "/containers/" + encodeURIComponent(token) + "/preview",
+        { method: "PUT", signal, headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) }),
     confirmUploadContainer: (token: string, signal?: AbortSignal) =>
       request<{ batch: BatchDetail }>(batches + "/containers/" + encodeURIComponent(token) + "/confirm", post(signal)),
     cancelUploadContainer: (token: string, signal?: AbortSignal) =>

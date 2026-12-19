@@ -48,7 +48,7 @@
 - `GET /api/cases?batch_id={id|ungrouped}`：按批次范围返回档案和批次内统计。
 - `POST /api/cases`：表单必须带 `case_type`，可带 `batch_id`、`batch_name`、`archive_name`；当天该类型子档案不存在时自动创建，已有 `batch_id` 的公司类型不一致时拒绝。
 - `POST /api/upload-batches`：创建批量上传任务时带 `case_type`，可带 `batch_name`、`archive_name`，绑定当天同类型的子档案。
-- `POST /api/upload-batches/containers` 及其分片、解析、确认接口：上传单个 ZIP、XLSX/XLSM、DOCX 或 PDF 容器，解析预览确认后复用同一 `upload_batches` 和逐案 `finalize`；详见 [`container-upload.md`](container-upload.md)。
+- `POST /api/upload-batches/containers` 及其分片、解析、确认接口：上传单个 ZIP、XLSX/XLSM、DOCX 或 PDF 容器，解析预览可调整公司分组，确认后复用同一 `upload_batches` 和逐案 `finalize`；详见 [`container-upload.md`](container-upload.md)。
 - `POST /api/cases/progress-sheet`：`batch_ids` 必选一个或多个日期批次 ID，也可含
   `ungrouped`；可选 `start`、`end` 继续限制建档日期。导出查询同时叠加账号档案范围。
 

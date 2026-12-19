@@ -10,10 +10,11 @@ import MaterialDropArea from "./MaterialDropArea.vue";
 import BatchFolderPicker from "./BatchFolderPicker.vue";
 import { groupExclusions, intakeFolders, pickerMaterials, type FolderSelectionMode, type MaterialSelection } from "./material-selection";
 import { localRecognition } from "./recognition-mode";
+import type { BatchContainerCase } from "./batch-types";
 
 const { available, remote, directory, caseType, note, batchName, archiveName, phase, error, notice, storageNotice, fileErrors, caseErrors, caseIssues, activeFile, activeCase,
   active, working, folders, created, ready, validated, preserveOriginal, extraFolders, selectionWarnings, selectionExclusions, processing, processingFiles, received,
-  sheetFile, sheetReady, sheetParsed, selectSheet, uploadMode, container, containerFile, containerPreview, pdfMode, selectContainer, setUploadMode, discardContainer, runContainer, confirmContainer,
+  sheetFile, sheetReady, sheetParsed, selectSheet, uploadMode, container, containerFile, containerPreview, pdfMode, selectContainer, setUploadMode, discardContainer, updateContainerGroups, runContainer, confirmContainer,
   restore, selectFiles, selectMaterials, selectGroups, removeDirectory, confirmOriginalFolders, run, pause, cancelPreparation, updateBatch, refreshRecognition, deleteBatch, deleteBatches, reset } = useBatchUpload();
 const demo = import.meta.env.VITE_BOND_DEMO === "1";
 const acceptance = import.meta.env.VITE_BOND_LOCAL_RECOGNITION === "acceptance";
@@ -47,9 +48,13 @@ const parentPicker = ref<HTMLInputElement>();
 const sheetPicker = ref<HTMLInputElement>();
 const containerPicker = ref<HTMLInputElement>();
 const containerAccept = containerExtensions.join(",");
+const previewDraft = ref<BatchContainerCase[]>([]);
+const newGroupName = ref("");
+const groupEditError = ref("");
+let customGroupSeq = 0;
 const parentSelection = shallowRef<ReturnType<typeof intakeFolders>>();
 const expandedFiles = ref(new Set<string>());
-const compactFiles = computed(() => (remote.value?.total_cases ?? containerPreview.value?.cases.length ?? folders.value.length) >= 500);
+const compactFiles = computed(() => (remote.value?.total_cases ?? previewDraft.value.length ?? folders.value.length) >= 500);
 const headingRef = ref<HTMLElement>();
 const operationRef = ref<HTMLElement>();
 const showJumpControls = ref(false);
@@ -63,6 +68,87 @@ watch(() => remote.value?.token, () => expandedFiles.value.clear());
 function toggleFiles(key: string) {
   if (expandedFiles.value.has(key)) expandedFiles.value.delete(key);
   else expandedFiles.value.add(key);
+}
+
+function clonePreviewCases(cases: BatchContainerCase[] = []) {
+  return cases.map(group => ({ ...group, files: group.files.map(file => ({ ...file })) }));
+}
+
+function previewSignature(cases: BatchContainerCase[]) {
+  return JSON.stringify(cases.map(group => [
+    group.folder_key, group.folder_name.trim(), group.files.map(file => file.token)
+  ]));
+}
+
+const previewDirty = computed(() => previewSignature(previewDraft.value) !==
+  previewSignature(containerPreview.value?.cases ?? []));
+
+watch(containerPreview, preview => {
+  previewDraft.value = clonePreviewCases(preview?.cases ?? []);
+  newGroupName.value = "";
+  groupEditError.value = "";
+}, { immediate: true });
+
+function refreshPreviewGroup(group: BatchContainerCase) {
+  group.file_count = group.files.length;
+  group.total_bytes = group.files.reduce((sum, file) => sum + file.size, 0);
+}
+
+function movePreviewFile(fromKey: string, fileToken: string, event: Event) {
+  const targetKey = (event.target as HTMLSelectElement).value;
+  const from = previewDraft.value.find(group => group.folder_key === fromKey);
+  const target = previewDraft.value.find(group => group.folder_key === targetKey);
+  if (!from || !target || from === target) return;
+  const index = from.files.findIndex(file => file.token === fileToken);
+  if (index < 0) return;
+  const [file] = from.files.splice(index, 1);
+  target.files.push(file);
+  refreshPreviewGroup(from);
+  refreshPreviewGroup(target);
+}
+
+function addPreviewGroup() {
+  const name = newGroupName.value.trim();
+  if (!name) {
+    groupEditError.value = "请输入新公司分组名称";
+    return;
+  }
+  if (previewDraft.value.some(group => group.folder_name.trim().toLowerCase() === name.toLowerCase())) {
+    groupEditError.value = "已存在同名公司分组";
+    return;
+  }
+  previewDraft.value.push({
+    folder_key: "custom-" + Date.now() + "-" + (++customGroupSeq),
+    folder_name: name,
+    file_count: 0,
+    total_bytes: 0,
+    files: []
+  });
+  newGroupName.value = "";
+  groupEditError.value = "";
+}
+
+async function savePreviewGroups() {
+  if (working.value || !container.value) return;
+  groupEditError.value = "";
+  const cases = previewDraft.value.filter(group => group.files.length);
+  if (!cases.length) {
+    groupEditError.value = "至少保留一个含材料的公司分组";
+    return;
+  }
+  if (cases.some(group => !group.folder_name.trim())) {
+    groupEditError.value = "公司分组名称不能为空";
+    return;
+  }
+  if (new Set(cases.map(group => group.folder_name.trim().toLowerCase())).size !== cases.length) {
+    groupEditError.value = "公司分组名称不能重复";
+    return;
+  }
+  await updateContainerGroups(cases.map(group => ({
+    folder_key: group.folder_key,
+    folder_name: group.folder_name.trim(),
+    file_tokens: group.files.map(file => file.token)
+  })));
 }
 
 const selected = computed(() => ({
@@ -424,17 +510,38 @@ watch(() => remote.value?.token, token => {
         </ul>
         <p v-if="containerPreview.sheet" class="subtle">公司地址表：{{ containerPreview.sheet.original_name }} · {{ containerPreview.sheet.rows }} 行；将按表格行序建档，并把行内截图随档保存。</p>
         <p v-else class="subtle">未包含公司地址表：将按公司目录顺序建档；各公司目录里的查重、地址查验、街景截图会同步归档。</p>
+        <div class="bond-batch-demo-actions">
+          <input v-model="newGroupName" maxlength="255" placeholder="新增公司分组名称" :disabled="working" @keyup.enter="addPreviewGroup" />
+          <el-button :disabled="working || !newGroupName.trim()" @click="addPreviewGroup">新增分组</el-button>
+          <el-button type="primary" :disabled="working || !previewDirty" @click="savePreviewGroups">
+            {{ working ? "正在保存…" : previewDirty ? "应用分组调整" : "分组已保存" }}
+          </el-button>
+          <span v-if="previewDirty" class="subtle">修改需应用后再确认导入</span>
+        </div>
+        <p v-if="groupEditError" class="bond-batch-file-error">{{ groupEditError }}</p>
+        <p class="subtle">可在下方修改公司分组名称、把文件移到其他分组，或新增公司分组；应用调整后再确认导入。</p>
       </section>
-      <section v-for="group in containerPreview.cases" :key="group.folder_key" class="archive-card case-panel bond-batch-group">
+      <section v-for="group in previewDraft" :key="group.folder_key" class="archive-card case-panel bond-batch-group">
         <div class="case-panel-title">
-          <div><h2>{{ group.folder_name }}</h2><span class="subtle">{{ group.file_count }} 份 · {{ sizeLabel(group.total_bytes) }}</span></div>
+          <div>
+            <input v-model="group.folder_name" class="bond-batch-group-name" :disabled="working"
+              aria-label="公司分组名称" placeholder="请输入公司名称" />
+            <span class="subtle">{{ group.file_count }} 份 · {{ sizeLabel(group.total_bytes) }}</span>
+          </div>
         </div>
         <el-button v-if="compactFiles" link type="primary" :aria-expanded="expandedFiles.has(group.folder_key)"
           @click="toggleFiles(group.folder_key)">{{ expandedFiles.has(group.folder_key) ? "收起文件明细" : "查看文件明细" }}</el-button>
         <ul v-if="!compactFiles || expandedFiles.has(group.folder_key)" class="bond-batch-files">
           <li v-for="file in group.files" :key="file.token">
             <span>{{ file.relative_path }}</span>
-            <span>{{ file.status === "problem" ? (file.error || "待补充") : sizeLabel(file.size) }}<template v-if="file.sheet_kind"> · {{ sheetKindLabels[file.sheet_kind] }}</template></span>
+            <span class="bond-batch-file-target">
+              <select :value="group.folder_key" :disabled="working || previewDraft.length < 2"
+                aria-label="移动到公司分组" @change="movePreviewFile(group.folder_key, file.token, $event)">
+                <option v-for="target in previewDraft" :key="target.folder_key" :value="target.folder_key"
+                  :disabled="target.folder_key === group.folder_key">{{ target.folder_name || target.folder_key }}</option>
+              </select>
+              {{ file.status === "problem" ? (file.error || "待补充") : sizeLabel(file.size) }}<template v-if="file.sheet_kind"> · {{ sheetKindLabels[file.sheet_kind] }}</template>
+            </span>
           </li>
         </ul>
       </section>
@@ -561,7 +668,7 @@ watch(() => remote.value?.token, token => {
         <el-button v-if="!remote && uploadMode === 'container' && !containerPreview" type="primary" :disabled="!ready || reading" @click="runContainer()">
           {{ container?.status === "problem" ? "重新解析容器" : "上传并解析容器" }}
         </el-button>
-        <el-button v-if="!remote && uploadMode === 'container' && containerPreview" type="primary" :disabled="working || reading" @click="confirmContainer()">确认导入并开始建档</el-button>
+        <el-button v-if="!remote && uploadMode === 'container' && containerPreview" type="primary" :disabled="working || reading || previewDirty" @click="confirmContainer()">确认导入并开始建档</el-button>
       </div>
     </div>
 

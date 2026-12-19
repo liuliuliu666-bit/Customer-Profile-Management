@@ -198,6 +198,33 @@ export function mockBatchRoute({ delay, now, createArchive, allowedExtensions, d
         }
         return respond(200, { container: publicContainer(item, true) });
       }
+      if (path[2] === "preview" && path.length === 3 && request.method === "PUT") {
+        if (item.status !== "parsed" || !item.preview) return send(409, "只有已解析的容器预览允许调整分组");
+        const body = JSON.parse((await read(request, 64 * 1024))?.toString() || "null") ?? {};
+        if (!Array.isArray(body.cases) || !body.cases.length) return send(400, "分组数量无效");
+        const original = new Map(item.preview.cases.flatMap(group => group.files.map(file => [file.token, file])));
+        const seen = new Set();
+        const cases = [];
+        for (const group of body.cases) {
+          if (!group || typeof group.folder_key !== "string" || !group.folder_key.trim()
+              || typeof group.folder_name !== "string" || !group.folder_name.trim()
+              || !Array.isArray(group.file_tokens) || !group.file_tokens.length) return send(400, "分组名称或文件列表无效");
+          const files = [];
+          for (const fileToken of group.file_tokens) {
+            if (seen.has(fileToken) || !original.has(fileToken)) return send(400, "分组只能移动当前预览中的文件且每份文件必须唯一");
+            seen.add(fileToken);
+            files.push({ ...original.get(fileToken) });
+          }
+          cases.push({ folder_key: group.folder_key.trim(), folder_name: group.folder_name.trim(),
+            file_count: files.length, total_bytes: sum(files, file => file.size), files });
+        }
+        if (seen.size !== original.size) return send(400, "存在未归入任何公司分组的文件");
+        item.preview.cases = cases;
+        item.preview.summary.companies = cases.length;
+        item.preview.summary.files = sum(cases, group => group.file_count);
+        item.preview.summary.total_bytes = sum(cases, group => group.total_bytes);
+        return respond(200, { container: publicContainer(item, true) });
+      }
       if (path[2] === "confirm" && path.length === 3 && request.method === "POST") {
         if (item.status !== "parsed" || !item.preview) return send(409, "请先完成 ZIP 容器解析并确认预览");
         if (item.batch_token && batches.has(item.batch_token)) return respond(200, { batch: publicBatch(batches.get(item.batch_token)) });
