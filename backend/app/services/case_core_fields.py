@@ -671,7 +671,6 @@ def extract(materials, rows_by_id, classification, identities, today, *, owner_i
     """返回每个核心字段的已接受、待复核候选与角色复核原因，均含原件位置。"""
     filings, notices = {}, {}
     subjects = set()
-    ambiguous_subject = False
     missouri = any(route.get("rule") == "company_mo" for _, _, route in classification.values())
 
     def company_key(value):
@@ -684,9 +683,13 @@ def extract(materials, rows_by_id, classification, identities, today, *, owner_i
         kind, original, route = classification.get(doc["id"], ("other", {}, {}))
         if doc["role"] != "primary" or kind not in REGISTRY | {"ein_notice"}:
             continue
-        fields, _, hard = subject.subject_values(rows, kind)
-        ambiguous_subject |= "multiple_companies" in hard
-        name = fields.get("company", ("",))[0] or original.get("company", ("",))[0]
+        analysis = subject.subject_analysis(rows, kind)
+        fields, hard = analysis["fields"], analysis["hard"]
+        company_conflict = "multiple_companies" in hard
+        # 单文件名称歧义只影响该文件；只有无名称冲突的文件才参与整档主主体投票。
+        name = fields.get("company", ("",))[0]
+        if not name and not company_conflict:
+            name = original.get("company", ("",))[0]
         if name and not fields.get("company"):
             fields["company"] = (name, original["company"][1])
         if name:
@@ -702,14 +705,15 @@ def extract(materials, rows_by_id, classification, identities, today, *, owner_i
                 items.append(("entity_type", value, fields["company"][1]))
             notices[doc["id"]] = (company_key(name), hard, "ein" in fields, items)
 
-    primary = subject.primary_subject(
-        [name for _, name, hard, _ in filings.values() if name and not hard],
-        [name for name, hard, has_ein, _ in notices.values() if name and has_ein and not hard],
-    )
-    filing_names = {name for _, name, hard, _ in filings.values() if name and not hard}
-    ein_names = {name for name, hard, has_ein, _ in notices.values() if name and has_ein and not hard}
-    # 没有可裁决主锚点时，多主体才升级为整档硬冲突；孤立异名文件只影响自身字段。
-    ambiguous_subject = primary is None and (ambiguous_subject or len(filing_names | ein_names) > 1)
+    filing_votes = [name for _, name, hard, _ in filings.values()
+                    if name and "multiple_companies" not in hard]
+    ein_votes = [name for name, hard, has_ein, _ in notices.values()
+                 if name and has_ein and "multiple_companies" not in hard]
+    filing_names, ein_names = set(filing_votes), set(ein_votes)
+    primary = subject.primary_subject(filing_votes, ein_votes)
+    # 没有可裁决主锚点且不同文件确实给出不同名称时，才升级为整档冲突。
+    # 某一份文件内部有两个名称不会再把其他一致文件的候选一起硬拒绝。
+    ambiguous_subject = primary is None and len(filing_names | ein_names) > 1
     # 公司州别、编号、注册日来自同一登记主体。无关联联邦信不会替代州登记的主体证据。
     # 跨州统一主体锚点：同一文档唯一完整公司名 + 明确州 + 登记号或成立日期。
     anchors = {(name, route.get("state")) for route, name, hard, items in filings.values()
@@ -855,20 +859,31 @@ def extract(materials, rows_by_id, classification, identities, today, *, owner_i
                 continue
             role_hard = bool(item[3]) if len(item) > 3 and not isinstance(item[3], dict) else bool(meta.get("label_blur"))
             hard = None
+            filing = filings.get(doc_id)
+            notice = notices.get(doc_id)
             if role_hard:
                 hard = "label_blur"
-            if hard is None and primary and doc_id in filings and filings[doc_id][1] != primary:
-                hard = "subject_mismatch"
-            if hard is None and doc_id in filings and filings[doc_id][2] and key != "state":
-                hard = "subject_mismatch"
-            if hard is None and doc_id in notices and (
-                    notices[doc_id][1] or not name or (primary and name != primary)):
-                hard = "subject_mismatch"
+            if hard is None and filing and key != "state":
+                filing_name, filing_hard = filing[1], filing[2]
+                if "multiple_companies" in filing_hard:
+                    hard = "document_subject_conflict"
+                elif primary and filing_name != primary:
+                    hard = "subject_mismatch"
+                elif filing_hard:
+                    hard = "subject_mismatch"
+            if hard is None and notice:
+                notice_name, notice_hard, _, _ = notice
+                if "multiple_companies" in notice_hard:
+                    hard = "document_subject_conflict"
+                elif notice_hard or not notice_name or (primary and notice_name != primary):
+                    hard = "subject_mismatch"
             # 注册州来自机关正文，即使公司名尚未裁决也可作为独立位置证据；
-            # 登记号、日期和其他主体字段仍等待主体确认。
-            if hard is None and ((ambiguous_subject and key not in {"company", "state"})
-                                 or (ambiguous_registry and key != "company")):
-                hard = "subject_mismatch"
+            # 登记号、日期和其他主体字段仍等待主体确认。只有真正的跨文件主体
+            # 冲突或登记锚点互斥才让整档字段进入硬失败。
+            if hard is None and ambiguous_subject and key not in {"company", "state"}:
+                hard = "cross_document_subject_conflict"
+            if hard is None and ambiguous_registry and key != "company":
+                hard = "registry_conflict"
             if hard is None and kind in rules.IDENTITY and not owned:
                 hard = "subject_mismatch"
             if hard is None and len(value) > 300:

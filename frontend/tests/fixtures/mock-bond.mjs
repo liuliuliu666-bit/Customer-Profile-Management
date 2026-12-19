@@ -88,6 +88,38 @@ const reviewFields = [
   { key: "contact.email", label: "联系邮箱", group: "contact", kind: "email" }
 ];
 const fieldDefinitions = new Map(reviewFields.map(item => [item.key, item]));
+
+function demoCompanyCandidateGroups(value) {
+  return [
+    {
+      value,
+      normalized_value: "EXAMPLE WEST LLC",
+      group_key: "EXAMPLEWESTLLC",
+      status: "suggested",
+      rejected: false,
+      sources: [{ document_id: 310, filename: "synthetic-formation.pdf", page: 1, bbox: [.1, .2, .62, .3] }],
+      variants: [
+        { value, normalized_value: "EXAMPLE WEST LLC", variant_kind: "exact", rejected: false,
+          sources: [{ document_id: 310, filename: "synthetic-formation.pdf", page: 1, bbox: [.1, .2, .62, .3] }] },
+        { value: "EXAMPLE WEST L.L.C.", normalized_value: "EXAMPLE WEST LLC", variant_kind: "format_variant", rejected: false,
+          sources: [{ document_id: 314, filename: "synthetic-ein.png", page: 1 }] },
+      ],
+    },
+    {
+      value: "EXAMPLE EAST LLC",
+      normalized_value: "EXAMPLE EAST LLC",
+      group_key: "EXAMPLEEASTLLC",
+      status: "conflict",
+      rejected: true,
+      hard_reason: "document_subject_conflict",
+      sources: [{ document_id: 314, filename: "synthetic-ein.png", page: 1 }],
+      rejected_sources: [{ document_id: 314, filename: "synthetic-ein.png", page: 1 }],
+      variants: [{ value: "EXAMPLE EAST LLC", normalized_value: "EXAMPLE EAST LLC", variant_kind: "exact",
+        rejected: true, hard_reason: "document_subject_conflict",
+        sources: [{ document_id: 314, filename: "synthetic-ein.png", page: 1 }] }],
+    },
+  ];
+}
 const wrongEin = "00-000012";
 const einMatches = value => /^\d{2}-\d{7}$/.test(value || "");
 
@@ -275,7 +307,11 @@ export function createMockBackend({ quickLogin = false, extraArchiveRows = 0, be
       fields: [
         { ...fieldDefinitions.get("company.name"), value: row.company_name,
           required: true, sensitive: false, confidence: .98, method: "rule", status: "auto",
-          sources: [{ document_id: document.id, filename: document.filename }] },
+          sources: [{ document_id: document.id, filename: document.filename }],
+          candidate_groups: demoCompanyCandidateGroups(row.company_name),
+          conflict_scope: "document",
+          conflict_reasons: [{ code: "document_subject_conflict", scope: "document",
+            message: "「synthetic-ein.png」内出现多个规范化公司名候选，仅该文件候选被拒绝", document_id: 314 }] },
         { ...fieldDefinitions.get("company.ein"), value: wrongEin, confidence: .86, method: "vision_ocr", status: "conflict",
           sources: [{ document_id: 314, filename: "synthetic-ein.png" }] },
         { ...fieldDefinitions.get("company.principal_address"), value: "", sources: [] },

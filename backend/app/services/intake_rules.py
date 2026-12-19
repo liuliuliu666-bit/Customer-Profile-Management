@@ -7,7 +7,7 @@ from collections import defaultdict
 from difflib import SequenceMatcher
 from pathlib import Path
 
-from backend.app.services import demo, document_type_model
+from backend.app.services import company_name, demo, document_type_model
 
 STATES = dict(zip(
     ("AL AK AZ AR CA CO CT DE DC FL GA HI ID IL IN IA KS KY LA ME MD MA MI MN MS MO MT NE "
@@ -414,9 +414,8 @@ def classify(rows, filename, *, evidence_only=False):
 
 
 def comparable_name(value):
-    text = body(value)
-    text = re.sub(r"\bL\.\s*L\.\s*C\.?(?=\s|$)", "LLC", text)
-    return " ".join(re.findall(r"[A-Z0-9]+|&", text))
+    """兼容既有调用方，返回公司名称的精确规范化比较键。"""
+    return company_name.canonical(value)
 
 
 def groups_for(documents, today):

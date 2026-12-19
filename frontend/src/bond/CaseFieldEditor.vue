@@ -2,6 +2,7 @@
 import { computed, onBeforeUnmount, ref, watch } from "vue";
 import { BondHttpError, type CaseDetail, type CaseDocument, type CaseField, type CaseFieldSource } from "./contract";
 import { createDocumentRequest, fieldSourceEntries, isDocumentImage, readDocumentPreview, sourceLocation } from "./document-reader";
+import { candidateGroupLabel, candidateReasonLabel, mergedVariantLabel, variantKindLabel } from "./candidate-review";
 import { api, session } from "./session";
 
 const props = defineProps<{ caseNo: string; field: CaseField; documents: CaseDocument[]; archived?: boolean }>();
@@ -17,6 +18,19 @@ const selected = ref<CaseDocument>();
 const selectedEvidence = ref<CaseFieldSource>();
 const sourceLine = ref("");
 const sources = computed(() => fieldSourceEntries(props.field.sources, props.documents));
+const candidateGroups = computed(() => (props.field.candidate_groups ?? []).map((group, index) => ({
+  ...group,
+  index: index + 1,
+  sourceEntries: fieldSourceEntries(group.sources, props.documents),
+  rejectedSourceEntries: fieldSourceEntries(group.rejected_sources, props.documents),
+  variants: (group.variants ?? []).map(variant => ({
+    ...variant,
+    sourceEntries: fieldSourceEntries(variant.sources, props.documents),
+    rejectedSourceEntries: fieldSourceEntries(variant.rejected_sources, props.documents),
+  })),
+})));
+const adopting = ref("");
+const adoptionMeta = ref<{ candidate_group?: string; candidate_value?: string; merge_variants?: boolean }>();
 const otherImages = computed(() => props.documents.filter(doc => isDocumentImage(doc) &&
   !sources.value.some(source => source.document?.id === doc.id)));
 const addressFields = new Set(["company.principal_address", "company.registered_agent_address",
@@ -77,6 +91,7 @@ function discard() {
   saveRequests.cancel();
   releasePreview();
   saving.value = false;
+  adoptionMeta.value = undefined;
   value.value = "";
   revealed.value = false;
   error.value = "";
@@ -99,7 +114,7 @@ async function save() {
   const request = saveRequests.start();
   const caseNo = props.caseNo;
   try {
-    const result = await api.updateField(caseNo, props.field.key, value.value, request.signal);
+    const result = await api.updateField(caseNo, props.field.key, value.value, request.signal, adoptionMeta.value);
     if (!request.current() || caseNo !== props.caseNo) return;
     if (result.case?.case_no !== caseNo) throw new Error("后端未返回当前档案，无法确认本次保存结果。");
     discard();
@@ -112,6 +127,28 @@ async function save() {
     }
   } finally {
     if (request.current()) saving.value = false;
+  }
+}
+
+function chooseCandidate(group: { value: string }) {
+  adoptionMeta.value = undefined;
+  value.value = group.value;
+  error.value = "";
+}
+
+async function adoptCandidate(group: { value: string; group_key?: string; variants?: unknown[] }) {
+  if (saving.value) return;
+  adopting.value = group.group_key || group.value;
+  adoptionMeta.value = {
+    candidate_group: group.group_key,
+    candidate_value: group.value,
+    merge_variants: (group.variants?.length || 0) > 1,
+  };
+  try {
+    await save();
+  } finally {
+    adopting.value = "";
+    adoptionMeta.value = undefined;
   }
 }
 
@@ -135,6 +172,76 @@ void showSource(initialSource?.document ?? otherImages.value[0], initialSource?.
             {{ revealed ? "隐藏值" : "显示值" }}
           </el-button>
         </div>
+        <section v-if="candidateGroups.length" class="bond-candidate-review" aria-label="候选与冲突原因">
+          <div class="bond-candidate-heading">
+            <h4>候选与冲突原因</h4>
+            <span class="subtle">{{ candidateGroups.length }} 组 · 点击来源可在右侧定位原件</span>
+          </div>
+          <div v-if="field.conflict_reasons?.length" class="bond-conflict-reasons">
+            <p v-for="(reason, index) in field.conflict_reasons" :key="reason.code + '-' + index">
+              <el-tag size="small" :type="reason.scope === 'archive' ? 'danger' : 'warning'">
+                {{ candidateReasonLabel(reason.code) }}
+              </el-tag>
+              <span>{{ reason.message }}</span>
+            </p>
+          </div>
+          <article v-for="group in candidateGroups" :key="group.group_key || group.value"
+            class="bond-candidate-card" :class="{ 'is-rejected': group.rejected && !group.agent_recommended }">
+            <header>
+              <strong>候选 {{ group.index }}：{{ group.normalized_value || group.value }}</strong>
+              <el-tag size="small" :type="group.agent_recommended ? 'success' : group.rejected ? 'danger' : 'primary'">
+                {{ candidateGroupLabel(group) }}
+              </el-tag>
+              <el-tag v-if="group.agent_recommended" size="small" type="success" effect="plain">模型建议</el-tag>
+            </header>
+            <p v-if="group.normalized_value && group.normalized_value !== group.value" class="subtle">
+              原件读数：{{ group.value }}
+            </p>
+            <p v-if="group.hard_reason" class="bond-field-review-warning">
+              {{ candidateReasonLabel(group.hard_reason) }} · 该候选不会自动写入，请对照原件确认
+            </p>
+            <div class="bond-candidate-sources">
+              <span>来源：</span>
+              <template v-for="(source, sourceIndex) in group.sourceEntries" :key="'s' + sourceIndex">
+                <el-button v-if="source.document" link type="primary" @click="showSource(source.document, source.evidence)">
+                  {{ source.name }}{{ source.evidence ? " · " + sourceLocation(source.evidence) : "" }}
+                </el-button>
+                <span v-else>{{ source.name }}</span>
+              </template>
+              <span v-if="!group.sourceEntries.length" class="subtle">未提供可定位来源</span>
+            </div>
+            <div v-if="group.rejectedSourceEntries.length" class="bond-candidate-sources is-rejected">
+              <span>被拒来源：</span>
+              <template v-for="(source, sourceIndex) in group.rejectedSourceEntries" :key="'r' + sourceIndex">
+                <el-button v-if="source.document" link type="warning" @click="showSource(source.document, source.evidence)">
+                  {{ source.name }}{{ source.evidence ? " · " + sourceLocation(source.evidence) : "" }}
+                </el-button>
+                <span v-else>{{ source.name }}</span>
+              </template>
+            </div>
+            <details v-if="group.variants.length > 1" class="bond-candidate-variants">
+              <summary>{{ group.variants.length }} 个已归并变体</summary>
+              <ul>
+                <li v-for="variant in group.variants" :key="variant.value">
+                  <span>{{ variant.value }}</span>
+                  <el-tag size="small" effect="plain">{{ variantKindLabel(variant.variant_kind) }}</el-tag>
+                  <el-button v-for="(source, sourceIndex) in variant.sourceEntries" :key="sourceIndex" link type="primary"
+                    @click="source.document && showSource(source.document, source.evidence)">
+                    {{ source.name }}{{ source.evidence ? " · " + sourceLocation(source.evidence) : "" }}
+                  </el-button>
+                </li>
+              </ul>
+            </details>
+            <div class="bond-candidate-actions">
+              <el-button native-type="button" link type="primary" :disabled="saving" @click="chooseCandidate(group)">填入复核</el-button>
+              <el-button native-type="button" link type="primary" :loading="saving && adopting === (group.group_key || group.value)"
+                :disabled="saving" @click="adoptCandidate(group)">{{ mergedVariantLabel(group) }}</el-button>
+            </div>
+          </article>
+          <p v-if="field.agent_recommendation" class="subtle">
+            模型复核建议：{{ field.agent_recommendation.value }}（仅作为排序线索，不自动写入）
+          </p>
+        </section>
         <p class="subtle">保存后会标记为人工确认，并重新校验。</p>
         <p v-if="field.status === 'conflict'" class="bond-field-review-warning">来源有冲突，请对照原件确认后再保存。</p>
         <p v-if="archived" class="bond-field-review-warning">保存后，档案将退出已入档状态并按新校验结果更新。</p>

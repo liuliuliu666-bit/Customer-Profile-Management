@@ -9,6 +9,7 @@ from collections import defaultdict
 from difflib import SequenceMatcher
 import re
 
+from backend.app.services import company_name
 from backend.app.services.extractors import _normalize
 
 # 初始阈值：人员核心与标识最严，辅助体貌次之。实测调整只改这里。
@@ -39,6 +40,11 @@ REASONS = {
     "low": "候选分低于字段阈值",
     "margin": "第一、第二候选分差不足",
     "hard": "候选硬失败",
+    "document_subject_conflict": "同一文件内部存在多个主体候选",
+    "cross_document_subject_conflict": "不同文件给出的规范化公司名不一致",
+    "registry_conflict": "登记号或登记州形成互斥锚点",
+    "ein_conflict": "不同税号信形成互斥主体锚点",
+    "subject_mismatch": "候选与已确定主体不一致",
 }
 
 
@@ -128,6 +134,8 @@ def _value_key(value, key):
 
 
 def equivalent(key, left, right):
+    if key == "company":
+        return company_name.equivalent(left, right)
     if _value_key(left, key) == _value_key(right, key):
         return True
     if key in COMPANY_ADDRESS_KEYS:

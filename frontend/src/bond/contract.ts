@@ -198,6 +198,52 @@ export interface CaseFieldSource {
   confidence_reasons?: string[];
 }
 
+export interface CaseFieldCandidateVariant {
+  value: string;
+  normalized_value?: string;
+  variant_kind?: "exact" | "format_variant" | "ocr_variant";
+  rejected?: boolean;
+  hard_reason?: string | null;
+  score?: number;
+  sources: CaseFieldSource[];
+  rejected_sources?: CaseFieldSource[];
+}
+
+export interface CaseFieldCandidateGroup {
+  value: string;
+  normalized_value?: string;
+  group_key?: string;
+  rejected?: boolean;
+  status?: "suggested" | "competing" | "review" | "conflict" | "adopted" | "rejected" | string;
+  score?: number;
+  reasons?: string[];
+  hard_reason?: string | null;
+  hard_reasons?: string[];
+  agent_recommended?: boolean;
+  sources: CaseFieldSource[];
+  rejected_sources?: CaseFieldSource[];
+  variants?: CaseFieldCandidateVariant[];
+}
+
+export interface CaseFieldConflictReason {
+  code: string;
+  scope: "document" | "archive" | string;
+  message: string;
+  document_id?: number | null;
+}
+
+export interface CaseFieldCandidate {
+  value: string;
+  rejected?: boolean;
+  normalized_value?: string;
+  group_key?: string;
+  variant_kind?: string;
+  hard_reason?: string | null;
+  score?: number;
+  reasons?: string[];
+  sources: CaseFieldSource[];
+}
+
 export interface CaseField {
   key: string;
   label: string;
@@ -211,7 +257,16 @@ export interface CaseField {
   reason?: string;
   status?: string;
   sources?: CaseFieldSource[];
-  candidates?: { value: string; rejected?: boolean; sources: CaseFieldSource[] }[];
+  candidates?: CaseFieldCandidate[];
+  candidate_groups?: CaseFieldCandidateGroup[];
+  conflict_scope?: "document" | "archive" | string;
+  conflict_reasons?: CaseFieldConflictReason[];
+  agent_recommendation?: {
+    value: string;
+    sources: CaseFieldSource[];
+    score?: number;
+    reason?: string;
+  } | null;
 }
 
 export interface CaseDetail {
@@ -1170,9 +1225,10 @@ export function createBondApi(fetcher: typeof fetch = fetch, onUnauthorized = ()
       request<CasePage>(archivePath(filters, page, size, admin), { signal }),
     caseDetail: (caseNo: string, signal?: AbortSignal) =>
       request<CaseDetail>("/api" + caseDetailPath(caseNo), { signal }),
-    updateField: (caseNo: string, fieldKey: string, value: string, signal?: AbortSignal) =>
+    updateField: (caseNo: string, fieldKey: string, value: string, signal?: AbortSignal,
+      adoption?: { candidate_group?: string; candidate_value?: string; merge_variants?: boolean }) =>
       request<CaseDetail>("/api" + caseDetailPath(caseNo) + "/fields/" + encodeURIComponent(fieldKey),
-        { ...post(signal, { value }), method: "PATCH" }),
+        { ...post(signal, { value, ...(adoption || {}) }), method: "PATCH" }),
     createCase: (input: { files: (File | { file: File; relativePath: string })[]; caseNo: string; note: string; caseType: CaseType;
       batchId?: number; batchName?: string; archiveName?: string; excluded?: { path: string; reason: string }[] },
       onProgress?: (percent: number) => void, signal?: AbortSignal) => {

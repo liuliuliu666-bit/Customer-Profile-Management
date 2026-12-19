@@ -740,8 +740,13 @@ class Handler(BaseHTTPRequestHandler):
         if self.command == "PATCH" and action and action.startswith("fields/"):
             require_permission(user, "case.edit")
             key = action.split("/", 1)[1]
-            result = store.edit(number, key, self.read_json().get("value"), user)
-            self.audit_case(user, "case.field_edit", number, f"field:{key}")
+            payload = self.read_json()
+            result = store.edit(number, key, payload.get("value"), user)
+            adoption = {item: payload[item] for item in ("candidate_group", "candidate_value")
+                        if isinstance(payload.get(item), str) and 0 < len(payload[item]) <= 300}
+            if isinstance(payload.get("merge_variants"), bool):
+                adoption["merge_variants"] = payload["merge_variants"]
+            self.audit_case(user, "case.field_edit", number, f"field:{key}", adoption or None)
             return self.json(result)
         if self.command == "PATCH" and action and action.startswith("documents/"):
             require_permission(user, "case.edit")

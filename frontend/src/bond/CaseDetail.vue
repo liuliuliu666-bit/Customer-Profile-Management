@@ -12,6 +12,7 @@ import { localRecognition } from "./recognition-mode";
 import { takeUpload, type UploadReceipt } from "./case-upload";
 import { archiveFieldGroups, fieldConfidence } from "./archive-fields";
 import { fieldSourceEntries, isDocumentImage, sourceLocation } from "./document-reader";
+import { candidateGroupLabel, candidateReasonLabel } from "./candidate-review";
 
 const props = defineProps<{ caseNo: string }>();
 const route = useRoute();
@@ -191,6 +192,11 @@ function openFieldSource(doc: CaseDocument, source?: CaseFieldSource) {
   void viewer.value?.show(doc, "preview", source);
 }
 
+function openCandidateSource(source: CaseFieldSource) {
+  const doc = data.value?.documents?.find(item => item.id === source.document_id);
+  if (doc) openFieldSource(doc, source);
+}
+
 watch(() => props.caseNo, () => {
   unavailableThumbnails.value.clear();
   void load(true);
@@ -316,6 +322,37 @@ onBeforeUnmount(() => active?.abort());
                       </el-button>
                       <span v-else>{{ source.name }}</span>
                     </template>
+                  </dd>
+                  <dd v-if="field.candidate_groups?.length" class="case-field-candidates" aria-label="主体候选分组">
+                    <div v-for="(candidate, index) in field.candidate_groups" :key="candidate.group_key || candidate.value"
+                      class="case-field-candidate" :class="{ 'is-rejected': candidate.rejected && !candidate.agent_recommended }">
+                      <span><b>候选 {{ index + 1 }}：</b>{{ candidate.normalized_value || candidate.value }}</span>
+                      <el-tag size="small" :type="candidate.agent_recommended ? 'success' : candidate.rejected ? 'danger' : 'primary'">
+                        {{ candidateGroupLabel(candidate) }}
+                      </el-tag>
+                      <span v-if="candidate.variants && candidate.variants.length > 1" class="subtle">
+                        已合并 {{ candidate.variants.length }} 个变体
+                      </span>
+                      <template v-for="(source, sourceIndex) in candidate.sources" :key="'candidate-' + sourceIndex">
+                        <el-button link type="primary" @click="openCandidateSource(source)">
+                          {{ source.filename || '原件' }}{{ sourceLocation(source) ? ' · ' + sourceLocation(source) : '' }}
+                        </el-button>
+                      </template>
+                      <template v-if="candidate.rejected_sources?.length">
+                        <span class="subtle">被拒来源</span>
+                        <el-button v-for="(source, sourceIndex) in candidate.rejected_sources" :key="'rejected-' + sourceIndex"
+                          link type="warning" @click="openCandidateSource(source)">
+                          {{ source.filename || '原件' }}{{ sourceLocation(source) ? ' · ' + sourceLocation(source) : '' }}
+                        </el-button>
+                      </template>
+                    </div>
+                    <p v-if="field.agent_recommendation" class="subtle">
+                      模型复核建议：{{ field.agent_recommendation.value }}（不自动写入）
+                    </p>
+                    <p v-for="(reason, index) in field.conflict_reasons" :key="reason.code + '-' + index"
+                      class="case-field-conflict-reason">
+                      <strong>{{ candidateReasonLabel(reason.code) }}</strong> · {{ reason.message }}
+                    </p>
                   </dd>
                   <dd v-if="field.reason && field.status !== 'verified'" class="subtle">{{ field.reason }}</dd>
                 </div>

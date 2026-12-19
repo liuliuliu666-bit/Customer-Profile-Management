@@ -6,7 +6,7 @@
 from collections import defaultdict
 import re
 
-from backend.app.services import demo, intake_rules
+from backend.app.services import company_name, demo, intake_rules
 
 SUBJECT = (r"TAXPAYER(?:'S)? (?:LEGAL )?NAME|(?:LEGAL |REGISTERED )?ENTITY NAME|"
            r"BUSINESS ENTITY NAME|LIMITED LIABILITY COMPANY NAME|LLC NAME|CORPORATION NAME|"
@@ -54,7 +54,8 @@ def layout_text(value):
 def clean_value(key, value):
     value = re.sub(r"^(?:IS\b|ARE\b)", "", value).strip(" :#–—\t|")
     if key == "company":
-        return value if re.fullmatch(demo.LEGAL_NAME, value, re.I) else None
+        # 保留原件原样，但接受 L L C 等 OCR 拆写后缀；规范化只在比较层发生。
+        return value if re.fullmatch(demo.LEGAL_NAME, value, re.I) or company_name.has_legal_suffix(value) else None
     if key == "ein" and EIN.fullmatch(value.rstrip(".")):
         digits = re.sub(r"\D", "", value)
         return digits[:2] + "-" + digits[2:]
@@ -110,9 +111,8 @@ def missouri_formation(rows):
 
 
 def company_key(value, *, missouri=False):
-    """Compare explicit Missouri OCR names across the filing and federal letter."""
-    key = intake_rules.comparable_name(value)
-    return key.replace(" ", "") if missouri else key
+    """返回跨文件主体比较键；``missouri`` 仅为兼容既有调用保留。"""
+    return company_name.key(value)
 
 
 def find_slots(rows):
@@ -295,8 +295,14 @@ def person_key(value):
     return tuple(sorted(re.findall(r"[A-Z0-9]+", intake_rules.body(value))))
 
 
-def subject_values(rows, kind):
-    """返回主体候选、人员证据以及一份原件的真实主体冲突。"""
+def _append_sources(target, sources):
+    for row in sources:
+        if row not in target:
+            target.append(row)
+
+
+def _subject_candidates(rows, kind):
+    """收集主体、税号、登记标识和人员角色原始候选，不做跨文件裁决。"""
     candidates = find_slots(rows)
     if kind == "articles":
         form = missouri_formation(rows)
@@ -313,19 +319,90 @@ def subject_values(rows, kind):
             refs = [(match[0], [row]) for row in rows[:22] if row.page == 1
                     for match in [re.fullmatch(demo.EIN, layout_text(row.text))] if match]
             candidates["ein"].extend((clean_value("ein", value), evidence) for value, evidence in refs)
-    fields, hard = {}, []
-    for key, conflicts in (("company", "multiple_companies"), ("ein", "multiple_ein"),
-                           ("registration", "multiple_registration"), ("jurisdiction", "state_conflict")):
-        choices = {intake_rules.comparable_name(value) if key == "company" else value: (value, sources)
-                   for value, sources in candidates[key] if value}
-        if len(choices) == 1:
-            fields[key] = next(iter(choices.values()))
-        elif len(choices) > 1:
-            hard.append(conflicts)
-    parties = {intake_rules.comparable_name(value): (value, sources) for value, sources in candidates["party"]}
-    if len(parties) == 1:
-        fields["party"] = next(iter(parties.values()))
-    return fields, list(parties.values()), hard
+    return candidates
+
+
+def subject_analysis(rows, kind):
+    """返回单文件主体分组与内部歧义，不把单文件问题升级为整档冲突。
+
+    ``fields`` 只包含规范化后唯一的字段；``groups`` 保留同一字段的全部规范化
+    候选组及原始变体来源，供候选级裁决和详情页展示。公司名在组内先统一全半角、
+    空白、标点和法定后缀，并合并保守的 OCR 混淆变体；真正不同的名称仍分成多组
+    并标记 ``document_subject_conflict``。
+    """
+    candidates = _subject_candidates(rows, kind)
+    fields, hard, conflicts = {}, [], []
+    groups = {}
+    definitions = (
+        ("company", "multiple_companies", "公司名称"),
+        ("ein", "multiple_ein", "税号"),
+        ("registration", "multiple_registration", "州登记号"),
+        ("jurisdiction", "state_conflict", "登记州"),
+    )
+    for key, conflict_code, label in definitions:
+        grouped = []
+        index = {}
+        for value, sources in candidates[key]:
+            if not value:
+                continue
+            group_key = company_name.key(value) if key == "company" else value.casefold()
+            if group_key not in index:
+                index[group_key] = len(grouped)
+                grouped.append({"key": group_key, "variants": [], "sources": []})
+            group = grouped[index[group_key]]
+            _append_sources(group["sources"], sources)
+            variant = next((item for item in group["variants"] if item["value"] == value), None)
+            if variant is None:
+                variant = {
+                    "value": value,
+                    "normalized": company_name.display(value) if key == "company" else value,
+                    "key": company_name.canonical(value) if key == "company" else group_key,
+                    "sources": [],
+                }
+                group["variants"].append(variant)
+            _append_sources(variant["sources"], sources)
+        for group in grouped:
+            values = [item["value"] for item in group["variants"]]
+            group["value"] = company_name.preferred(values) if key == "company" else values[0]
+            group["normalized"] = company_name.display(group["value"]) if key == "company" else group["value"]
+        groups[key] = grouped
+        if len(grouped) == 1:
+            fields[key] = (grouped[0]["value"], grouped[0]["sources"])
+        elif len(grouped) > 1:
+            hard.append(conflict_code)
+            conflicts.append({
+                "code": "document_subject_conflict",
+                "field": key,
+                "scope": "document",
+                "subject_conflict": conflict_code,
+                "message": f"同一文件出现 {len(grouped)} 个规范化{label}候选，仅拒绝该文件的可疑候选",
+                "groups": [
+                    {"key": group["key"], "value": group["value"], "normalized": group["normalized"],
+                     "variants": [item["value"] for item in group["variants"]]}
+                    for group in grouped
+                ],
+            })
+
+    party_map = {}
+    for value, sources in candidates["party"]:
+        if not value:
+            continue
+        normalized = "".join(re.findall(r"[A-Z0-9]+", value.upper()))
+        if not normalized:
+            continue
+        if normalized not in party_map:
+            party_map[normalized] = (value, [])
+        _append_sources(party_map[normalized][1], sources)
+    if len(party_map) == 1:
+        fields["party"] = next(iter(party_map.values()))
+    return {"fields": fields, "parties": list(party_map.values()), "hard": hard,
+            "conflicts": conflicts, "groups": groups}
+
+
+def subject_values(rows, kind):
+    """兼容既有调用方，返回唯一字段值、人员证据和单文件冲突代码。"""
+    analysis = subject_analysis(rows, kind)
+    return analysis["fields"], analysis["parties"], analysis["hard"]
 
 
 def primary_subject(filing_names, ein_names):

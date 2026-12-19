@@ -3,6 +3,15 @@
 > 负责人离职完整交接见 [`docs/PROJECT-HANDOFF-20261201.md`](docs/PROJECT-HANDOFF-20261201.md)。接手先阅读该文件和未提交 WIP 快照。
 > 新 GPT 会话直接按 [`docs/AI-SESSION-HANDOFF.md`](docs/AI-SESSION-HANDOFF.md) 开场。
 
+## 2026-12-19 公司主体候选级裁决与可操作复核
+
+- 新增 `company_name.py` 统一全半角、空白、标点、法定后缀（`LLC`/`L.L.C.`/`L L C` 等）和保守的 `O/0`、`I/1`、`RN/M` OCR 变体比较键；原始 OCR 文本、来源坐标和人工确认值不改写。
+- `sorting_subject.subject_analysis()` 按规范化候选分组并保留全部变体来源。单文件多公司名只给该文件候选加 `document_subject_conflict`，不再把整档其他一致来源一起硬拒绝；跨文件名称不一致、登记号/州互斥或税号互斥才升级整档 `conflict`。唯一州 + 登记号/成立日期 + 法定后缀锚点可保留一致文件候选，即使 EIN 文件内部另有歧义。
+- 公司字段新增 `candidate_groups`、`conflict_scope`、`conflict_reasons` 和变体级 `sources`/`rejected_sources`；旧 `sources`/`candidates` 仍兼容。详情页直接显示候选组、疑似 OCR/格式变体、冲突原因和可点击原件位置；字段编辑弹窗支持填入复核、一键采用并保存、采用并合并变体。人工采用后按候选组重建来源并保留文档、页码、行号/bbox，审计记录候选组、候选值与是否合并变体。
+- 歧义公司名的模型复核限定为已有候选白名单：模型只能选择/匹配本地候选或返回空，匹配结果只作 `agent_recommendation` 与 `agent_recommended` 排序线索，不自动覆盖冲突字段；超时/不可用时本地候选和原因仍保留。无本地候选时的原有视觉补读路径未移除。
+- 新增只读历史诊断脚本 `.venv\Scripts\python.exe scripts\diagnose_company_candidates.py --case-no <档案号>`（也可指定 `--db`）；以 SQLite `mode=ro` 读取旧结果、人工 edits 和缓存正文，内存重放当前规则并输出候选原始/规范化值、来源、触发文件、冲突类型与恢复摘要，不重新 OCR、不写库。契约见 [`docs/local-recognition.md`](docs/local-recognition.md)。
+- 验证：`.venv\Scripts\python.exe -m unittest discover -s backend/tests`（522 项通过）；`pnpm test`（93 项通过）、`pnpm typecheck`、`pnpm build`、`git diff --check` 和文档链接检查通过。新增合成回归覆盖三文件 OCR 变体合并、空格/标点/后缀等价、真实双文件主体冲突、唯一登记锚点恢复、模型白名单/超时降级、人工采用来源追溯与重跑保留。5182 合成体验已实际打开 K9001，核对候选组、变体数、单文件歧义原因、来源跳转和“采用并合并格式变体”后变为人工确认，测试入口已停止。真实历史失败档尚未在授权库执行影子重跑，恢复比例、误合并率和模型调用量待业务样本确认；本轮只完善本地项目，未部署服务器。
+
 ## 2026-12-19 本地混合合集一键导入
 
 - 批量上传页新增「混合合集（文件夹 / Excel / 压缩包）」入口：浏览器按相对路径选择本地总文件夹或混合文件，服务端分片接收后安全展开 ZIP/TAR/GZ/BZ2/XZ（服务器有 7z 时支持 7Z/RAR）、解析 Excel，并合成统一预览；确认后复用 `upload_batches`、`finalize`、识别、复核和导出链路。

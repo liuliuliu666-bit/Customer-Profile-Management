@@ -16,7 +16,7 @@ import re
 import time
 
 from backend.app.agents import recognition as agent
-from backend.app.services import case_core_fields, field_confidence, intake_rules
+from backend.app.services import case_core_fields, company_name, field_confidence, intake_rules
 
 TRIGGER = {"low_confidence", "multiple_candidates", "conflict", "ownership_review",
            "subject_mismatch", "unreadable", "unextracted"}
@@ -91,8 +91,11 @@ class FieldReviewer:
             if stats["calls"] >= self.calls:
                 break
             digest = doc.get("digest") or ""
+            allowed_company = _existing_company_candidates(field) if field_key == "company.name" else []
+            cache_suffix = ("-" + sha256("\n".join(allowed_company).encode("utf-8")).hexdigest()[:8]) \
+                if allowed_company else ""
             cache_file = self.directory / (
-                f"{digest[:24]}-{self.cache_namespace}-{field_key.replace('.', '-')}-{page}-{_box_key(region)}.json"
+                f"{digest[:24]}-{self.cache_namespace}-{field_key.replace('.', '-')}-{page}-{_box_key(region)}{cache_suffix}.json"
             )
             cached = None if force else _load(cache_file)
             if cached is not None:
@@ -112,6 +115,10 @@ class FieldReviewer:
                     if issue:
                         context = ("The local issue date is " + issue +
                                    ". A US license expiry is normally within 12 years; OCR may misread 2026 as 2046.",)
+                elif allowed_company:
+                    context = ("Existing local company-name candidates (choose only one of these, merge an OCR variant, "
+                               "or return no candidate; do not invent a new name): "
+                               + " | ".join(allowed_company[:10]),)
                 status, suggested = "unavailable", None
                 for _attempt in range(2):
                     if stats["calls"] >= self.calls:
@@ -128,6 +135,8 @@ class FieldReviewer:
                               if _valid_value(field_key, item.value)
                               and _valid_evidence(item, doc["id"], page)]
                 candidates = _range_adjust(field_key, candidates, fields)
+                if allowed_company:
+                    candidates = _constrain_company_candidates(candidates, allowed_company)
                 if not candidates:
                     continue
                 _save(cache_file, candidates)
@@ -200,6 +209,11 @@ class FieldReviewer:
 
     @staticmethod
     def _merge(field, candidates):
+        allowed = _existing_company_candidates(field) if field["key"] == "company.name" else []
+        if allowed:
+            candidates = _constrain_company_candidates(candidates, allowed)
+            if not candidates:
+                return None
         approved, held, note = field_confidence.decide(candidates)
         if not approved or note:
             return None
@@ -208,6 +222,21 @@ class FieldReviewer:
                   "bbox": best["region"], "confidence": best["score"],
                   "confidence_reasons": [*best["reasons"], "agent"]}
         current = (field.get("value") or "").strip()
+        if field["key"] == "company.name" and allowed:
+            field["agent_recommendation"] = {
+                "value": best["value"], "sources": [source], "score": best["score"],
+                "reason": "模型仅从本地候选组内选择，最终写入仍需人工确认",
+            }
+            for group in field.get("candidate_groups") or []:
+                group["agent_recommended"] = company_name.equivalent(group.get("value", ""), best["value"])
+            if current and _same(current, best["value"], field["key"]):
+                for item in field.get("sources") or []:
+                    if item.get("confidence") is not None:
+                        item["confidence"] = min(100, item["confidence"] + 5)
+                        item["confidence_reasons"] = [*item.get("confidence_reasons", []), "independent_agent"]
+                return "confirmed"
+            # 模型只给候选排序线索，不把整档主体冲突静默写成已提取值。
+            return "conflict"
         if current and _same(current, best["value"], field["key"]):
             for item in field.get("sources") or []:
                 if item.get("confidence") is not None:
@@ -227,6 +256,30 @@ class FieldReviewer:
         return "improved"
 
 
+def _existing_company_candidates(field):
+    """提取已存在的公司候选字符串；有多候选或候选组时限制模型不得自由编造。"""
+    groups = field.get("candidate_groups") or []
+    values = []
+    for group in groups:
+        values.append(str(group.get("value") or "").strip())
+        values.extend(str(variant.get("value") or "").strip() for variant in group.get("variants") or [])
+    values.extend(str(item.get("value") or "").strip() for item in field.get("candidates") or [])
+    values = list(dict.fromkeys(value for value in values if value))
+    if not groups and len(values) <= 1:
+        return []
+    return values
+
+
+def _constrain_company_candidates(candidates, allowed):
+    matched = []
+    for candidate in candidates:
+        value = next((item for item in allowed if company_name.equivalent(candidate["value"], item)), None)
+        if value is None:
+            continue
+        matched.append({**candidate, "value": value, "reasons": [*candidate["reasons"], "local_candidate_match"]})
+    return matched
+
+
 def _candidate(key, item):
     evidence = item.evidence[0]
     score = 90 if key in COMPANY_KEYS else 88
@@ -236,6 +289,8 @@ def _candidate(key, item):
 
 
 def _same(left, right, key):
+    if key == "company.name":
+        return company_name.equivalent(left, right)
     digits = "".join(ch for ch in right.upper() if ch.isalnum())
     if key.endswith("id_number"):
         return "".join(ch for ch in left.upper() if ch.isalnum()) == digits

@@ -10,7 +10,7 @@ from pathlib import Path
 import re
 
 from backend.app.agents import recognition as agent
-from backend.app.services import case_core_fields, case_requirements, demo, field_confidence, field_evidence, intake_rules, sorting_attachments, sorting_identity, sorting_subject
+from backend.app.services import case_core_fields, case_requirements, company_name, demo, field_confidence, field_evidence, intake_rules, sorting_attachments, sorting_identity, sorting_subject
 from backend.app.services.extractors import legacy_identity
 from backend.app.services.image_reading import ProcessingLimit, UnreadableOriginal
 from backend.app.services.office_reading import OFFICE_MIME, read_office_lines
@@ -190,7 +190,7 @@ cache_backfill 仅用于离线历史重算：旧类型只提示核对范围，�
     rows_by_id, classification, backs = {}, {}, []
     classification_evidence = {}
     face_models = face_model_directory(originals)
-    subject_conflict = False
+    subject_analyses = {}
     name_truncated = []
     for doc in materials:
         title = "「" + doc["filename"] + "」"
@@ -291,16 +291,18 @@ cache_backfill 仅用于离线历史重算：旧类型只提示核对范围，�
                     "classification_confidence": .95 if explicit else .86 if rows else .90,
                 }
         if kind in intake_rules.CORPORATE:
-            subject, _, conflicts = sorting_subject.subject_values(rows, kind)
+            analysis = sorting_subject.subject_analysis(rows, kind)
+            subject_analyses[doc["id"]] = analysis
+            subject, conflicts = analysis["fields"], analysis["hard"]
             legacy_name = fields.get("company")
             fields = {key: value for key, value in fields.items() if key not in {"company", "ein", "address"}}
             fields.update(subject)
-            if not fields.get("company") and legacy_name:
+            # 单文件已有多个公司名时，不拿旧版兜底值替它猜一个主体。
+            if not fields.get("company") and legacy_name and "multiple_companies" not in conflicts:
                 fields["company"] = legacy_name
             if doc["role"] == "primary":
                 if conflicts:
-                    subject_conflict = True
-                    checks.append(issue("company_subject_conflict", title + "主体栏名称、税号或登记标识冲突",
+                    checks.append(issue("company_subject_conflict", title + "主体栏名称、税号或登记标识存在文件内冲突",
                                         "company.name", "error"))
                 elif kind == "ein_notice" and not subject.get("company") and legacy_name and \
                         sorting_subject.GENERIC_TAIL.fullmatch(intake_rules.body(legacy_name[0])):
@@ -375,26 +377,65 @@ cache_backfill 仅用于离线历史重算：旧类型只提示核对范围，�
     def company_key(value):
         return sorting_subject.company_key(value, missouri=missouri)
 
-    name_keys = {company_key(fields["company"][0]) for _, _, fields, _ in companies if "company" in fields}
-    ein_keys = {fields["ein"][0] for _, _, fields, _ in companies if "ein" in fields}
-    filing_names = {company_key(fields["company"][0])
-                    for _, kind, fields, _ in companies
-                    if kind in ("articles", "registration", "statement") and "company" in fields}
-    federal_names = {company_key(fields["company"][0])
-                     for _, kind, fields, _ in companies if kind == "ein_notice" and "company" in fields}
-    primary = sorting_subject.primary_subject(filing_names, federal_names)
-    registry_keys = {(route["state"], fields["registration"][0]) for _, _, fields, route in companies
-                     if "registration" in fields and "company" in fields
-                     and company_key(fields["company"][0]) == primary
+    company_groups_by_doc = {}
+    company_names = {}
+    for doc, kind, fields, route in companies:
+        analysis = subject_analyses.get(doc["id"], {})
+        groups = analysis.get("groups", {}).get("company", [])
+        company_groups_by_doc[doc["id"]] = groups
+        if len(groups) == 1:
+            company_names[doc["id"]] = groups[0]["key"]
+        elif "company" in fields and "multiple_companies" not in analysis.get("hard", []):
+            company_names[doc["id"]] = company_key(fields["company"][0])
+
+    filing_votes = [company_names[doc["id"]] for doc, kind, _, _ in companies
+                    if doc["id"] in company_names and kind in case_core_fields.REGISTRY]
+    federal_votes = [company_names[doc["id"]] for doc, kind, _, _ in companies
+                     if doc["id"] in company_names and kind == "ein_notice"]
+    filing_names, federal_names = set(filing_votes), set(federal_votes)
+    primary = sorting_subject.primary_subject(filing_votes, federal_votes)
+    # 整档冲突只在跨文件名称互斥或登记锚点互斥时成立；单文件内部歧义
+    # 由该文件候选承担，不再连坐其他文件的一致候选。
+    cross_subject_conflict = primary is None and len(filing_names | federal_names) > 1
+    registry_keys = {(route["state"], fields["registration"][0]) for doc, kind, fields, route in companies
+                     if kind in case_core_fields.REGISTRY and company_names.get(doc["id"]) == primary
+                     and "registration" in fields and route.get("state")
                      and (route["rule"] in ("company_ca", "company_mo") or route.get("reason") == "state_unsupported")}
-    conflict = subject_conflict or (primary is None and (len(name_keys) > 1 or len(ein_keys) > 1)) \
-        or len(registry_keys) > 1
+    registry_states = {route["state"] for doc, kind, _, route in companies
+                       if kind in case_core_fields.REGISTRY and company_names.get(doc["id"]) == primary
+                       and route.get("state")}
+    eins_by_primary = {fields["ein"][0] for doc, kind, fields, _ in companies
+                       if kind == "ein_notice" and company_names.get(doc["id"]) == primary and "ein" in fields}
+    archive_conflict_reasons = []
+    if cross_subject_conflict:
+        archive_conflict_reasons.append("cross_document_subject_conflict")
+    if len(registry_keys) > 1 or len(registry_states) > 1:
+        archive_conflict_reasons.append("registry_conflict")
+    if len(eins_by_primary) > 1:
+        archive_conflict_reasons.append("ein_conflict")
+    conflict = bool(archive_conflict_reasons)
+
     for doc, kind, fields, routing in companies:
         if routing["rule"] == "manual" and routing.get("reason") not in ("state_unsupported", "filing_header"):
             continue
-        for key in ("company", "ein"):
-            if key in fields:
-                candidates[key].append((doc, *fields[key], routing["rule"]))
+        doc_groups = company_groups_by_doc.get(doc["id"], [])
+        if doc_groups:
+            for group in doc_groups:
+                for variant in group["variants"]:
+                    candidates["company"].append((
+                        doc, variant["value"], variant["sources"], routing["rule"],
+                        {"group_key": group["key"], "normalized": variant["normalized"],
+                         "document_subject_conflict": len(doc_groups) > 1},
+                    ))
+        elif "company" in fields:
+            value, refs = fields["company"]
+            candidates["company"].append((
+                doc, value, refs, routing["rule"],
+                {"group_key": company_name.key(value), "normalized": company_name.display(value),
+                 "document_subject_conflict": False},
+            ))
+        if "ein" in fields:
+            candidates["ein"].append((doc, *fields["ein"], routing["rule"]))
     if not any(kind in ("articles", "registration", "statement") and route.get("state")
                for _, kind, _, route in companies):
         checks.append(issue("company_registry_missing", "缺少带明确州名的公司登记材料"))
@@ -404,10 +445,11 @@ cache_backfill 仅用于离线历史重算：旧类型只提示核对范围，�
     if not conflict:
         state_filings = [fields for _, _, fields, route in companies
                          if route["rule"] in ("company_ca", "company_mo") or route.get("reason") == "state_unsupported"]
-        federal_names = {doc["id"]: company_key(fields["company"][0])
-                         for doc, _, fields, route in companies if route["rule"] == "federal_ein" and "company" in fields}
-        filing_names = {company_key(fields["company"][0])
-                        for fields in state_filings if "company" in fields}
+        federal_names = {doc["id"]: company_names[doc["id"]]
+                         for doc, _, fields, route in companies
+                         if route["rule"] == "federal_ein" and doc["id"] in company_names}
+        filing_names = {company_names[doc["id"]] for doc, kind, _, _ in companies
+                        if kind in case_core_fields.REGISTRY and doc["id"] in company_names}
         accepted_eins, held_eins = [], []
         for candidate in candidates["ein"]:
             doc, _, _, rule = candidate
@@ -754,28 +796,52 @@ cache_backfill 仅用于离线历史重算：旧类型只提示核对范围，�
         matches = candidates[short]
         result["sources"] = source_rows(((doc, value, rows) for doc, value, rows, *_ in matches),
                                         merge_regions=short == "company")
-        compare = intake_rules.comparable_name if short == "company" else str.casefold
         group = []
-        company_by_doc = {doc["id"]: company_key(fields["company"][0])
-                          for doc, _, fields, _ in companies if "company" in fields}
+        company_by_doc = {doc["id"]: company_names[doc["id"]]
+                          for doc, _, _, _ in companies if doc["id"] in company_names}
         for item in matches:
             doc, value, refs, rule = item[:4]
-            anchored = company_by_doc.get(doc["id"]) == primary or rule != "manual"
+            meta = item[4] if len(item) > 4 and isinstance(item[4], dict) else {}
             if short == "company":
-                anchored = company_key(value) == primary
+                hard = None
+                if archive_conflict_reasons:
+                    hard = archive_conflict_reasons[0]
+                elif meta.get("document_subject_conflict"):
+                    hard = "document_subject_conflict"
+                elif primary and company_key(value) != primary:
+                    hard = "subject_mismatch"
+                anchored = hard is None and company_key(value) == primary
+            else:
+                anchored = company_by_doc.get(doc["id"]) == primary or rule != "manual"
+                hard = "cross_document_subject_conflict" if conflict and short in ("ein", "address") else None
             raw = field_confidence.candidate(
                 doc, value, refs, source=80, same_slot=len(refs) >= 2,
-                anchor=anchored, hard="subject_mismatch"
-                if conflict and short in ("company", "ein", "address") else None)
+                anchor=anchored, hard=hard,
+            )
             raw["key"] = short
+            raw["rule"] = rule
+            if short == "company":
+                raw["normalized_value"] = meta.get("normalized") or company_name.display(value)
+                raw["group_key"] = meta.get("group_key") or company_name.key(value)
             group.append(raw)
         field_confidence.add_independent_support(group)
         approved, held, decision_note = field_confidence.decide(group) if short != "kind" \
             else (group, [], None)
+        company_flat, company_groups = _company_candidate_views(
+            group, approved, held, decision_note) if short == "company" and group else ([], [])
+        conflict_details = _company_conflict_details(
+            materials, companies, subject_analyses, company_names, primary,
+            archive_conflict_reasons, registry_keys, registry_states, eins_by_primary, group,
+        ) if short == "company" else []
+        if conflict_details:
+            result["conflict_reasons"] = conflict_details
+            result["conflict_scope"] = "archive" if any(
+                detail["scope"] == "archive" for detail in conflict_details) else "document"
         if decision_note:
             result["status"] = "multiple_candidates" if decision_note == field_confidence.REASONS["margin"] else "low_confidence"
             result["reason"] = decision_note
-            result["sources"] = source_rows([(m["doc"], m["value"], m["refs"], m["score"], m["reasons"]) for m in held])
+            result["sources"] = source_rows([(m["doc"], m["value"], m["refs"], m["score"], m["reasons"])
+                                             for m in (held or group)])
             if short == "company" and name_truncated:
                 result["status"] = "truncated"
                 result["reason"] = "税号信仅定位到名称尾段，待核对相邻正文"
@@ -784,7 +850,20 @@ cache_backfill 仅用于离线历史重算：旧类型只提示核对范围，�
                 checks.append(issue("evidence_conflict", "证件正文与机读区日期冲突，请对照原件复核", key, "error"))
             elif decision_note == field_confidence.REASONS["hard"]:
                 result["status"] = "conflict"
-                checks.append(issue("evidence_conflict", "公司或字段主体证据冲突，请对照原件复核", key, "error"))
+                if short == "company":
+                    result["reason"] = (
+                        field_confidence.REASONS.get(archive_conflict_reasons[0])
+                        if archive_conflict_reasons else
+                        field_confidence.REASONS["document_subject_conflict"]
+                        if any(item.get("hard") == "document_subject_conflict" for item in group)
+                        else decision_note
+                    )
+                checks.append(issue("evidence_conflict", result["reason"] + "，请对照原件复核", key, "error"))
+            if short == "company":
+                if company_flat:
+                    result["candidates"] = company_flat
+                if company_groups:
+                    result["candidate_groups"] = company_groups
         elif approved:
             dates_conflict = short in ("issue", "expiry") and len(
                 {item["value"] for item in approved + held}) > 1
@@ -797,11 +876,17 @@ cache_backfill 仅用于离线历史重算：旧类型只提示核对范围，�
                 checks.append(issue("evidence_conflict", result["reason"], key, "error"))
                 continue
             first = approved[0]
-            value, rule = first["value"], next(m[3] for m in matches if m[1] == first["value"])
-            if short == "company" and missouri:
-                # Prefer the spaced name printed in a corroborating letter when the
-                # Missouri OCR slot joined the words of the exact same subject.
-                value = max((item["value"] for item in approved), key=lambda name: len(name.split()))
+            if short == "company":
+                top_score = max(item["score"] for item in approved)
+                representative_pool = [item for item in approved if item["score"] >= top_score - 5]
+                value = company_name.preferred([item["value"] for item in representative_pool])
+                if missouri:
+                    # Prefer the spaced name printed in a corroborating letter when the
+                    # Missouri OCR slot joined the words of the exact same subject.
+                    value = max((item["value"] for item in approved), key=lambda name: len(name.split()))
+            else:
+                value = first["value"]
+            rule = next((item["rule"] for item in approved if item["value"] == value), first["rule"])
             reasons = {"company_ca": "加州登记正文与字段标签", "company_mo": "密苏里州登记正文与字段标签",
                        "federal_ein": "联邦税号信正文",
                        "driver_ca": "加州驾照标题与字段标签", "passport_us": "美国护照标题与字段标签",
@@ -811,7 +896,14 @@ cache_backfill 仅用于离线历史重算：旧类型只提示核对范围，�
                           method="local_ocr", status="extracted", reason=reasons.get(rule, "正文标签与字段标签"))
             result["sources"] = source_rows([(m["doc"], m["value"], m["refs"], m["score"], m["reasons"])
                                              for m in approved], merge_regions=short == "company")
-            if held:
+            if short == "company":
+                if company_flat and (held or len(company_groups) > 1
+                                     or any(len(item["variants"]) > 1 for item in company_groups)):
+                    result["candidates"] = company_flat
+                if company_groups and (held or len(company_groups) > 1
+                                       or any(len(item["variants"]) > 1 for item in company_groups)):
+                    result["candidate_groups"] = company_groups
+            elif held:
                 result["candidates"] = [
                     {"value": m["value"], "rejected": m in held, "sources": source_rows([
                         (m["doc"], m["value"], m["refs"], m["score"], m["reasons"])])}
@@ -886,24 +978,152 @@ cache_backfill 仅用于离线历史重算：旧类型只提示核对范围，�
 
 
 def source_rows(matches, *, merge_regions=False):
-    """将候选转成详情可打开的原件位置，同一证据只输出一次。"""
-    unique = {}
-    meta = {}
+    """将候选转成详情可打开的原件位置，同一证据只输出一次。
+
+    ``merge_regions`` 用于公司名：同一文件同一页的多个标签/变体合并成一个
+    覆盖区域，避免同一原件被重复计为多份来源。
+    """
+    unique, grouped, meta = {}, defaultdict(list), {}
     for item in matches:
         doc, _, rows = item[:3]
         if len(item) > 3 and isinstance(item[3], (int, float)):
-            meta[doc["id"]] = (item[3], item[4])
-        if merge_regions and len(rows) > 1 and len({r.page for r in rows}) == 1 and all(
-                isinstance(r.location, tuple) for r in rows):
-            left, top, right, bottom = zip(*(r.location for r in rows))
-            unique[doc["id"], rows[0].page, (min(left), min(top), max(right), max(bottom))] = doc["filename"]
+            previous = meta.get(doc["id"])
+            if previous is None or item[3] > previous[0]:
+                meta[doc["id"]] = (item[3], item[4])
+        if merge_regions:
+            for row in rows:
+                grouped[(doc["id"], row.page)].append((doc, row))
         else:
             unique.update({(doc["id"], row.page, row.location): doc["filename"] for row in rows})
+    if merge_regions:
+        for (doc_id, page), entries in grouped.items():
+            rows = [entry[1] for entry in entries]
+            filename = entries[0][0]["filename"]
+            if len(rows) > 1 and all(isinstance(row.location, tuple) for row in rows):
+                left, top, right, bottom = zip(*(row.location for row in rows))
+                unique[(doc_id, page, (min(left), min(top), max(right), max(bottom)))] = filename
+            else:
+                for row in rows:
+                    unique[(doc_id, page, row.location)] = filename
     return [{"filename": name, "document_id": doc, "page": page,
              "bbox": loc if isinstance(loc, tuple) else None,
              "line": loc if isinstance(loc, int) else None,
              **({"confidence": meta[doc][0], "confidence_reasons": meta[doc][1]} if doc in meta else {})}
             for (doc, page, loc), name in unique.items()]
+
+
+def _candidate_source_rows(items, *, merge_regions=False):
+    return source_rows([(item["doc"], item["value"], item["refs"], item["score"], item["reasons"])
+                        for item in items], merge_regions=merge_regions)
+
+
+def _company_candidate_views(group, approved, held, decision_note):
+    """把公司名原始候选整理为可操作候选组，保留 OCR 变体和有效/拒绝来源。"""
+    accepted = {id(item) for item in approved}
+    buckets = []
+    for item in group:
+        bucket = next((rows for rows in buckets
+                       if field_confidence.equivalent("company", item["value"], rows[0]["value"])), None)
+        if bucket is None:
+            buckets.append([item])
+        else:
+            bucket.append(item)
+    flat, groups = [], []
+    for bucket in buckets:
+        viable = [item for item in bucket if not item.get("hard")]
+        accepted_items = [item for item in bucket if id(item) in accepted]
+        top_score = max(item["score"] for item in bucket)
+        representative_pool = [item for item in bucket if item["score"] >= top_score - 5] or bucket
+        representative_value = company_name.preferred([item["value"] for item in representative_pool])
+        representative = next((item for item in bucket if item["value"] == representative_value), bucket[0])
+        variants = []
+        for value in dict.fromkeys(item["value"] for item in bucket):
+            entries = [item for item in bucket if item["value"] == value]
+            clean_entries = [item for item in entries if not item.get("hard")]
+            rejected_entries = [item for item in entries if item.get("hard")]
+            variants.append({
+                "value": value,
+                "normalized_value": company_name.display(value),
+                "variant_kind": company_name.variant_kind(representative["value"], value) or "exact",
+                "rejected": not any(id(item) in accepted for item in entries),
+                "hard_reason": rejected_entries[0]["hard"] if rejected_entries and not clean_entries else None,
+                "score": max(item["score"] for item in entries),
+                "sources": _candidate_source_rows(clean_entries or entries, merge_regions=True),
+                "rejected_sources": _candidate_source_rows(rejected_entries, merge_regions=True),
+            })
+        hard_reasons = list(dict.fromkeys(item["hard"] for item in bucket if item.get("hard")))
+        clean_bucket = [item for item in bucket if not item.get("hard")]
+        rejected_bucket = [item for item in bucket if item.get("hard")]
+        if accepted_items:
+            status = "suggested"
+        elif viable:
+            status = "competing" if decision_note in {field_confidence.REASONS["margin"],
+                                                       field_confidence.REASONS["low"]} else "review"
+        else:
+            status = "conflict"
+        groups.append({
+            "value": representative["value"],
+            "normalized_value": company_name.display(representative["value"]),
+            "group_key": company_name.key(representative["value"]),
+            "rejected": not bool(accepted_items),
+            "status": status,
+            "score": max(item["score"] for item in bucket),
+            "reasons": list(dict.fromkeys(reason for item in bucket for reason in item["reasons"])),
+            "hard_reason": hard_reasons[0] if hard_reasons and not accepted_items else None,
+            "hard_reasons": hard_reasons,
+            "sources": _candidate_source_rows(clean_bucket or bucket, merge_regions=True),
+            "rejected_sources": _candidate_source_rows(rejected_bucket, merge_regions=True),
+            "variants": variants,
+        })
+        for item in bucket:
+            flat.append({
+                "value": item["value"],
+                "normalized_value": company_name.display(item["value"]),
+                "group_key": company_name.key(item["value"]),
+                "variant_kind": company_name.variant_kind(representative["value"], item["value"]) or "exact",
+                "rejected": id(item) not in accepted,
+                "hard_reason": item.get("hard"),
+                "score": item["score"],
+                "reasons": list(item["reasons"]),
+                "sources": _candidate_source_rows([item]),
+            })
+    return flat, groups
+
+
+def _company_conflict_details(materials, companies, subject_analyses, company_names, primary,
+                              archive_conflict_reasons, registry_keys, registry_states, eins_by_primary,
+                              group=None):
+    """生成详情页可读的冲突原因，明确作用域是单文件还是整档。"""
+    reasons, seen = [], set()
+
+    def add(code, scope, message, document_id=None):
+        marker = (code, document_id)
+        if marker in seen:
+            return
+        seen.add(marker)
+        reasons.append({"code": code, "scope": scope, "message": message, "document_id": document_id})
+
+    for doc, _, _, _ in companies:
+        analysis = subject_analyses.get(doc["id"], {})
+        if "multiple_companies" in analysis.get("hard", []):
+            add("document_subject_conflict", "document",
+                f"「{doc['filename']}」内出现多个规范化公司名候选，仅该文件候选被拒绝", doc["id"])
+        name = company_names.get(doc["id"])
+        if primary and name and name != primary:
+            add("subject_mismatch", "document",
+                f"「{doc['filename']}」与已确定主主体不一致，仅保留为待核候选", doc["id"])
+    for code in archive_conflict_reasons:
+        if code == "cross_document_subject_conflict":
+            names = sorted({company_name.display(item["value"]) for item in (group or ())})
+            add(code, "archive", "不同文件给出的规范化公司名不一致：" + "、".join(names))
+        elif code == "registry_conflict":
+            anchors = sorted(f"{state or '未知州'}:{number}" for state, number in registry_keys)
+            states = sorted(state for state in registry_states if state)
+            detail = "、".join(anchors) if len(anchors) > 1 else "、".join(states)
+            add(code, "archive", "登记号或登记州形成互斥锚点，不能自动确认主体" + (f"：{detail}" if detail else ""))
+        elif code == "ein_conflict":
+            add(code, "archive", "不同税号信形成互斥锚点：" + "、".join(sorted(eins_by_primary)))
+    return reasons
 
 
 def normalize_field(key, value):
@@ -936,14 +1156,59 @@ def normalize_field(key, value):
     return value
 
 
+def _same_reviewed_value(key, left, right):
+    if key == "company.name":
+        return company_name.equivalent(left, right)
+    if key in {"person.id_number", "officer.id_number", "company.ein"}:
+        return "".join(ch for ch in str(left).upper() if ch.isalnum()) == "".join(
+            ch for ch in str(right).upper() if ch.isalnum())
+    return str(left).casefold() == str(right).casefold()
+
+
+def _manual_candidate_sources(field, value):
+    """人工采用候选时，把该候选组（含 OCR 变体）的依据位置一并保留。"""
+    groups = field.get("candidate_groups") or []
+    for group in groups:
+        matches = _same_reviewed_value(field["key"], group.get("value", ""), value) or any(
+            _same_reviewed_value(field["key"], variant.get("value", ""), value)
+            for variant in group.get("variants") or []
+        )
+        if matches:
+            supporting = [variant for variant in group.get("variants") or [] if not variant.get("rejected")]
+            if supporting:
+                merged, seen = [], set()
+                for variant in supporting:
+                    for source in variant.get("sources") or []:
+                        marker = (source.get("document_id"), source.get("page"), source.get("line"), tuple(source.get("bbox") or ()))
+                        if marker not in seen:
+                            seen.add(marker)
+                            merged.append(source)
+                return merged, group
+            return group.get("sources") or [], group
+    for candidate in field.get("candidates") or []:
+        if _same_reviewed_value(field["key"], candidate.get("value", ""), value):
+            return candidate.get("sources") or [], None
+    return None, None
+
+
 def validate_fields(fields, initial, manual):
     """用独立持久化的人工值覆盖自动候选，再复校；保留原件证据问题。"""
     for field in fields:
         if field["key"] in manual:
             field.update(value=manual[field["key"]], method="manual", status="verified")
-            # 人工值可与旧原文不同，保留跳转位置供复核，移除用于当前值评分的标签。
+            chosen_sources, chosen_group = _manual_candidate_sources(field, field["value"])
+            if chosen_group is not None:
+                for group in field.get("candidate_groups") or []:
+                    selected = group is chosen_group
+                    group["rejected"] = not selected
+                    group["status"] = "adopted" if selected else "rejected"
+            # 人工值可与旧原文不同，保留候选或字段的跳转位置供复核；移除当前值评分标签。
+            sources = chosen_sources if chosen_sources is not None else (field.get("sources") or [])
+            if chosen_sources is not None:
+                field["sources"] = sources
             field["sources"] = [{key: value for key, value in source.items() if key not in ("evidence_id", "quality")}
                                 for source in (field.get("sources") or [])]
+            field["reason"] = "人工采用候选" if chosen_group is not None else "人工确认"
     values = {field["key"]: field["value"] for field in fields}
     # 提取阶段可能记录过未匹配；最终值已采纳或人工确认后，不再保留同字段 unreadable。
     provided = {field["key"] for field in fields

@@ -18,6 +18,7 @@ from html import escape
 from pathlib import Path
 
 from backend.app.paths import WORKSPACE as ROOT
+from backend.app.services import company_name
 
 LOCAL = ROOT / ".local"
 EXTENSIONS = {".pdf", ".jpg", ".jpeg", ".jfif", ".jpe", ".png", ".gif",
@@ -413,7 +414,7 @@ def identity_candidates(kind, marker, rows):
 
 
 def company_key(value):
-    return re.sub(r"[^A-Z0-9]", "", value.upper())
+    return company_name.key(value)
 
 
 def classify_and_extract(rows, name):
