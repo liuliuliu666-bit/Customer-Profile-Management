@@ -3,6 +3,14 @@
 > 负责人离职完整交接见 [`docs/PROJECT-HANDOFF-20261201.md`](docs/PROJECT-HANDOFF-20261201.md)。接手先阅读该文件和未提交 WIP 快照。
 > 新 GPT 会话直接按 [`docs/AI-SESSION-HANDOFF.md`](docs/AI-SESSION-HANDOFF.md) 开场。
 
+## 2026-12-19 泛化 EIN/CP575 主体块与跨州 Filing Certification
+
+- 针对截图中的 `EVERGROVE TRADERS INC` / `EVERGROW COLLECTIONS INC` 低置信，不再按单个文件模板修补。EIN/CP575 固定主体区、明确 `Legal Name` 栏以及带完整法定后缀的主体块新增 `subject_block` 证据评分，可独立确认公司法定名；`INC/CORP/LLC` 等后缀同步确认 `company.entity_type`，但不伪造注册州或州登记号。仅剩 `SERVICES LLC` 等泛化尾段的截断名称继续拒绝自动确认。
+- 将登记认证识别从加州专用规则提升为跨州结构规则：州机关 + `Filing Certification` / `Certified Copy` + 明确 `Name`/`Entity Name` + 登记标识号，才归为 `registration`；支持认证封面与后附原始证书跨页合并，统一解析公司名、州、登记号、Filing/Effective 日期。`Good Standing/Status/Existence/Fact` 等存续证明不冒充成立登记。
+- 新增 `sorting_subject.filing_certification()` 并复用既有州机关、空间邻接和登记锚点；新泽西州 Treasurer 的跨页 Filing Certification 与加州 Secretary of State Certified Copies 均通过同一结构规则处理。
+- 只读回放实际档案 `20261219009`、`20261219010`：CertifiedCertificate 从 `other` 恢复为 `registration`，公司名、类型、州 `NJ`、登记号、成立日期和 EIN 均恢复为 `extracted`，公司名保留认证证明与 EIN 两份来源。仍不自动覆盖数据库旧快照，需在服务中重新识别。
+- 验证：后端完整 `527` 项、前端 `93` 项、`pnpm typecheck`、`pnpm build` 通过；新增 EIN 固定主体块、单候选低置信视图和跨页新泽西州登记认证回归。
+
 ## 2026-12-19 州 Certified Copies 漏分类与低置信候选状态修复
 
 - 实际档案 `20261219091` 的 `PAX TRANSIT TRADERS INC` 并非主体冲突：此前只有 EIN 来源进入公司候选，得分 80 低于阈值 90。复核 8 份材料发现 `1339` 是加州州务卿 Business Programs Division 的 Certified Copies，正文有 `Entity Name`、`Entity No`、`Formed In: CALIFORNIA`、`Stock Corporation - CA - General` 和 `Date Filed`，但被误分为 `other`。

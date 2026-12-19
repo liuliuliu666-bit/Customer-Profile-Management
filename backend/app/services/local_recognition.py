@@ -425,14 +425,16 @@ cache_backfill 仅用于离线历史重算：旧类型只提示核对范围，�
                     candidates["company"].append((
                         doc, variant["value"], variant["sources"], routing["rule"],
                         {"group_key": group["key"], "normalized": variant["normalized"],
-                         "document_subject_conflict": len(doc_groups) > 1},
+                         "document_subject_conflict": len(doc_groups) > 1,
+                         "subject_block": bool(variant.get("subject_block"))},
                     ))
         elif "company" in fields:
             value, refs = fields["company"]
             candidates["company"].append((
                 doc, value, refs, routing["rule"],
                 {"group_key": company_name.key(value), "normalized": company_name.display(value),
-                 "document_subject_conflict": False},
+                 "document_subject_conflict": False,
+                 "subject_block": kind == "ein_notice"},
             ))
         if "ein" in fields:
             candidates["ein"].append((doc, *fields["ein"], routing["rule"]))
@@ -817,6 +819,9 @@ cache_backfill 仅用于离线历史重算：旧类型只提示核对范围，�
             raw = field_confidence.candidate(
                 doc, value, refs, source=80, same_slot=len(refs) >= 2,
                 anchor=anchored, hard=hard,
+                subject_block=bool(meta.get("subject_block")) and short == "company"
+                               and company_name.has_legal_suffix(value)
+                               and not sorting_subject.GENERIC_TAIL.fullmatch(value),
             )
             raw["key"] = short
             raw["rule"] = rule

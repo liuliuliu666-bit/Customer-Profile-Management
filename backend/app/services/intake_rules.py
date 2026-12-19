@@ -364,14 +364,28 @@ def classify(rows, filename, *, evidence_only=False):
         return ("ein_notice", demo.company_candidates(rows),
                 {"state": None, "rule": "federal_ein", "reason": "federal_scope"}, "ein_notice")
 
-    # 加州州务卿 Certified Copies 回执会展示 Entity Name / Entity No 等正式登记栏，
-    # 但它没有 Articles/Receipt 标题；须同时有机关与实体栏位才归为州登记材料。
+    # 各州 Filing Certification / Certified Copy 会展示正式 Name、登记标识和
+    # 机关认证措辞，但没有统一的 Articles/Receipt 标题。按结构信号识别，
+    # 并排除仅证明存续状态的 Good Standing/Status/Existence 证书。
+    # 认证页与所附原始 formation certificate 常在相邻两页，只读前两页。
+    filing_rows = [row for row in rows if row.page in (1, 2)][:90]
+    filing_text = body(" ".join(row.text for row in filing_rows))
+    state_authority = re.search(
+        r"\bSTATE\s+OF\s+(?:" + STATE_PATTERN + r")\b|\bSECRETARY\s+OF\s+STATE\b|"
+        r"\bDEPARTMENT\s+OF\s+(?:THE\s+)?TREASURY\b|"
+        r"\bDIVISION\s+OF\s+(?:REVENUE|CORPORATIONS|BUSINESS)\b", filing_text)
+    certification = re.search(
+        r"\bFILING\s+CERTIFICATION\b|\bCERTIFIED\s+(?:TRUE\s+)?COP(?:Y|IES)\b", filing_text)
+    named_entity = re.search(
+        r"\bENTITY\s+NAME\b|(?:^|\s)(?:\d+[.)]\s*)?NAME\s*:|"
+        r"\bCERTIFICATE\s+OF\s+(?:INC(?:ORPORATION)?|FORMATION|ORGANIZATION)\b", filing_text)
+    filing_identifier = re.search(
+        r"\bENTITY\s+(?:NO\.?|NUMBER)\b|\bASSIGNED\s+IDENTIFICATION(?:\s+NUMBER)?\b|"
+        r"\bIDENTIFICATION\s+(?:NUMBER|NO\.?)\b|\bFILE\s+(?:NUMBER|NO\.?)\b", filing_text)
+    status_only = re.search(
+        r"\bCERTIFICATE\s+OF\s+(?:GOOD\s+STANDING|STATUS|EXISTENCE|FACT)\b", filing_text)
     certified_registration = bool(
-        re.search(r"\bCERTIFIED\s+COPIES?\b", page_text)
-        and re.search(r"\b(?:BUSINESS\s+PROGRAMS\s+DIVISION|SECRETARY\s+OF\s+STATE)\b", page_text)
-        and re.search(r"\bENTITY\s+NAME\b", page_text)
-        and re.search(r"\bENTITY\s+(?:NO\.?|NUMBER)\b", page_text)
-    )
+        state_authority and certification and named_entity and filing_identifier and not status_only)
     matched = [(name, demo.literal(pattern, top)) for name, pattern in REGISTRATION_TITLES]
     subtype = "registration" if certified_registration else next((name for name, match in matched if match), None)
     if not subtype:

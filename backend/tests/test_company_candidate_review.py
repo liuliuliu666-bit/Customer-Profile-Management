@@ -6,7 +6,7 @@ from unittest import TestCase
 
 from backend.app.agents import field_review
 from backend.app.agents.recognition import Candidate, Evidence
-from backend.app.services import company_name, demo, intake_rules, local_recognition as recognition
+from backend.app.services import company_name, demo, field_confidence, intake_rules, local_recognition as recognition, sorting_subject
 
 
 def boxes(lines):
@@ -51,16 +51,84 @@ class CompanyCandidateReviewTest(TestCase):
         self.assertTrue(all(not source.get("rejected") for source in group["sources"]))
         self.assertTrue(all(source["page"] == 1 and source["bbox"] for source in company["sources"]))
 
-    def test_single_ein_candidate_is_low_confidence_not_margin_competition(self):
-        docs = documents("ein.pdf")
-        case_texts = texts(["INTERNAL REVENUE SERVICE", "LEGAL NAME: SOLO HOLDINGS INC",
-                            "EIN: 99-1234567"])
+    def test_ein_subject_block_confirms_name_and_entity_type_without_claiming_state(self):
+        docs = documents("CP575.pdf")
+        case_texts = texts(["IRS Notice CP575A", "Internal Revenue Service",
+                            "EVERGROW COLLECTIONS INC", "EIN: 42-3646132"])
         fields, _, _ = recognition.extract_case(docs, case_texts, originals=None)
-        company = company_field(fields)
-        self.assertEqual((company["value"], company["status"]), ("", "low_confidence"))
-        self.assertEqual(len(company["candidate_groups"]), 1)
-        self.assertEqual(company["candidate_groups"][0]["status"], "low_confidence")
-        self.assertEqual(company["candidate_groups"][0]["score"], 80)
+        by_key = {field["key"]: field for field in fields}
+        self.assertEqual(by_key["company.name"]["value"], "EVERGROW COLLECTIONS INC")
+        self.assertEqual(by_key["company.name"]["status"], "extracted")
+        self.assertEqual(by_key["company.entity_type"]["value"], "Corporation")
+        self.assertEqual(by_key["company.entity_type"]["status"], "extracted")
+        self.assertIn("subject_block", by_key["company.name"]["sources"][0]["confidence_reasons"])
+        self.assertEqual(by_key["company.state"]["value"], "")
+        self.assertEqual(by_key["company.registration_no"]["value"], "")
+
+    def test_single_low_candidate_view_uses_low_confidence_not_competing(self):
+        raw = field_confidence.candidate(
+            {"id": 7, "filename": "synthetic.pdf"}, "SOLO HOLDINGS INC", [demo.Region("SOLO HOLDINGS INC", 1, 1)], source=80, hard=None)
+        raw["key"] = "company"
+        _, groups = recognition._company_candidate_views(
+            [raw], [], [raw], field_confidence.REASONS["low"])
+        self.assertEqual(groups[0]["status"], "low_confidence")
+
+    def test_new_jersey_filing_certification_is_cross_page_registration_anchor(self):
+        def page_row(text, page, top):
+            return [text, page, (.12, top, .78, round(top + .02, 3))]
+
+        rows = [
+            page_row("STATE OF NEW JERSEY", 1, .03),
+            page_row("DEPARTMENT OF THE TREASURY", 1, .05),
+            page_row("DIVISION OF REVENUE AND ENTERPRISE SERVICES", 1, .07),
+            page_row("FILING CERTIFICATION (CERTIFIED COPY)", 1, .11),
+            page_row("EVERGROW COLLECTIONS INC.", 1, .16),
+            page_row("0451491317", 1, .18),
+            page_row("NEW JERSEY DEPARTMENT OF THE TREASURY", 2, .19),
+            page_row("CERTIFICATE OF INC, (PROFIT)", 2, .23),
+            page_row("EVERGROW COLLECTIONS INC.", 2, .25),
+            page_row("0451491317", 2, .27),
+            page_row("The above-named DOMESTIC PROFIT CORPORATION was duly filed in accordance", 2, .30),
+            page_row("with New Jersey State Law on 07/07/2026 and was assigned identification", 2, .32),
+            page_row("number 0451491317. Following are the articles that constitute its", 2, .34),
+            page_row("1. Name:", 2, .36),
+            page_row("EVERGROW COLLECTIONS INC.", 2, .38),
+            page_row("7. Effective Date of this filing is:", 2, .56),
+            page_row("07/07/2026", 2, .58),
+        ]
+        regions = [demo.Region(text, page, location) for text, page, location in rows]
+        kind, _, route, subtype = intake_rules.classify(regions, "CertifiedCertificate.pdf")
+        self.assertEqual((kind, route["state"], route["rule"], subtype),
+                         ("registration", "NJ", "manual", "registration"))
+        parsed = sorting_subject.filing_certification(regions)
+        self.assertEqual({key: value[0] for key, value in parsed.items()}, {
+            "registration": "0451491317", "company": "EVERGROW COLLECTIONS INC.",
+            "filing_date": "2026-07-07",
+        })
+
+        docs = documents("certified.pdf", "ein.pdf")
+        case_texts = {
+            1: {"rows": rows, "pages": ["pdf_text", "pdf_text"]},
+            2: {"rows": boxes(["INTERNAL REVENUE SERVICE",
+                               "LEGAL NAME: EVERGROW COLLECTIONS INC", "EIN: 42-3646132"]),
+                "pages": ["pdf_text"]},
+        }
+        fields, _, _ = recognition.extract_case(docs, case_texts, originals=None)
+        by_key = {field["key"]: field for field in fields}
+        for key, value in (("company.name", "EVERGROW COLLECTIONS INC"), ("company.state", "NJ"),
+                           ("company.registration_no", "0451491317"),
+                           ("company.filing_date", "2026-07-07"), ("company.entity_type", "Corporation")):
+            self.assertTrue(company_name.equivalent(by_key[key]["value"], value), (key, by_key[key]["value"]))
+            self.assertEqual(by_key[key]["status"], "extracted", key)
+        self.assertEqual({source["document_id"] for source in by_key["company.name"]["sources"]}, {1, 2})
+
+    def test_good_standing_certified_copy_is_not_misclassified_as_formation_registration(self):
+        rows = boxes(["STATE OF DELAWARE", "SECRETARY OF STATE", "CERTIFICATE OF GOOD STANDING",
+                      "ENTITY NAME: SAMPLE HOLDINGS INC", "FILE NUMBER: 1234567",
+                      "CERTIFIED TRUE COPY"])
+        regions = [demo.Region(text, page, tuple(location)) for text, page, location in rows]
+        kind, _, _, _ = intake_rules.classify(regions, "good-standing.pdf")
+        self.assertNotEqual(kind, "registration")
 
     def test_california_certified_copies_supplies_registration_anchor(self):
         def located(text, left, top, right, bottom):

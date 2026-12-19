@@ -7,7 +7,7 @@ from collections import defaultdict
 from datetime import date, datetime
 import re
 
-from backend.app.services import demo, field_confidence as confidence, intake_rules as rules, sorting_subject as subject
+from backend.app.services import company_name, demo, field_confidence as confidence, intake_rules as rules, sorting_subject as subject
 from backend.app.services.extractors import legacy_identity
 
 FIELDS = {
@@ -302,6 +302,10 @@ def managements(rows):
 
 
 def registry_fields(rows, kind, filing):
+    certified = subject.filing_certification(rows) if kind == "registration" else {}
+    for field_key in ("registration", "filing_date"):
+        if field_key in certified:
+            yield ("registration_no" if field_key == "registration" else "filing_date"), *certified[field_key]
     slots = subject.find_slots(rows)
     for value, refs in slots["registration"]:
         yield "registration_no", value, refs
@@ -702,7 +706,8 @@ def extract(materials, rows_by_id, classification, identities, today, *, owner_i
         elif kind == "ein_notice":
             items = list(notice_fields(rows))
             if name and (value := entity_type(name)):
-                items.append(("entity_type", value, fields["company"][1]))
+                items.append(("entity_type", value, fields["company"][1],
+                              {"subject_block": company_name.has_legal_suffix(name)}))
             notices[doc["id"]] = (company_key(name), hard, "ein" in fields, items)
 
     filing_votes = [name for _, name, hard, _ in filings.values()
@@ -894,6 +899,7 @@ def extract(materials, rows_by_id, classification, identities, today, *, owner_i
                     "height", "weight", "eyes", "id_class", "sex", "middle", "first", "last"} else 80),
                 same_slot=bool(meta.get("same_slot")) or _same_slot(key, value, refs),
                 anchor=bool(meta.get("anchor", True)) and owned, label_blur=bool(role_hard),
+                subject_block=bool(meta.get("subject_block")),
                 far=_far(refs), hard=hard,
             )
             raw["key"] = key

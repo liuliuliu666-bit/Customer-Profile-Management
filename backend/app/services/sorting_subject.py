@@ -115,6 +115,104 @@ def company_key(value, *, missouri=False):
     return company_name.key(value)
 
 
+def filing_certification(rows):
+    """Parse state filing certifications with explicit Name/identifier/date fields.
+
+    Supports Secretary of State/Treasury certified copies whose layout differs
+    from Articles or Filing Receipts; only trusts pages carrying both a state
+    authority and certification wording. All returned evidence keeps row coords.
+    """
+    # 认证封面与其后附的原始证书共同构成同一份 filing proof。
+    top = [row for row in rows if row.page in (1, 2)][:90]
+    if not top:
+        return {}
+    layouts = [layout_text(row.text).strip() for row in top]
+    full = intake_rules.body(" ".join(layouts))
+    authority = re.search(
+        r"\bSTATE\s+OF\s+(?:" + intake_rules.STATE_PATTERN + r")\b|"
+        r"\bSECRETARY\s+OF\s+STATE\b|\bDEPARTMENT\s+OF\s+(?:THE\s+)?TREASURY\b|"
+        r"\bDIVISION\s+OF\s+(?:REVENUE|CORPORATIONS|BUSINESS)\b", full)
+    certified = re.search(r"\bFILING\s+CERTIFICATION\b|\bCERTIFIED\s+(?:TRUE\s+)?COP(?:Y|IES)\b", full)
+    if not (authority and certified):
+        return {}
+    indexed = list(zip(top, layouts))
+    result = {}
+
+    def registration_value(raw):
+        return clean_value("registration", raw.strip(" .:;"))
+
+    # Entity/registration number may sit to the right of its label, or be
+    # introduced by narrative wording such as “assigned identification number”.
+    for index, (row, text) in enumerate(indexed):
+        if re.search(r"\b(?:ENTITY|FILE|REGISTRATION)\s+(?:NUMBER|NO\.?)(?![A-Z0-9])", text):
+            nearby = adjacent_value(indexed, index, "registration",
+                                    clean=lambda _, value: registration_value(value))
+            if nearby:
+                result["registration"] = (nearby[0], [row, nearby[1]])
+                break
+        candidates_text = [(text, [row])]
+        if index + 1 < len(top):
+            candidates_text.append((intake_rules.body(row.text + " " + top[index + 1].text),
+                                    [row, top[index + 1]]))
+        for value_text, refs in candidates_text:
+            match = re.search(
+                r"\b(?:ASSIGNED\s+)?(?:IDENTIFICATION\s+(?:NUMBER|NO\.?)|"
+                r"(?:ENTITY|FILE|REGISTRATION)\s+(?:NUMBER|NO\.?))\s*[:#]?\s*"
+                r"([A-Z0-9][A-Z0-9-]{4,19})\b", value_text, re.I)
+            if match and (value := registration_value(match[1])):
+                result["registration"] = (value, refs)
+                break
+        if "registration" in result:
+            break
+
+    # Filing proof pages usually repeat the entity name in a numbered Name
+    # column and at the letterhead. Prefer the explicit numbered field.
+    for index, (row, text) in enumerate(indexed):
+        match = re.match(r"^(?:\d+[.)]\s*)?(?:ENTITY\s+)?NAME\s*:?\s*(.*)$", text, re.I)
+        if not match:
+            continue
+        tail = match.group(1).strip()
+        if value := clean_value("company", tail):
+            result["company"] = (value, [row])
+            break
+        nearby = adjacent_value(indexed, index, "company",
+                                clean=lambda _, value: clean_value("company", value))
+        if nearby:
+            result["company"] = (nearby[0], [row, nearby[1]])
+            break
+        if index + 1 < len(top):
+            following = top[index + 1]
+            if following.page == row.page and (value := clean_value("company", layouts[index + 1])):
+                result["company"] = (value, [row, following])
+                break
+
+    date_token = re.compile(r"\b(?:" + demo.DATE_TOKEN + r")\b", re.I)
+
+    def parse_date(value_text, refs):
+        match = date_token.search(value_text)
+        parsed = demo.normalize_date_field((match[0], [])) if match else None
+        return (parsed[0], refs) if parsed else None
+
+    for index, (row, _) in enumerate(indexed):
+        window = intake_rules.body(" ".join(top[pos].text for pos in range(index, min(index + 2, len(top)))))
+        refs = top[index:min(index + 2, len(top))]
+        if re.search(r"\b(?:DATE\s+FILED|DULY\s+FILED|FILED\s+(?:IN\s+ACCORDANCE|WITH))\b", window):
+            if found := parse_date(window, refs):
+                result["filing_date"] = found
+                break
+    if "filing_date" not in result:
+        for index, (row, _) in enumerate(indexed):
+            window = intake_rules.body(" ".join(top[pos].text for pos in range(index, min(index + 2, len(top)))))
+            refs = top[index:min(index + 2, len(top))]
+            if re.search(r"\bEFFECTIVE\s+DATE\b", window):
+                if found := parse_date(window, refs):
+                    result["filing_date"] = found
+                    break
+    if result.get("company") or result.get("registration") or result.get("filing_date"):
+        return result
+    return {}
+
+
 def find_slots(rows):
     """读取明确标签。共享页的扫描框和 PDF 文本框优先按空间匹配。"""
     results = defaultdict(list)
@@ -304,6 +402,11 @@ def _append_sources(target, sources):
 def _subject_candidates(rows, kind):
     """收集主体、税号、登记标识和人员角色原始候选，不做跨文件裁决。"""
     candidates = find_slots(rows)
+    if kind == "registration":
+        form = filing_certification(rows)
+        for key in ("company", "registration"):
+            if key in form and not candidates[key]:
+                candidates[key].append(form[key])
     if kind == "articles":
         form = missouri_formation(rows)
         for key in ("company", "registration"):
@@ -357,6 +460,7 @@ def subject_analysis(rows, kind):
                     "value": value,
                     "normalized": company_name.display(value) if key == "company" else value,
                     "key": company_name.canonical(value) if key == "company" else group_key,
+                    "subject_block": key == "company" and kind == "ein_notice",
                     "sources": [],
                 }
                 group["variants"].append(variant)
@@ -365,6 +469,7 @@ def subject_analysis(rows, kind):
             values = [item["value"] for item in group["variants"]]
             group["value"] = company_name.preferred(values) if key == "company" else values[0]
             group["normalized"] = company_name.display(group["value"]) if key == "company" else group["value"]
+            group["subject_block"] = any(item.get("subject_block") for item in group["variants"])
         groups[key] = grouped
         if len(grouped) == 1:
             fields[key] = (grouped[0]["value"], grouped[0]["sources"])

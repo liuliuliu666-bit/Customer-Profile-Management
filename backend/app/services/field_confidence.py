@@ -45,6 +45,7 @@ REASONS = {
     "registry_conflict": "登记号或登记州形成互斥锚点",
     "ein_conflict": "不同税号信形成互斥主体锚点",
     "subject_mismatch": "候选与已确定主体不一致",
+    "subject_block": "固定通知或登记栏中的明确主体值",
 }
 
 
@@ -52,7 +53,7 @@ def threshold(key):
     return THRESHOLDS.get(key, 88)
 
 
-def candidate(doc, value, refs, *, source=80, same_slot=False, anchor=False,
+def candidate(doc, value, refs, *, source=80, same_slot=False, anchor=False, subject_block=False,
               label_blur=False, far=False, repaired=False, hard=None):
     """生成一个带分项原因的候选；硬失败仍保留以便界面解释。"""
     score = source
@@ -60,6 +61,9 @@ def candidate(doc, value, refs, *, source=80, same_slot=False, anchor=False,
     if same_slot:
         score += 8
         reasons.append("same_slot")
+    if subject_block:
+        score += 10
+        reasons.append("subject_block")
     if anchor:
         score += 10
         reasons.append("anchor")
