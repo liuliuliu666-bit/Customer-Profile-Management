@@ -6,6 +6,9 @@ from backend.app.services import case_core_fields, demo, intake_rules, sorting_a
 
 REQUIRED = {"application_notice": "申请通知书", "ein_notice": "EIN", "ssn_record": "法人 SSN 材料",
             "person_photo": "法人照片"}
+# 同一必交项可能由多种正文类型提供。申请通知书在跨州实档中常表现为州机关
+# 出具的 registration/Certified Copy；articles 和 statement 不替代该必交项。
+REQUIRED_EVIDENCE = {"application_notice": frozenset({"application_notice", "registration"})}
 UNCERTAIN = {"other", "identity_uncertain", "image_unclassified", None}
 # 当前护照只统计资料页。业务确认后可调整这项需求，不影响驾照必须配对的规则。
 PASSPORT_DATA_PAGE_IS_COMPLETE = True
@@ -48,7 +51,8 @@ def summarize(documents, active, address, validations=None):
                 "auto_archive": {"state": "processing", "ready": False, "reasons": []}}
     primary = [doc for doc in documents if doc["role"] == "primary"]
     kinds = {doc.get("doc_type") for doc in primary}
-    missing = [label for kind, label in REQUIRED.items() if kind not in kinds]
+    missing = [label for kind, label in REQUIRED.items()
+               if not kinds.intersection(REQUIRED_EVIDENCE.get(kind, (kind,)))]
     review = []
     passports = [doc for doc in primary if doc.get("doc_type") == "passport"]
     if not kinds.intersection({"license", "passport"}):

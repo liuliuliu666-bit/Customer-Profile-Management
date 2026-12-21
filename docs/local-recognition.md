@@ -6,6 +6,7 @@
 - 州 `Filing Certification` / `Certified Copy` 按结构而非州名识别：前两页同时具备州机关、认证措辞、明确 `Name`/`Entity Name` 或 `Certificate of Incorporation`，以及 `Entity No`、`Assigned Identification Number` 或 `File No` 时，归为正式 `registration`。认证封面与后附原始证书可跨页合并，统一解析公司名、州、登记号和 Filing/Effective 日期；仅 `Good Standing`、`Status`、`Existence` 或 `Fact` 的存续证明不冒充成立登记。
 - EIN / CP575 固定主体块作为自包含主体证据：固定通知左上主体区或明确 `Legal Name` 栏中带完整法定后缀的名称获得 `subject_block` 评分，可独立确认公司名；`INC`/`CORP`/`LLC` 等后缀同时确认 `company.entity_type`。该机制不推断注册州或州登记号，`SERVICES LLC` 等只剩泛化尾段的不完整名称仍按截断处理。
 - 单来源候选未过公司名阈值时，候选组状态记为 `low_confidence`（低置信候选）；只有多个有效候选分差不足时才标为 `competing`（评分竞争），避免界面把“只有一条来源但分数不够”误写成竞争。
+- 必交材料汇总按证据能力而非单一 `doc_type`：州机关出具的 `registration`（含跨州 Certified Copy）可满足“申请通知书”必交项；`articles` 和 `statement` 仍保持独立，不替代该必交项。因此同一份申请/登记证明既可参与主体锚点，也会在详情、列表和自动归档判断中计入材料完整性。
 - `sorting_subject.subject_analysis()` 只在单文件内分组。单文件出现多个规范化名称时，仅该文件的候选带 `document_subject_conflict`；其他文件一致候选继续参与 `field_confidence.decide`。只有不同文件给出不同名称、登记号/州形成互斥锚点或税号锚点互斥时，才设置存档级 `conflict`，不自动选择。
 - 唯一登记锚点继续参与确认：明确州、州登记号或成立日期、法定后缀与同一公司名形成唯一组合时，即使另一份 EIN 文件内部存在名称歧义，也保留一致文件的高可信候选；真正不明的候选仍留待人工。境外/非公司材料及已有地址、证件归属边界不变。
 - 公司名字段输出 `candidate_groups`：每组含规范化展示值、状态、是否被拒、硬失败原因、有效来源、被拒来源及已归并的格式/OCR 变体。字段同时保留旧 `candidates` 兼容结构；字段级 `conflict_scope` 和 `conflict_reasons` 明确单文件歧义、跨文件主体冲突、登记锚点互斥或税号互斥。

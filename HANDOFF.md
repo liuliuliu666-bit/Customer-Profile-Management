@@ -3,6 +3,12 @@
 > 负责人离职完整交接见 [`docs/PROJECT-HANDOFF-20261201.md`](docs/PROJECT-HANDOFF-20261201.md)。接手先阅读该文件和未提交 WIP 快照。
 > 新 GPT 会话直接按 [`docs/AI-SESSION-HANDOFF.md`](docs/AI-SESSION-HANDOFF.md) 开场。
 
+## 2026-12-19 申请通知书必交项接受州登记证明
+
+- 实际档案中“PAX TRANSIT TRADERS INC——申请通知书.pdf”正文是州机关 Certified Copy，按新规则归类为 `registration`，已用于公司名、州、登记号和成立日期解析；但旧材料完整性判断只认精确 `application_notice`，导致同一文件“已用于字段却仍显示缺申请通知书”。
+- `case_requirements.REQUIRED_EVIDENCE` 将必交项升级为证据集合：`application_notice` 可由 `application_notice` 或 `registration` 满足，适用于所有州的登记证明；`articles`、`statement` 继续不替代该必交项，其他必交项保持原规则。
+- 详情、档案列表、自动归档和导出会立即采用统一汇总结果，不需要为这一映射单独改写历史字段。验证：`test_case_requirements`、`test_company_candidate_review` 及完整后端回归通过。
+
 ## 2026-12-19 泛化 EIN/CP575 主体块与跨州 Filing Certification
 
 - 针对截图中的 `EVERGROVE TRADERS INC` / `EVERGROW COLLECTIONS INC` 低置信，不再按单个文件模板修补。EIN/CP575 固定主体区、明确 `Legal Name` 栏以及带完整法定后缀的主体块新增 `subject_block` 证据评分，可独立确认公司法定名；`INC/CORP/LLC` 等后缀同步确认 `company.entity_type`，但不伪造注册州或州登记号。仅剩 `SERVICES LLC` 等泛化尾段的截断名称继续拒绝自动确认。

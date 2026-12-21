@@ -63,12 +63,18 @@ class CaseRequirements(TestCase):
         self.assertNotIn("驾照背面", unmatched["missing"])
         self.assertIn("驾照背面待确认", unmatched["review"])
 
-    def test_application_notice_is_required_but_statement_is_not(self):
+    def test_application_notice_accepts_state_registration_but_not_statement_or_articles(self):
         base = [{"doc_type": "license", "role": "primary"},
                 {"doc_type": "license_back", "role": "primary", "license_pair": True}]
         missing = case_requirements.summarize(base, False, "same")["missing"]
         self.assertIn("申请通知书", missing)
         self.assertNotIn("信息申报表", missing)
+        registration = case_requirements.summarize(
+            [*base, {"doc_type": "registration", "role": "primary"}], False, "same")["missing"]
+        self.assertNotIn("申请通知书", registration)
+        articles = case_requirements.summarize(
+            [*base, {"doc_type": "articles", "role": "primary"}], False, "same")["missing"]
+        self.assertIn("申请通知书", articles)
         statement = case_requirements.summarize(
             [*base, {"doc_type": "statement", "role": "primary"}], False, "same")["missing"]
         self.assertIn("申请通知书", statement)
