@@ -456,7 +456,7 @@ onBeforeUnmount(() => active?.abort());
                 <li v-for="image in sheetImages" :key="'sheet-' + image.position">
                   <div class="case-file-heading">
                     <strong>{{ image.display_name || (sheetImageLabels[image.kind] || image.kind) + ".png" }}</strong>
-                    <el-button v-if="canEdit && localRecognition" link type="primary"
+                    <el-button v-if="canEdit" link type="primary"
                       :aria-label="'重命名 ' + (image.display_name || (sheetImageLabels[image.kind] || image.kind) + '.png')"
                       @click="startRename('sheet', image.position, image.display_name || (sheetImageLabels[image.kind] || image.kind) + '.png')">重命名</el-button>
                   </div>
@@ -474,7 +474,7 @@ onBeforeUnmount(() => active?.abort());
                 <li v-for="doc in data.documents" :key="doc.id">
                   <div class="case-file-heading">
                     <strong>{{ doc.display_name || doc.filename }}</strong>
-                    <el-button v-if="canEdit && localRecognition" link type="primary"
+                    <el-button v-if="canEdit" link type="primary"
                       :aria-label="'重命名 ' + (doc.display_name || doc.filename)"
                       @click="startRename('document', doc.id, doc.display_name || doc.filename)">重命名</el-button>
                   </div>
@@ -503,7 +503,7 @@ onBeforeUnmount(() => active?.abort());
                   </small>
                   <el-tag v-if="doc.other_subject" size="small" type="warning" effect="plain">同档其他主体材料</el-tag>
                   <div class="case-document-actions">
-                    <select v-if="localRecognition" :value="pendingTypes.includes(doc.doc_type || 'other') ? '' : doc.doc_type" :disabled="changingMaterialType"
+                    <select v-if="canEdit && data.meta?.doc_types" :value="pendingTypes.includes(doc.doc_type || 'other') ? '' : doc.doc_type" :disabled="changingMaterialType"
                       :aria-label="pendingTypes.includes(doc.doc_type || 'other') ? '手动选择分类' : '修正材料类型'"
                       :class="{ 'is-pending': pendingTypes.includes(doc.doc_type || 'other') }" @change="classifyMaterial(doc, $event)">
                       <option v-if="pendingTypes.includes(doc.doc_type || 'other')" value="" disabled>手动选择分类</option>
