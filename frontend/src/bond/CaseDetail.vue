@@ -28,6 +28,33 @@ const editing = ref<CaseField>();
 const fieldNotice = ref("");
 const materialTypeError = ref("");
 const changingMaterialType = ref(false);
+const editingName = ref("");
+const nameDraft = ref("");
+const nameError = ref("");
+const savingName = ref(false);
+const pendingTypes = ["other", "identity_uncertain", "image_unclassified"];
+
+function startRename(source: "document" | "sheet", id: number, name: string) {
+  editingName.value = source + ":" + id;
+  nameDraft.value = name;
+  nameError.value = "";
+}
+
+async function saveName(source: "document" | "sheet", id: number) {
+  if (savingName.value) return;
+  const number = props.caseNo;
+  savingName.value = true;
+  nameError.value = "";
+  try {
+    const result = await api.renameCaseFile(number, source, id, nameDraft.value);
+    if (props.caseNo === number) {
+      applyDetail(result);
+      editingName.value = "";
+    }
+  } catch (failure) {
+    if (props.caseNo === number) nameError.value = failure instanceof Error ? failure.message : "无法重命名文件";
+  } finally { savingName.value = false; }
+}
 const viewer = ref<InstanceType<typeof DocumentViewer>>();
 const unavailableThumbnails = ref(new Set<number>());
 const imageDocuments = computed(() => (data.value?.documents ?? []).filter(isDocumentImage));
@@ -43,10 +70,10 @@ function openSheetImage(position: number) {
   window.open(sheetImagePath(position), "_blank", "noopener");
 }
 
-function downloadSheetImage(position: number, kind: string) {
+function downloadSheetImage(position: number, name: string) {
   const link = document.createElement("a");
   link.href = sheetImagePath(position);
-  link.download = (sheetImageLabels[kind] || kind) + ".png";
+  link.download = name;
   link.click();
   link.remove();
 }
@@ -103,7 +130,7 @@ async function classifyMaterial(doc: CaseDocument, change: Event | string) {
     const updated = await api.setCaseMaterialType(number, doc.id, kind);
     if (props.caseNo === number) data.value = updated;
   } catch (failure) {
-    if (select) select.value = doc.doc_type || "other";
+    if (select) select.value = pendingTypes.includes(doc.doc_type || "other") ? "" : doc.doc_type || "other";
     if (props.caseNo === number) materialTypeError.value = failure instanceof Error ? failure.message : "无法修正类型";
   } finally { changingMaterialType.value = false; }
 }
@@ -199,6 +226,8 @@ function openCandidateSource(source: CaseFieldSource) {
 
 watch(() => props.caseNo, () => {
   unavailableThumbnails.value.clear();
+  editingName.value = "";
+  nameError.value = "";
   void load(true);
 }, { immediate: true });
 watch(() => session.state.epoch, () => active?.abort(), { flush: "sync" });
@@ -421,18 +450,39 @@ onBeforeUnmount(() => active?.abort());
             </div>
             <DocumentViewer :key="caseNo" ref="viewer" :documents="data.documents || []" />
             <p v-if="materialTypeError" role="alert">{{ materialTypeError }}</p>
+            <p v-if="nameError" role="alert">{{ nameError }}</p>
             <p v-if="!data.documents?.length && !sheetImages.length" class="subtle">暂无源文件</p>
               <ul v-else class="case-source-list">
                 <li v-for="image in sheetImages" :key="'sheet-' + image.position">
-                  <strong>{{ (sheetImageLabels[image.kind] || image.kind) + ".png" }}</strong>
+                  <div class="case-file-heading">
+                    <strong>{{ image.display_name || (sheetImageLabels[image.kind] || image.kind) + ".png" }}</strong>
+                    <el-button v-if="canEdit && localRecognition" link type="primary"
+                      :aria-label="'重命名 ' + (image.display_name || (sheetImageLabels[image.kind] || image.kind) + '.png')"
+                      @click="startRename('sheet', image.position, image.display_name || (sheetImageLabels[image.kind] || image.kind) + '.png')">重命名</el-button>
+                  </div>
+                  <form v-if="editingName === 'sheet:' + image.position" class="case-file-rename" @submit.prevent="saveName('sheet', image.position)">
+                    <input v-model="nameDraft" aria-label="新文件名" maxlength="255" :disabled="savingName" />
+                    <el-button native-type="submit" type="primary" size="small" :loading="savingName">保存</el-button>
+                    <el-button size="small" :disabled="savingName" @click="editingName = ''; nameError = ''">取消</el-button>
+                  </form>
                   <small class="subtle">公司地址表截图 · 主档案 · 随材料包同步导出</small>
                   <div class="case-document-actions">
                     <el-button link type="primary" @click="openSheetImage(image.position)">预览</el-button>
-                    <el-button link type="primary" @click="downloadSheetImage(image.position, image.kind)">下载</el-button>
+                    <el-button link type="primary" @click="downloadSheetImage(image.position, image.display_name || (sheetImageLabels[image.kind] || image.kind) + '.png')">下载</el-button>
                   </div>
                 </li>
                 <li v-for="doc in data.documents" :key="doc.id">
-                  <strong>{{ doc.filename }}</strong>
+                  <div class="case-file-heading">
+                    <strong>{{ doc.display_name || doc.filename }}</strong>
+                    <el-button v-if="canEdit && localRecognition" link type="primary"
+                      :aria-label="'重命名 ' + (doc.display_name || doc.filename)"
+                      @click="startRename('document', doc.id, doc.display_name || doc.filename)">重命名</el-button>
+                  </div>
+                  <form v-if="editingName === 'document:' + doc.id" class="case-file-rename" @submit.prevent="saveName('document', doc.id)">
+                    <input v-model="nameDraft" aria-label="新文件名" maxlength="255" :disabled="savingName" />
+                    <el-button native-type="submit" type="primary" size="small" :loading="savingName">保存</el-button>
+                    <el-button size="small" :disabled="savingName" @click="editingName = ''; nameError = ''">取消</el-button>
+                  </form>
                   <small class="subtle">
                     {{ data.meta?.doc_types?.[doc.doc_type || ""] || doc.doc_type || "未分类" }}
                     · {{ doc.role === "witness" ? "见证人" : doc.role === "primary" ? "主档案" : doc.role || "—" }}
@@ -453,8 +503,10 @@ onBeforeUnmount(() => active?.abort());
                   </small>
                   <el-tag v-if="doc.other_subject" size="small" type="warning" effect="plain">同档其他主体材料</el-tag>
                   <div class="case-document-actions">
-                    <select v-if="localRecognition" :value="doc.doc_type || 'other'" :disabled="changingMaterialType"
-                      aria-label="修正材料类型" @change="classifyMaterial(doc, $event)">
+                    <select v-if="localRecognition" :value="pendingTypes.includes(doc.doc_type || 'other') ? '' : doc.doc_type" :disabled="changingMaterialType"
+                      :aria-label="pendingTypes.includes(doc.doc_type || 'other') ? '手动选择分类' : '修正材料类型'"
+                      :class="{ 'is-pending': pendingTypes.includes(doc.doc_type || 'other') }" @change="classifyMaterial(doc, $event)">
+                      <option v-if="pendingTypes.includes(doc.doc_type || 'other')" value="" disabled>手动选择分类</option>
                       <option v-for="(label, kind) in data.meta?.doc_types" :key="kind" :value="kind">{{ label }}</option>
                     </select>
                     <el-button v-if="canEdit && localRecognition && doc.role === 'primary' && !doc.reviewed_type && !doc.person_link &&

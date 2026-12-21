@@ -46,7 +46,7 @@ from backend.app.storage.sorting_store import SortingStore
 from backend.app.storage.upload_batches import UploadBatchStore
 from backend.app.trusted_proxy import parse_networks, resolve_client_ip
 MAX_BODY = cases.MAX_TOTAL + 1024**2
-CASE_PATH = re.compile(r"/api/cases/(" + cases.CASE_NO + r")(?:/(jobs|documents|reprocess|restore|fields/[^/]+|documents/\d{1,18}/type|package(?:/zip|/manifest)?|sheet-images/\d{1,2}))?")
+CASE_PATH = re.compile(r"/api/cases/(" + cases.CASE_NO + r")(?:/(jobs|documents|reprocess|restore|fields/[^/]+|documents/\d{1,18}/(?:type|name)|sheet-images/\d{1,2}/name|package(?:/zip|/manifest)?|sheet-images/\d{1,2}))?")
 DOC_PATH = re.compile(r"/api/documents/(\d{1,18})/(file|text|page)")
 JOB_PATH = re.compile(r"/api/jobs/(\d{1,18})/(retry|cancel)")
 ADDRESS_PATH = re.compile(r"/api/address-reviews(?:/(" + cases.CASE_NO + r"))?")
@@ -748,6 +748,14 @@ class Handler(BaseHTTPRequestHandler):
                 adoption["merge_variants"] = payload["merge_variants"]
             self.audit_case(user, "case.field_edit", number, f"field:{key}", adoption or None)
             return self.json(result)
+        if self.command == "PATCH" and action and (action.endswith("/name") and
+                                                    action.startswith(("documents/", "sheet-images/"))):
+            require_permission(user, "case.edit")
+            section, position, _ = action.split("/")
+            source = "document" if section == "documents" else "sheet"
+            result = case_packages.set_name(store, number, source, int(position), self.read_json().get("name"), user)
+            self.audit_case(user, "case.file_rename", number, f"{source}:{position}")
+            return self.json(result)
         if self.command == "PATCH" and action and action.startswith("documents/"):
             require_permission(user, "case.edit")
             document_id = int(action.split("/")[1])
@@ -773,7 +781,7 @@ class Handler(BaseHTTPRequestHandler):
             except (ValueError, OSError, RuntimeError):
                 raise cases.ApiError(404, "无法预览该页原件") from None
             return self.bytes(image, "image/jpeg")
-        disposition = ("inline" if path.suffix in (".pdf", ".jpg", ".jpeg", ".jfif", ".jpe", ".png", ".gif", ".webp", ".bmp", ".tif", ".tiff") else "attachment") + "; filename*=UTF-8''" + quote(doc["filename"], safe="")
+        disposition = ("inline" if path.suffix in (".pdf", ".jpg", ".jpeg", ".jfif", ".jpe", ".png", ".gif", ".webp", ".bmp", ".tif", ".tiff") else "attachment") + "; filename*=UTF-8''" + quote(doc.get("display_name") or doc["filename"], safe="")
         evidence_image = doc.get("role", "").startswith("evidence") and doc.get("mime", "").startswith("image/")
         cache_control = "private, max-age=300, stale-while-revalidate=60" if evidence_image else "no-store"
         etag = '"' + doc["digest"] + '"' if evidence_image else None

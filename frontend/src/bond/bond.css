@@ -89,6 +89,10 @@ h1, h2, p { margin: 0; }
 .case-source-list { padding: 0; margin: 0; list-style: none; }
 .case-source-list li { display: grid; gap: 4px; padding: 10px 0; border-top: 1px solid var(--el-border-color-lighter); overflow-wrap: anywhere; }
 .case-source-list strong { font-size: 14px; }
+.case-file-heading, .case-file-rename { display: flex; align-items: center; flex-wrap: wrap; gap: 6px 10px; min-width: 0; }
+.case-file-heading strong { min-width: 0; }
+.case-file-rename input { min-width: 0; width: min(100%, 290px); padding: 5px 8px; border: 1px solid var(--el-border-color); border-radius: 4px; font: inherit; }
+.case-document-actions select.is-pending { color: #be185d; border-color: #ec4899; font-weight: 600; }
 .case-review-grid .case-image-gallery { grid-template-columns: repeat(auto-fit, minmax(100px, 1fr)); }
 @media (max-width: 1100px) {
   .case-review-grid { grid-template-columns: minmax(0, 1fr); }

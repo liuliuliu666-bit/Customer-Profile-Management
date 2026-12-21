@@ -3,7 +3,7 @@ from pathlib import Path
 from unittest import TestCase
 
 from backend.app.storage import case_batches
-from backend.app.storage.local_case_store import ApiError, Store
+from backend.app.storage.local_case_store import ApiError, SCHEMA_VERSION, Store
 from backend.tests.tempdir import temporary_directory
 
 
@@ -235,7 +235,7 @@ class CaseBatchTest(TestCase):
                    WHERE type='index' AND name='case_batches_owner_day_type'"""
             ).fetchone()["sql"]
             version = db.execute("PRAGMA user_version").fetchone()[0]
-        self.assertEqual(version, 6)
+        self.assertEqual(version, SCHEMA_VERSION)
         self.assertIn("deleted_at IS NULL", sql)
 
     def test_legacy_mixed_batch_stays_unclassified_while_new_types_are_separate(self):

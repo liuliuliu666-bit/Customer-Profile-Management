@@ -26,7 +26,7 @@ from backend.app.services import (
 
 # Increment only when a schema change requires a migration checkpoint. Store startup
 # applies every idempotent DDL migration before stamping this version.
-SCHEMA_VERSION = 6
+SCHEMA_VERSION = 7
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS accounts (
@@ -89,6 +89,10 @@ CREATE TABLE IF NOT EXISTS intake_entries (id INTEGER PRIMARY KEY, case_no TEXT 
     extension TEXT NOT NULL, digest TEXT, status TEXT NOT NULL, reason TEXT);
 CREATE INDEX IF NOT EXISTS intake_entries_case ON intake_entries(case_no,id);
 CREATE TABLE IF NOT EXISTS case_material_types (document_id INTEGER PRIMARY KEY REFERENCES documents, kind TEXT NOT NULL);
+-- Display names are separate from intake names and physical filenames used by OCR.
+CREATE TABLE IF NOT EXISTS case_file_names (case_no TEXT NOT NULL REFERENCES cases,
+  source TEXT NOT NULL, position INTEGER NOT NULL, display_name TEXT NOT NULL,
+  PRIMARY KEY(case_no, source, position));
 CREATE TABLE IF NOT EXISTS case_sheet_images (case_no TEXT NOT NULL REFERENCES cases,
   position INTEGER NOT NULL, kind TEXT NOT NULL, filename TEXT NOT NULL, sha256 TEXT NOT NULL,
   PRIMARY KEY(case_no, position));
@@ -455,7 +459,11 @@ class Store:
             if doc is None:
                 raise ApiError(404, "文件不存在")
             self.require_case(db, doc["case_no"], user)
-            return dict(doc)
+            result = dict(doc)
+            name = db.execute("SELECT display_name FROM case_file_names WHERE case_no=? AND source='document' AND position=?",
+                              (doc["case_no"], doc_id)).fetchone()
+            result["display_name"] = name["display_name"] if name else None
+            return result
 
     def create_number(self, db, number, kind, note, owner, sequence=0, batch_id=None):
         """在建档事务内分配档案编号，批量关联失败时一并回滚。
@@ -730,11 +738,14 @@ class Store:
     @staticmethod
     def detail_from(db, case):
         result, fields, validations = Store.reviewed_fields(case)
+        names = {(row["source"], row["position"]): row["display_name"] for row in db.execute(
+            "SELECT source,position,display_name FROM case_file_names WHERE case_no=?", (case["case_no"],))}
         documents = []
         for doc in db.execute("""SELECT d.id,d.filename,d.mime,d.size,d.role,t.kind AS reviewed_type
                                  FROM documents d LEFT JOIN case_material_types t ON t.document_id=d.id
                                  WHERE d.case_no=? ORDER BY d.id""", (case["case_no"],)):
             item = {**dict(doc), **result.get("documents", {}).get(str(doc["id"]), {})}
+            item["display_name"] = names.get(("document", doc["id"]))
             if doc["reviewed_type"]:
                 item["doc_type"] = doc["reviewed_type"]
             documents.append(item)
@@ -804,7 +815,7 @@ class Store:
                        materials=case_requirements.summarize(documents, active, address, validations))
         detail = {"case": summary, "fields": fields, "documents": documents, "validations": validations,
                   "summary": counts, "meta": {"doc_types": recognition.TYPES},
-                  "sheet_images": [dict(row) for row in db.execute(
+                  "sheet_images": [{**dict(row), "display_name": names.get(("sheet", row["position"]))} for row in db.execute(
                       """SELECT position,kind,filename,sha256 FROM case_sheet_images
                          WHERE case_no=? ORDER BY position""", (case["case_no"],))]}
         if "agent_review" in result:

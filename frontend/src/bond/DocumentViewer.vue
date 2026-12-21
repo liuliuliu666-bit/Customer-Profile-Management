@@ -92,7 +92,7 @@ async function show(doc: CaseDocument, action: Action, source?: CaseFieldSource)
     if (action === "download") {
       const file = await response.blob();
       if (!request.current()) return;
-      startDownload(file, inspectDocumentFile(response.headers, doc.filename).filename);
+      startDownload(file, doc.display_name || inspectDocumentFile(response.headers, doc.filename).filename);
       phase.value = "downloaded";
       return;
     }

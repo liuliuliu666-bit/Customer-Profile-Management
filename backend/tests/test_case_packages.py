@@ -13,6 +13,43 @@ from backend.app.storage.local_case_store import ApiError, Store
 
 
 class CasePackages(TestCase):
+    def test_display_names_keep_originals_and_respect_scope(self):
+        with TemporaryDirectory() as directory:
+            store = Store(Path(directory))
+            store.add_account("owner", "synthetic-owner")
+            store.add_account("other", "synthetic-other")
+            owner, _ = store.login("owner", "synthetic-owner")
+            other, _ = store.login("other", "synthetic-other")
+            created = store.store_upload(owner, [("original.txt", b"synthetic original")], kind="client")
+            number = created["case"]["case_no"]
+            doc_id = created["documents"][0]["id"]
+            with store.db(write=True) as db:
+                db.execute("INSERT INTO case_sheet_images(case_no,position,kind,filename,sha256) VALUES (?,?,?,?,?)",
+                           (number, 1, "smarty", "internal.png", "0" * 64))
+            renamed = case_packages.set_name(store, number, "document", doc_id, "可读文件.txt", owner)
+            self.assertEqual(renamed["documents"][0]["display_name"], "可读文件.txt")
+            self.assertEqual(renamed["documents"][0]["filename"], "original.txt")
+            self.assertEqual(store.require_document(doc_id, owner)["display_name"], "可读文件.txt")
+            plan, _ = case_packages.preview(store, number, owner)
+            self.assertEqual(plan["items"][0]["original_name"], "original.txt")
+            self.assertEqual(plan["items"][0]["export_name"], "可读文件.txt")
+            renamed = case_packages.set_name(store, number, "sheet", 1, "人工截图.png", owner)
+            self.assertEqual(renamed["sheet_images"][0]["display_name"], "人工截图.png")
+            self.assertEqual(renamed["sheet_images"][0]["filename"], "internal.png")
+            with store.db() as db:
+                entry = db.execute("SELECT original_name FROM intake_entries WHERE document_id=?", (doc_id,)).fetchone()
+                self.assertEqual(entry["original_name"], "original.txt")
+            for bad in ("../bad.txt", "wrong.pdf", "", "a\\b.txt"):
+                with self.assertRaises(ApiError) as invalid:
+                    case_packages.set_name(store, number, "document", doc_id, bad, owner)
+                self.assertEqual(invalid.exception.status, 422)
+            with self.assertRaises(ApiError) as missing:
+                case_packages.set_name(store, number, "sheet", 2, "missing.png", owner)
+            self.assertEqual(missing.exception.status, 404)
+            with self.assertRaises(ApiError) as forbidden:
+                case_packages.set_name(store, number, "document", doc_id, "foreign.txt", other)
+            self.assertEqual(forbidden.exception.status, 404)
+
     def test_named_copy_material_and_linked_photo_can_survive_read_limits(self):
         self.assertIsNone(case_packages.block_reason(
             {}, "SAMPLE LLC",

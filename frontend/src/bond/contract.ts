@@ -168,6 +168,7 @@ export interface CaseSummary {
 export interface CaseDocument {
   id: number;
   filename: string;
+  display_name?: string | null;
   doc_type?: string;
   reviewed_type?: string | null;
   person_link?: boolean;
@@ -278,7 +279,7 @@ export interface CaseDetail {
   summary?: { errors?: number; warnings?: number; infos?: number; passed?: number; field_count?: number;
     required_present?: number; required_total?: number };
   meta?: { doc_types?: Record<string, string> };
-  sheet_images?: { position: number; kind: string; filename: string; sha256: string }[];
+  sheet_images?: { position: number; kind: string; filename: string; display_name?: string | null; sha256: string }[];
   agent_review?: {
     calls: number;
     success: number;
@@ -1267,6 +1268,10 @@ export function createBondApi(fetcher: typeof fetch = fetch, onUnauthorized = ()
       request<BatchDeleteResult>("/api/cases/delete-batch", post(signal, { case_nos: caseNos, confirm: true })),
     restoreCase: (caseNo: string, signal?: AbortSignal) =>
       request<CaseDetail>("/api" + caseDetailPath(caseNo) + "/restore", post(signal)),
+    renameCaseFile: (caseNo: string, source: "document" | "sheet", id: number, name: string) =>
+      request<CaseDetail>("/api" + caseDetailPath(caseNo) +
+        (source === "document" ? "/documents/" : "/sheet-images/") + id + "/name",
+        { method: "PATCH", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ name }) }),
     setCaseMaterialType: (caseNo: string, id: number, kind: string) =>
       request<CaseDetail>("/api" + caseDetailPath(caseNo) + "/documents/" + id + "/type",
         { method: "PATCH", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ kind }) }),

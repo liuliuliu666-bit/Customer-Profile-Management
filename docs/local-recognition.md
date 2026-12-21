@@ -22,6 +22,7 @@
 - SSN 归属在唯一主档证件前提下要求出生日期精确一致，姓名支持 OCR 容错后的词集合或 0.90 以上相似度；结果写入 `person_link_basis` 和 `person_link_confidence`。多证件、出生日期不一致或姓名不足相似时仍保留归属待确认。
 - 人像在唯一证件和完整人员信息成立后自动建立人员归属，并记录 `unique_case_identity` 依据；多证件不自动归。地址比较优先使用 EIN 主地址，忽略不同通讯地址；登记地址按章程、登记回执、信息声明的同一主体候选汇总，冲突或多候选仍判 `review`。
 - 公司地址表截图在识别结束后按截图正文复核：表格列名写“街景”但正文为 `Found 0 companies`、`Search Google` 等查询结果时改归查重并留下 `sheet_image_content_reclassified` 提示；截图只作辅助材料，不替代正文地址判定。
+- 档案详情源文件支持逐件重命名：`PATCH /api/cases/{case_no}/documents/{id}/name` 和 `PATCH /api/cases/{case_no}/sheet-images/{position}/name` 只保存展示与单件下载名称，保留原扩展名、原件路径、OCR 来源及接收原名。待分类材料在原有类型选择框直接显示“手动选择分类”，沿用 `PATCH /api/cases/{case_no}/documents/{id}/type`；未分类材料包回退名使用人工展示名，清单仍保留接收原名。
 - 材料核对新增 `materials.auto_archive`，状态为 `processing`、`blocked`、`review` 或 `ready`；只有必交材料齐全、无未分类/归属待核、地址已核、无错误校验和高风险复核提醒时才为 `ready`。详情与列表显示“可自动归档/自动归档前需复核/自动归档阻断”。
 
 

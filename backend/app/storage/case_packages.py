@@ -69,6 +69,35 @@ def set_type(store, number, document, kind, user):
     return store.detail(number, user)
 
 
+def set_name(store, number, source, position, name, user):
+    """Save an editable download label without changing original bytes, OCR inputs or intake history.
+
+    The extension stays fixed so the displayed and downloaded file keeps its actual format.
+    """
+    if source not in ("document", "sheet") or not isinstance(name, str):
+        raise ApiError(422, "请输入有效的文件名")
+    name = name.strip()
+    if (not name or len(name) > 255 or name in (".", "..") or
+            any(ch in name for ch in '/\\:*?"<>|') or any(ord(ch) < 32 for ch in name)):
+        raise ApiError(422, "文件名不能为空，且不能包含路径或特殊字符")
+    with store.db(write=True) as db:
+        store.require_case(db, number, user)
+        if source == "document":
+            row = db.execute("SELECT filename FROM documents WHERE case_no=? AND id=?", (number, position)).fetchone()
+        else:
+            row = db.execute("SELECT filename FROM case_sheet_images WHERE case_no=? AND position=?",
+                             (number, position)).fetchone()
+        if row is None:
+            raise ApiError(404, "文件不存在")
+        extension = PurePosixPath(row["filename"]).suffix
+        if PurePosixPath(name).suffix.casefold() != extension.casefold():
+            raise ApiError(422, "请保留原文件扩展名" + extension)
+        db.execute("""INSERT INTO case_file_names(case_no,source,position,display_name) VALUES (?,?,?,?)
+                      ON CONFLICT(case_no,source,position) DO UPDATE SET display_name=excluded.display_name""",
+                   (number, source, position, name))
+    return store.detail(number, user)
+
+
 def block_reason(company, company_name, info, kind, holder_ready):
     """返回 (原因代码, 说明)；None 表示可按标准名导出。
 
@@ -192,7 +221,7 @@ def preview(store, number, user):
             # 类型本身无法确认：按原文件名一并导出，并登记待复核提示。
             code, message = reason
             exceptions.append({**data, "document_id": doc_id, "reason": code, "message": message})
-            name = fallback_name(entry["original_name"], seen)
+            name = fallback_name(info.get("display_name") or entry["original_name"], seen)
             planned.append({**data, "document_id": doc_id, "export_name": name, "kind": kind,
                             "sha256": entry["digest"], "review": "pending"})
             continue

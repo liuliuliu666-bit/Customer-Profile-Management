@@ -29,6 +29,22 @@ test("same-origin Cookie options and exact auth endpoints", async () => {
   assert.deepEqual(JSON.parse(paths[1][1].body), { username: "example_staff", password: "Synthetic-password" });
 });
 
+test("source file rename and pending classification use scoped case endpoints", async () => {
+  const calls = [];
+  const api = createBondApi(async (path, options) => {
+    calls.push([path, options.method, JSON.parse(options.body)]);
+    return json({ case: { case_no: "K+1" }, documents: [] });
+  });
+  await api.renameCaseFile("K+1", "document", 9, "人工文件.pdf");
+  await api.renameCaseFile("K+1", "sheet", 2, "街景.png");
+  await api.setCaseMaterialType("K+1", 9, "statement");
+  assert.deepEqual(calls, [
+    ["/api/cases/K%2B1/documents/9/name", "PATCH", { name: "人工文件.pdf" }],
+    ["/api/cases/K%2B1/sheet-images/2/name", "PATCH", { name: "街景.png" }],
+    ["/api/cases/K%2B1/documents/9/type", "PATCH", { kind: "statement" }]
+  ]);
+});
+
 test("stale CSRF response refreshes the token and retries a write once", async () => {
   let calls = 0;
   const tokens = [];
