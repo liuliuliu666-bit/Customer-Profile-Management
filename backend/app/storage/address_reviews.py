@@ -429,4 +429,4 @@ def test_connection(store, user, *, transport=None):
     if cfg is None:
         return {"status": "not_configured", "reason": "未配置 Auth ID / Token"}
     result = smarty.check("100 Market Street, San Francisco, CA 94105", config=cfg, transport=transport)
-    return {**smarty.redacted_receipt(result), "elapsed_ms": result.get("elapsed_ms")}
+    return {**smarty.redacted_receipt(result), "reason": result.get("reason"), "elapsed_ms": result.get("elapsed_ms")}

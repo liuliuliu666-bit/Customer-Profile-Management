@@ -169,6 +169,7 @@ class Handler(BaseHTTPRequestHandler):
         self.body_remaining = int(length) if length.isascii() and length.isdecimal() and len(length) <= 12 else 0
         try:
             self.route()
+            self.discard_unconsumed_body()
         except cases.ApiError as exc:
             # 错误路径可能未读完请求体：关闭连接避免持久连接错位。
             self.close_connection = True
@@ -182,6 +183,33 @@ class Handler(BaseHTTPRequestHandler):
         except Exception:
             self.close_connection = True
             self.json({"detail": "本地服务处理失败，请重新查询档案或任务"}, 500)
+
+    def discard_unconsumed_body(self):
+        """Drain small unread request bodies so HTTP/1.1 keep-alive stays aligned."""
+        remaining = self.body_remaining
+        if not remaining:
+            return
+        if remaining > 64 * 1024:
+            self.close_connection = True
+            return
+        deadline = monotonic() + 2
+        try:
+            while remaining and (left := deadline - monotonic()) > 0:
+                self.connection.settimeout(left)
+                block = self.rfile.read1(min(remaining, 64 * 1024))
+                if not block:
+                    break
+                remaining -= len(block)
+        except OSError:
+            remaining = -1
+        finally:
+            try:
+                self.connection.settimeout(35)
+            except OSError:
+                pass
+        self.body_remaining = max(0, remaining)
+        if remaining:
+            self.close_connection = True
 
     def finish_rejected_upload(self):
         """先送完整错误响应和 FIN，再有界排空已有请求体，避免 Windows TCP reset 吞掉状态。"""

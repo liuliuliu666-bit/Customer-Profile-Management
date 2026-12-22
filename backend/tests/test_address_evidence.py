@@ -1031,6 +1031,56 @@ class EvidenceStoreTest(TestCase):
                     server.shutdown()
                     thread.join()
 
+    def test_smarty_test_body_is_drained_before_settings_save_keep_alive(self):
+        with temporary_directory() as directory:
+            store, owner, _ = self.make(directory)
+            store.add_account("admin", "evidence-owner", "admin")
+            with ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server:
+                server.store = store
+                server.cookie_name = "test"
+                server.csrf_cookie_name = "csrf"
+                server.frontend_origin = "http://127.0.0.1:5184"
+                server.launch_id = "test"
+                server.image_decoder = {}
+                server.sorting = type("Sorting", (), {"capabilities": lambda _self: {}})()
+                thread = Thread(target=server.serve_forever, daemon=True)
+                thread.start()
+                try:
+                    connection = HTTPConnection(*server.server_address, timeout=5)
+                    connection.request("GET", "/api/auth/csrf", headers={"Origin": server.frontend_origin})
+                    csrf_response = connection.getresponse()
+                    csrf = json.loads(csrf_response.read())["csrf_token"]
+                    csrf_cookie = csrf_response.getheader("Set-Cookie").split(";", 1)[0]
+                    connection.request(
+                        "POST", "/api/auth/login",
+                        body=json.dumps({"username": "admin", "password": "evidence-owner"}),
+                        headers={"Origin": server.frontend_origin, "Content-Type": "application/json",
+                                 "X-CSRF-Token": csrf, "Cookie": csrf_cookie})
+                    login = connection.getresponse()
+                    self.assertEqual(login.status, 200)
+                    login.read()
+                    auth_cookie = login.getheader("Set-Cookie").split(";", 1)[0]
+                    headers = {"Origin": server.frontend_origin, "Content-Type": "application/json",
+                               "X-CSRF-Token": csrf, "Cookie": auth_cookie + "; " + csrf_cookie}
+                    with patch("backend.app.storage.address_reviews.test_connection",
+                               return_value={"status": "invalid", "http_status": 200}):
+                        connection.request("POST", "/api/smarty/test", body="{}", headers=headers)
+                        tested = connection.getresponse()
+                        self.assertEqual(tested.status, 200)
+                        tested.read()
+                        connection.request(
+                            "PUT", "/api/smarty/settings",
+                            body=json.dumps({"endpoint": "https://us-street.api.smarty.com/street-address",
+                                             "daily_budget": 200, "concurrency": 2, "interval": 0.5}),
+                            headers=headers)
+                        saved = connection.getresponse()
+                        self.assertEqual(saved.status, 200)
+                        saved.read()
+                    connection.close()
+                finally:
+                    server.shutdown()
+                    thread.join()
+
     def test_resume_repairs_succeeded_batch_with_running_item(self):
         with temporary_directory() as directory:
             store, owner, number = self.make(directory)

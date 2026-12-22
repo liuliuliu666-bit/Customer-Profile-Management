@@ -71,8 +71,14 @@ async function test() {
   error.value = "";
   try {
     const result = await api.testSmarty();
-    if (result.status === "valid_commercial") {
-      testResult.value = `连接成功 · HTTP ${result.http_status || "—"} · ${result.elapsed_ms || 0} ms · DPV ${result.checks?.find(item => item.label === "DPV")?.value || "—"}`;
+    const reachable = typeof result.http_status === "number" && result.http_status >= 200 && result.http_status < 300
+      && !["invalid_json", "not_configured", "auth_failed", "quota", "rate_limited", "timeout", "http_error",
+        "invalid_config"].includes(result.status);
+    if (reachable) {
+      const detail = result.reason || result.status;
+      testResult.value = result.status === "valid_commercial"
+        ? `连接成功 · HTTP ${result.http_status} · ${result.elapsed_ms || 0} ms · DPV ${result.checks?.find(item => item.label === "DPV")?.value || "—"}`
+        : `接口连通 · HTTP ${result.http_status} · ${result.elapsed_ms || 0} ms · 测试地址判定：${detail}`;
     } else {
       testResult.value = `未通过：${result.reason || result.status}`;
     }
