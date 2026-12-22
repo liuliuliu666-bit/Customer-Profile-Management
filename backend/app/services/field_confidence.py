@@ -41,6 +41,7 @@ REASONS = {
     "margin": "第一、第二候选分差不足",
     "hard": "候选硬失败",
     "document_subject_conflict": "同一文件内部存在多个主体候选",
+    "company_identity_conflict": "主体文件与法人信息不一致",
     "cross_document_subject_conflict": "不同文件给出的规范化公司名不一致",
     "registry_conflict": "登记号或登记州形成互斥锚点",
     "ein_conflict": "不同税号信形成互斥主体锚点",

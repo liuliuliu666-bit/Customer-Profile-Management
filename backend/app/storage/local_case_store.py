@@ -822,10 +822,71 @@ class Store:
             detail["agent_review"] = result["agent_review"]
         return detail
 
+    @staticmethod
+    def _annotate_duplicate_company_identity(details):
+        """Hold same-name archives when their independent legal-person evidence differs.
+
+        Company names still come only from recognition results built from
+        articles, registrations and EIN notices. This guard only affects the
+        company-name field; it does not merge or rewrite other fields.
+        """
+        groups = {}
+        for detail in details:
+            company = next((field for field in detail.get("fields", [])
+                            if field["key"] == "company.name"), None)
+            if not company or not company.get("value") or company.get("status") == "verified":
+                continue
+            officer = next((field.get("value") for field in detail.get("fields", [])
+                            if field["key"] == "officer.name" and field.get("value")), "")
+            officer = officer or detail.get("case", {}).get("sheet_officer", "")
+            person_key = recognition._person_key(officer)
+            if person_key:
+                company_key = recognition.company_name.key(company["value"])
+                groups.setdefault(company_key, []).append((detail, person_key, officer))
+
+        for entries in groups.values():
+            persons = {person_key for _, person_key, _ in entries}
+            if len(persons) <= 1:
+                continue
+            person_names = "、".join(sorted({name for _, _, name in entries}))
+            for detail, _, _ in entries:
+                company = next(field for field in detail["fields"] if field["key"] == "company.name")
+                message = ("同名公司档案的法人信息不一致（" + person_names + "），"
+                           "请先核对法人后再确认公司名")
+                company.update(value="", status="conflict", reason=message,
+                               conflict_scope="archive")
+                company.setdefault("conflict_reasons", []).append({
+                    "code": "duplicate_company_identity_conflict", "scope": "archive",
+                    "message": message, "document_id": None,
+                })
+                detail.setdefault("validations", []).append({
+                    "code": "duplicate_company_identity_conflict",
+                    "message": message, "status": "error", "field_key": "company.name",
+                })
+                summary = detail.setdefault("summary", {})
+                summary["errors"] = summary.get("errors", 0) + 1
+                summary["field_count"] = max(0, summary.get("field_count", 0) - 1)
+                if company.get("required"):
+                    summary["required_present"] = max(0, summary.get("required_present", 0) - 1)
+                detail["case"]["company_name"] = ""
+                detail["case"]["status"] = "needs_review"
+                detail["case"]["quality"] = "review"
+
     def detail(self, number, user):
         with self.db() as db:
-            return self.detail_from(db, self.require_case(db, number, user))
-
+            target = self.require_case(db, number, user)
+            scope, params = case_scope(user, "c", "owner")
+            rows = db.execute(f"""SELECT c.*,owner.username,owner.display_name AS owner_display_name,
+                                         cb.name AS batch_name
+                                  FROM cases c JOIN accounts owner ON owner.id=c.owner_id
+                                  LEFT JOIN case_batches cb ON cb.id=c.batch_id
+                                  WHERE {scope} AND c.deleted_at IS NULL
+                                  ORDER BY c.case_no ASC""", params)
+            details = [self.detail_from(db, row) for row in rows]
+            if not any(detail["case"]["case_no"] == number for detail in details):
+                details.append(self.detail_from(db, target))
+        self._annotate_duplicate_company_identity(details)
+        return next(detail for detail in details if detail["case"]["case_no"] == number)
     def progress_sheet_docs(self, numbers, user):
         """进度表导出专用：按编号批量取档案详情与各文档 OCR 行（bbox 反查用）。
 
@@ -837,6 +898,7 @@ class Store:
             for number in numbers:
                 case = self.require_case(db, number, user)
                 details.append(self.detail_from(db, case))
+            self._annotate_duplicate_company_identity(details)
             if not details:
                 return details, doc_rows
             placeholders = ",".join("?" * len(numbers))
@@ -868,6 +930,7 @@ class Store:
                                   LEFT JOIN case_batches cb ON cb.id=c.batch_id
                                   WHERE {scope} AND {visibility} ORDER BY c.case_no ASC""", params)
             all_cases = [self.detail_from(db, row) for row in rows]
+        self._annotate_duplicate_company_identity(all_cases)
         batch_filter = (query.get("batch_id") or "").strip()
         if batch_filter == "ungrouped":
             scoped_cases = [item for item in all_cases if item["case"]["batch_id"] is None]
@@ -1119,6 +1182,7 @@ class Store:
         ocr = ocr if ocr is not None else self.ocr
         with self.db() as db:
             docs = [dict(row) for row in db.execute("SELECT * FROM documents WHERE case_no=? ORDER BY id", (number,))]
+            case = db.execute("SELECT sheet_officer FROM cases WHERE case_no=?", (number,)).fetchone()
         texts, read_errors = {}, {}
         for index, doc in enumerate(docs, 1):
             percent = 2 + 75 * (index - 1) // max(1, len(docs))
@@ -1172,7 +1236,10 @@ class Store:
             return
         self.progress(job, "extract", 85, "正在提取字段、定位原件并检查证据")
         started = time.perf_counter()
-        fields, checks, documents = recognition.extract_case(docs, texts, read_errors=read_errors, originals=self.originals, ocr=ocr)
+        fields, checks, documents = recognition.extract_case(
+            docs, texts, read_errors=read_errors, originals=self.originals, ocr=ocr,
+            sheet_officer=case["sheet_officer"] if case and "sheet_officer" in case.keys() else "",
+        )
         sheet_changes = self.review_sheet_images(number, ocr)
         labels = {"smarty": "地址查验", "street_view": "地址街景", "duplicate_check": "查重"}
         for position, (before, after, _) in sorted(sheet_changes.items()):

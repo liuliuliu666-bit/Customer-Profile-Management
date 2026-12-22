@@ -175,7 +175,39 @@ def face_model_directory(originals):
     return None
 
 
-def extract_case(materials, texts, today=None, *, read_errors=None, originals=None, ocr=None, cache_backfill=False):
+def _person_key(value):
+    """Return a stable name key for comparing person evidence without changing display text."""
+    return tuple(sorted(re.findall(r"[A-Z0-9]+", intake_rules.body(value))))
+
+
+def _company_identity_conflict(core, blocked, sheet_officer=""):
+    """Require available legal-person evidence to agree before accepting a company name.
+
+    ``responsible_party`` is the only company-side person role used here. An
+    organizer or registered agent may legitimately differ from the current
+    legal person, so they remain ordinary fields and are not used as a hard
+    identity gate. The address-sheet person is an independent intake hint;
+    when it exists, it is checked against the same identity evidence.
+    """
+    responsible = {
+        _person_key(item[1]) for item in (*core.get("responsible_party", ()),
+                                          *blocked.get("responsible_party", ()))
+        if item[1] and _person_key(item[1])
+    }
+    holder = {
+        _person_key(item[1]) for item in (*core.get("holder", ()), *blocked.get("holder", ()))
+        if item[1] and _person_key(item[1])
+    }
+    sheet = _person_key(sheet_officer) if sheet_officer else ()
+    known = [value for value in (responsible, holder, {sheet} if sheet else set()) if value]
+    if len(known) < 2:
+        return False
+    # Every available source must share at least one normalized person name.
+    return not set.intersection(*known)
+
+
+def extract_case(materials, texts, today=None, *, read_errors=None, originals=None, ocr=None,
+                 cache_backfill=False, sheet_officer=""):
     """仅使用可定位的正文聚合已支持字段。ocr 供名区粘连时的有界局部重读。
 
 cache_backfill 仅用于离线历史重算：旧类型只提示核对范围，人工类型参与字段归属，
@@ -624,6 +656,12 @@ cache_backfill 仅用于离线历史重算：旧类型只提示核对范围，�
     core, blocked, role_notes, absent = case_core_fields.extract(
         materials, rows_by_id, core_classification,
         [logical] if logical else identities if not conflict else [], today, owner_ids=owner_ids)
+    identity_company_conflict = _company_identity_conflict(core, blocked, sheet_officer)
+    if identity_company_conflict:
+        checks.append(issue(
+            "company_identity_conflict",
+            "公司名候选来自章程/EIN等主体文件，但法人信息不一致，请先核对法人后再确认公司名",
+            "company.name", "error"))
     core_keys = {key for key, values in core.items() if values}
     for doc, value, refs, *_ in core.get("holder", []):
         if core_keys == {"holder"} and back_text_fallback:
@@ -806,7 +844,9 @@ cache_backfill 仅用于离线历史重算：旧类型只提示核对范围，�
             meta = item[4] if len(item) > 4 and isinstance(item[4], dict) else {}
             if short == "company":
                 hard = None
-                if archive_conflict_reasons:
+                if identity_company_conflict:
+                    hard = "company_identity_conflict"
+                elif archive_conflict_reasons:
                     hard = archive_conflict_reasons[0]
                 elif meta.get("document_subject_conflict"):
                     hard = "document_subject_conflict"
@@ -838,6 +878,13 @@ cache_backfill 仅用于离线历史重算：旧类型只提示核对范围，�
             materials, companies, subject_analyses, company_names, primary,
             archive_conflict_reasons, registry_keys, registry_states, eins_by_primary, group,
         ) if short == "company" else []
+        if short == "company" and identity_company_conflict:
+            conflict_details.append({
+                "code": "company_identity_conflict",
+                "scope": "archive",
+                "message": "章程/EIN等主体文件与法人证件或地址表法人信息不一致，先核对法人后再确认公司名",
+                "document_id": None,
+            })
         if conflict_details:
             result["conflict_reasons"] = conflict_details
             result["conflict_scope"] = "archive" if any(
@@ -857,6 +904,8 @@ cache_backfill 仅用于离线历史重算：旧类型只提示核对范围，�
                 result["status"] = "conflict"
                 if short == "company":
                     result["reason"] = (
+                        field_confidence.REASONS["company_identity_conflict"]
+                        if identity_company_conflict else
                         field_confidence.REASONS.get(archive_conflict_reasons[0])
                         if archive_conflict_reasons else
                         field_confidence.REASONS["document_subject_conflict"]

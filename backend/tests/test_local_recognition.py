@@ -197,6 +197,48 @@ class CompanySubjectTest(TestCase):
         self.assertEqual(fields["company.organizer"]["sources"][0]["line"], 9)
         self.assertEqual(fields["company.responsible_party"]["sources"][0]["page"], 1)
 
+    def test_duplicate_company_name_requires_same_archive_legal_person(self):
+        """同名档案只有在法人信息一致时才保留自动确认的公司名。"""
+        details = [
+            {"case": {"case_no": "20261222001", "sheet_officer": "SARAH MICHELLE RIVERA"},
+             "fields": [{"key": "company.name", "value": "AMAMELO LLC", "status": "extracted"},
+                        {"key": "officer.name", "value": "SARAH MICHELLE RIVERA"}],
+             "validations": [], "summary": {"errors": 0}},
+            {"case": {"case_no": "20261222002", "sheet_officer": "SHAUNTAVIA DILLARD"},
+             "fields": [{"key": "company.name", "value": "AMAMELO LLC", "status": "extracted"},
+                        {"key": "officer.name", "value": "SHAUNTAVIA DILLARD"}],
+             "validations": [], "summary": {"errors": 0}},
+        ]
+        cases.Store._annotate_duplicate_company_identity(details)
+        for detail in details:
+            with self.subTest(case_no=detail["case"]["case_no"]):
+                company = detail["fields"][0]
+                self.assertEqual((company["value"], company["status"], company["conflict_scope"]),
+                                 ("", "conflict", "archive"))
+                self.assertTrue(any(item["code"] == "duplicate_company_identity_conflict"
+                                    for item in detail["validations"]))
+    def test_company_name_waits_for_legal_person_consistency(self):
+        """章程/EIN给出的公司名不能越过法人证件与税务责任人的冲突。"""
+        tax = ["INTERNAL REVENUE SERVICE", "EIN: 99-0012345", "EXAMPLE TERRACE SERVICES LLC",
+               "AVERY SAMPLE SOLE MBR", "100 SAMPLE AVENUE"]
+        registry = ["CALIFORNIA SECRETARY OF STATE", "ARTICLES OF ORGANIZATION",
+                    "ENTITY NAME: EXAMPLE TERRACE SERVICES LLC"]
+        license_rows = ["CALIFORNIA DRIVER LICENSE", "FN BLAKE", "LN DIFFERENT",
+                        "DL NO: T8765432", "DOB: 03/14/1989", "ISSUED: 01/04/2024", "EXP: 01/04/2030"]
+        docs = [{"id": 1, "role": "primary", "filename": "tax.pdf"},
+                {"id": 2, "role": "primary", "filename": "registry.txt"},
+                {"id": 3, "role": "primary", "filename": "license.txt"}]
+        texts = {
+            1: {"rows": [[value, 1, index] for index, value in enumerate(tax, 1)], "pages": ["text"]},
+            2: {"rows": [[value, 1, index] for index, value in enumerate(registry, 1)], "pages": ["text"]},
+            3: {"rows": [[value, 1, index] for index, value in enumerate(license_rows, 1)], "pages": ["text"]},
+        }
+        fields, checks, _ = recognition.extract_case(docs, texts, today=date(2026, 12, 4))
+        found = {field["key"]: field for field in fields}
+        self.assertEqual(found["company.name"]["value"], "")
+        self.assertEqual(found["company.name"]["status"], "conflict")
+        self.assertTrue(any(item["code"] == "company_identity_conflict" for item in checks))
+        self.assertEqual(found["company.name"]["conflict_scope"], "archive")
     def test_role_confusion_with_subject_name_waits_for_review(self):
         """收件人或代理栏与公司主体同名时转人工复核，并给出具体原因。"""
         tax = ["INTERNAL REVENUE SERVICE", "Date of this notice: October 17, 2023", "EIN: 99-0012345",

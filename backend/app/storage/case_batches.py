@@ -193,7 +193,9 @@ def list_for_user(store, user, day=""):
                                FROM cases c JOIN accounts owner ON owner.id=c.owner_id
                                LEFT JOIN case_batches cb ON cb.id=c.batch_id
                                WHERE {case_scope_sql} AND c.deleted_at IS NULL""", case_params).fetchall()
-        visible_cases = [store.detail_from(db, row)["case"] for row in cases]
+        visible_details = [store.detail_from(db, row) for row in cases]
+        store._annotate_duplicate_company_identity(visible_details)
+        visible_cases = [detail["case"] for detail in visible_details]
         archive_names = {row["archive_day"]: row["name"] for row in
                          db.execute("SELECT archive_day,name FROM case_archive_days").fetchall()}
     grouped = {}
