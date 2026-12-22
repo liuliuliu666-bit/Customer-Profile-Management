@@ -31,6 +31,7 @@ const page = ref(1);
 const pageSize = 20;
 const selected = ref<AddressReviewDetail | null>(null);
 const loading = ref(false);
+const cleaning = ref(false);
 const detailLoading = ref(false);
 const error = ref("");
 const saving = ref(false);
@@ -758,6 +759,34 @@ function reset() {
   filters.company = ""; filters.state = ""; filters.status = "unverified,review,different,invalid,not_configured,queued,running";
   search();
 }
+async function cleanupInaccessible() {
+  if (cleaning.value) return;
+  cleaning.value = true;
+  const selectedCase = selected.value?.item.case_no;
+  const staleSelected = Boolean(selectedCase && rowPreflight[selectedCase]?.code === "permission_denied");
+  const before = total.value;
+  try {
+    await load();
+    if (error.value) {
+      ElMessage.error(error.value);
+      return;
+    }
+    const current = new Set(items.value.map(item => item.case_no));
+    for (const caseNo of Object.keys(rowPreflight)) {
+      if (!current.has(caseNo)) delete rowPreflight[caseNo];
+    }
+    if (staleSelected && selectedCase && !current.has(selectedCase)) {
+      selected.value = null;
+      evidence.value = null;
+      evidenceError.value = "";
+    }
+    const removed = Math.max(0, before - total.value);
+    ElMessage.success(removed ? `已清理 ${removed} 条不可访问档案` : "已清理，当前没有不可访问档案");
+  } finally {
+    cleaning.value = false;
+  }
+}
+
 function openCase() { if (selected.value) router.push(caseDetailPath(selected.value.item.case_no)); }
 
 load();
@@ -917,7 +946,7 @@ onBeforeUnmount(() => {
         <el-option label="排队/核验中" value="queued,running" /><el-option label="未配置" value="not_configured" />
         <el-option label="文件间不同" value="different" />
       </el-select>
-      <el-button type="primary" native-type="submit">查询</el-button><el-button @click="reset">重置</el-button>
+      <el-button type="primary" native-type="submit">查询</el-button><el-button @click="reset">重置</el-button><el-button :loading="cleaning" :disabled="loading" @click="cleanupInaccessible">清理不可访问</el-button>
     </form>
     <p v-if="error" class="address-error" role="alert">{{ error }}</p>
     <div class="address-workspace">

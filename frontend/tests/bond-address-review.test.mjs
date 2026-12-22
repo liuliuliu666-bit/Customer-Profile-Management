@@ -69,6 +69,11 @@ test("address review exposes live worker, active batch, row preflight and scoped
   assert.match(addressSource, /station-chip/);
 });
 
+test("address review can clean inaccessible rows from the list", () => {
+  assert.match(addressSource, /清理不可访问/);
+  assert.match(addressSource, /cleanupInaccessible/);
+});
+
 test("address API sends scoped filters and encoded case paths", async () => {
   const calls = [];
   const api = createBondApi(async (path, options) => {

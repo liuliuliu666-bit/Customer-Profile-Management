@@ -121,6 +121,23 @@ class AddressReviewTest(TestCase):
             self.assertEqual(item["manual_status"], "same")
             self.assertTrue(item["auto_changed"])
 
+    def test_deleted_case_is_excluded_from_address_review_list(self):
+        with temporary_directory() as directory:
+            store, owner, _other, admin = self.store(directory)
+            number = self.make(store, owner)
+            deleted = store.delete_batch(owner, [number])
+            self.assertEqual(deleted["deleted"], [number])
+            for user in (owner, admin):
+                listed = address_reviews.list_reviews(store, user, {"status": "all"})
+                self.assertEqual(listed["items"], [])
+                self.assertEqual(listed["total"], 0)
+                self.assertEqual(listed["counts"].get("unverified", 0), 0)
+            with store.db() as db:
+                archived = db.execute(
+                    "SELECT case_no,deleted_at FROM cases WHERE original_no=?", (number,)).fetchone()
+            self.assertIsNotNone(archived)
+            self.assertIsNotNone(archived["deleted_at"])
+
     def test_other_user_404_and_filters_are_scoped(self):
         with temporary_directory() as directory:
             store, owner, other, admin = self.store(directory)

@@ -146,7 +146,8 @@ def list_reviews(store, user, query, *, all_results=False):
     scope, params = case_scope(user, "c", "a")
     with store.db() as db:
         rows = db.execute(f"""SELECT c.*,a.username FROM cases c JOIN accounts a ON a.id=c.owner_id
-                              WHERE {scope} ORDER BY c.created_at DESC,c.case_no""", params).fetchall()
+                              WHERE ({scope}) AND c.deleted_at IS NULL
+                              ORDER BY c.created_at DESC,c.case_no""", params).fetchall()
         _, config_state = _config_state(db)
         items = [_item(store, db, row, config_state) for row in rows]
     statuses = set(query.get("status", "").split(",")) if query.get("status") else set(DEFAULT_STATES)
