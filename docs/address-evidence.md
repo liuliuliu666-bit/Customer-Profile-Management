@@ -251,6 +251,15 @@ Worker 再检查同一个窗口，确认挑战已消失才释放原任务。已�
 远程部署通过授权的服务器桌面接管，调试端口仍只在回环监听。
 证据需要人工复核时通过档案证据区查看截图与原因。
 
+## Smarty API 证据模式
+
+地址证据默认继续使用既有的 Smarty 官网浏览器取证流程。为逐步重建 Smarty 能力，
+Worker 支持可选的 `BOND_SMARTY_EVIDENCE_MODE=api`：该模式直接调用 BOND 的
+Smarty 客户端和严格判定，生成脱敏的结构回执卡片，不打开 Smarty 官网浏览器。
+
+该模式只切换 `smarty_evidence` 这一站点，街景、OpenCorporates、主体核验和现有批次、
+权限、预算、证据版本均保持不变。未设置或设置为 `browser` 时，行为与原来一致。
+建议先在合成数据和隔离 Worker 上启用 `api` 做回归，确认回执、预算和人工复核后再逐步扩大范围。
 ## Worker 部署
 
 地址证据 Worker 必须作为独立进程运行，API 进程不再持有 Playwright。启动器会启动

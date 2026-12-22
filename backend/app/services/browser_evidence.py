@@ -163,7 +163,7 @@ def wrap(draw, text, text_font, width):
     return lines
 
 
-def compose_smarty(address, decision, screenshot=None, rdi_screenshot=None):
+def compose_smarty(address, decision, screenshot=None, rdi_screenshot=None, *, api_mode=False):
     """白底紧凑证据图。校验项完整换行，高度按内容增长。"""
     title, body, bold, small = font(28, True), font(20), font(18, True), font(15)
     probe = ImageDraw.Draw(Image.new("RGB", (10, 10)))
@@ -228,12 +228,59 @@ def compose_smarty(address, decision, screenshot=None, rdi_screenshot=None):
             image = ImageOps.contain(image.convert("RGB"), (420, 360))
             canvas.paste(image, (right, address_y + 42))
     else:
-        draw.text((right, address_y + 42), "RDI 结构证据缺失", font=small, fill="#c53b35")
+        rdi = str((candidate.get("metadata") or {}).get("rdi") or "").strip()
+        if api_mode and rdi:
+            draw.text((right, address_y + 42), "RDI = " + rdi + " (API structural receipt)", font=small, fill="#218739")
+        else:
+            draw.text((right, address_y + 42), "RDI 结构证据缺失", font=small, fill="#c53b35")
     out = BytesIO()
     canvas.save(out, "PNG", optimize=True)
     return out.getvalue()
 
 
+
+async def capture_smarty_api(address):
+    """Run the BOND Smarty client and turn its redacted decision into evidence."""
+    value = str((address or {}).get("value") or "").strip()
+    result = await asyncio.to_thread(smarty.check, value)
+    raw_status = result.get("status") or "http_error"
+    status = {
+        "valid_commercial": "succeeded",
+        "valid_noncommercial": "needs_review",
+        "review": "needs_review",
+        "invalid": "failed",
+    }.get(raw_status, "failed")
+    candidate = result.get("candidate") or {}
+    analysis = candidate.get("analysis") or {}
+    metadata_fields = candidate.get("metadata") or {}
+    missing = [
+        name for name, item in (
+            ("DPV", analysis.get("dpv_match_code")),
+            ("Active", analysis.get("active")),
+            ("Vacant", analysis.get("dpv_vacant")),
+            ("record_type", metadata_fields.get("record_type")),
+            ("RDI", metadata_fields.get("rdi")),
+            ("precision", metadata_fields.get("precision")),
+        ) if not item
+    ]
+    metadata = {
+        "transport": "smarty_api",
+        "decision": raw_status,
+        "reason": result.get("reason") or "",
+        "checks": result.get("checks") or [],
+        "rdi": metadata_fields.get("rdi"),
+        "standard_address": "\n".join(item for item in (
+            candidate.get("delivery_line_1"), candidate.get("last_line")) if item),
+        "components": candidate.get("components") or {},
+        "missing_fields": missing,
+        "rule_version": result.get("version", smarty.VERSION),
+        "http_status": result.get("http_status"),
+        "elapsed_ms": result.get("elapsed_ms"),
+        "mode": result.get("mode", "api"),
+    }
+    image = compose_smarty(value, result, api_mode=True)
+    return Capture(status, image, metadata, smarty.DEFAULT_ENDPOINT, value,
+                   result.get("reason") or raw_status)
 def compose_opencorporates(companies, officers, company_shot, officer_shot):
     canvas = Image.new("RGB", (1440, 1900), "#f5f7fa")
     draw = ImageDraw.Draw(canvas)

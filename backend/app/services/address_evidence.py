@@ -809,6 +809,10 @@ def _version(store, number, kind, status, query, *, metadata=None, url="", docum
 
 
 async def _browser_capture(kind, context):
+    # Optional API mode; the existing browser evidence path remains the default.
+    if (kind == "smarty_evidence"
+            and os.environ.get("BOND_SMARTY_EVIDENCE_MODE", "browser").lower() == "api"):
+        return await browser_evidence.capture_smarty_api(context["address_components"])
     domain = "smarty" if kind == "smarty_evidence" else (
         "google_maps" if kind == "street_view" else "opencorporates")
     async with SESSION.page(domain) as page:
