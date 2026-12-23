@@ -1,6 +1,6 @@
-# 新电脑从 Gitee 启动
+# 新电脑从 GitHub 启动
 
-交接只提供 Gitee 仓库。原负责人电脑、`.local`、真实数据库、原件、历史密钥和本机浏览器配置都不随仓库传输。
+交接只提供 GitHub 仓库。原负责人电脑、`.local`、真实数据库、原件、历史密钥和本机浏览器配置都不随仓库传输。
 
 ## 1. 准备
 
@@ -9,7 +9,7 @@
 克隆：
 
 ```powershell
-git clone https://gitee.com/Piapi/file-storage-system.git bond-address-hardening
+git clone https://github.com/liuliuliu666-bit/Customer-Profile-Management.git bond-address-hardening
 cd bond-address-hardening
 git checkout main
 git status --short --branch

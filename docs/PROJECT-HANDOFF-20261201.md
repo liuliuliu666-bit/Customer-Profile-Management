@@ -8,10 +8,10 @@
 - 复核人：待填写
 - 项目目录：`D:\work\company_projects\bond-address-hardening`
 - 正式分支：`main`
-- Git 远端：`https://gitee.com/Piapi/file-storage-system.git`
+- Git 远端：`https://github.com/liuliuliu666-bit/Customer-Profile-Management.git`
 - 当前基线提交：`13e35d8`
 - 未提交工作快照：`a0c1f10d0867b000b6ac49075f2ee2400c0cfa00`
-- 交接介质：只提供 Gitee 仓库地址，原负责人电脑不随交。
+- 交接介质：只提供 GitHub 仓库地址，原负责人电脑不随交。
 
 > 接手时先保留当前未提交工作，不得 `reset --hard` 或覆盖快照。
 
@@ -21,7 +21,7 @@
 
 本项目由旧 BOND 迁移扩展而来。旧仓库 `D:\work\company_projects\bond-web` 仅作只读业务对照。新版功能对照以 `docs/legacy-feature-matrix.md` 为准。
 
-新接收人从空电脑克隆仓库，按 `docs/BOOTSTRAP-NEW-MACHINE.md` 建环境。原机真实数据库、原件、`.local`、密钥和历史截图不在 Gitee，交接后需重新建库或由业务另行交付数据。
+新接收人从空电脑克隆仓库，按 `docs/BOOTSTRAP-NEW-MACHINE.md` 建环境。原机真实数据库、原件、`.local`、密钥和历史截图不在 GitHub，交接后需重新建库或由业务另行交付数据。
 
 ## 二、当前 Git 状态
 
@@ -199,7 +199,7 @@ git diff
 - 原件和证据：同目录 `originals/`
 - 当前只读检查为 372 档、4342 份原件、583 个地址证据版本，integrity `ok`。
 
-这些是本交接时原负责人机器上的只读参考，不会随 Gitee 仓库自动到达新电脑。
+这些是本交接时原负责人机器上的只读参考，不会随 GitHub 仓库自动到达新电脑。
 
 ### 生产路径
 

@@ -103,5 +103,5 @@
 ```text
 接手 BOND 新版项目。工作目录 D:\work\company_projects\bond-address-hardening。先按顺序读取 AGENTS.md、HANDOFF.md、docs/AI-SESSION-HANDOFF.md、docs/PROJECT-HANDOFF-20261201.md、docs/BOOTSTRAP-NEW-MACHINE.md、docs/roles-permissions.md、docs/address-evidence.md、docs/launch-gate-rollback.md。
 
-先用 git status、git remote 和 git ls-remote 核对最新基线与 Gitee 实时 main，再核对 5183 和队列状态。沿用已发布主体策略，待业务确认的口径见本页。真实全库补跑启动和 5 个既有暂停批次的恢复分别等待用户明确确认。
+先用 git status、git remote 和 git ls-remote 核对最新基线与 GitHub 实时 main，再核对 5183 和队列状态。沿用已发布主体策略，待业务确认的口径见本页。真实全库补跑启动和 5 个既有暂停批次的恢复分别等待用户明确确认。
 ```

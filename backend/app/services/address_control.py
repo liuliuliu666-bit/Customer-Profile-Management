@@ -35,15 +35,20 @@ def preview(store, user, body):
     if not isinstance(selected, list) or not all(isinstance(value, str) for value in selected):
         raise ApiError(422, "选中档案无效")
     query = {key: filters[key] for key in ("company", "state", "status") if key in filters}
-    if scope == "first_five_pages":
-        query.update(limit="100", offset="0")
-    elif scope == "current_page":
+    # 旧客户端未传页大小时仍按原来的 20 条冻结采集范围。
+    page_size = body.get("page_size", 20)
+    if type(page_size) is not int or not 1 <= page_size <= address_reviews.MAX_PAGE_SIZE:
+        raise ApiError(422, "每页档案数无效")
+    if scope == "current_page":
         offset = body.get("offset", 0)
         if type(offset) is not int or offset < 0:
             raise ApiError(422, "列表页码无效")
-        query.update(limit="20", offset=offset)
+        query.update(limit=page_size, offset=offset)
     listed = address_reviews.list_reviews(store, user, query,
-                                          all_results=scope in ("selected", "all_filtered"))
+                                          all_results=scope != "current_page")
+    # 前五页共用一次过滤和排序，避免被单页上限截断。
+    if scope == "first_five_pages":
+        listed["items"] = listed["items"][:5 * page_size]
     selection = set(selected)
     entries = [_check(store, user, item["case_no"]) for item in listed["items"]
                if scope != "selected" or item["case_no"] in selection]

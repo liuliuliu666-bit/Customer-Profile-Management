@@ -131,6 +131,21 @@ class EvidenceStoreTest(TestCase):
             self.assertEqual(manual["origin"], "manual")
             self.assertNotEqual(manual["status"], "paused")
 
+    def test_control_page_size_and_five_page_scope(self):
+        with temporary_directory() as directory:
+            store, owner, _ = self.make(directory)
+            listed = address_control.address_reviews.list_reviews
+            self.assertEqual(listed(store, owner, {"limit": "1001"})["limit"], 1000)
+            with patch.object(address_control.address_reviews, "list_reviews", wraps=listed) as reviews:
+                address_control.preview(store, owner, {"scope": "current_page", "page_size": 1000, "offset": 1000})
+                self.assertEqual(reviews.call_args.args[2], {"limit": 1000, "offset": 1000})
+                self.assertFalse(reviews.call_args.kwargs["all_results"])
+            rows = [{"case_no": str(i)} for i in range(1001)]
+            with patch.object(address_control.address_reviews, "list_reviews", return_value={"items": rows}), \
+                    patch.object(address_control, "_check", return_value={"eligible": False}):
+                result = address_control.preview(store, owner, {"scope": "first_five_pages", "page_size": 200})
+                self.assertEqual(result["total"], 1000)
+
     def test_control_confirm_rechecks_cross_owned_case_inside_one_write_transaction(self):
         with temporary_directory() as directory:
             store, _owner, number = self.make(directory)

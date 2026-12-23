@@ -24,11 +24,13 @@ const filters = reactive({ company: "", state: "", status: "unverified,review,di
 const appliedFilters = ref({ ...filters });
 const items = ref<AddressReviewItem[]>([]);
 const selectedRows = ref<AddressReviewItem[]>([]);
-const tableRef = ref<{ clearSelection: () => void } | null>(null);
+const tableRef = ref<{ clearSelection: () => void; setScrollTop: (top: number) => void } | null>(null);
 const counts = ref<Record<string, number>>({});
 const total = ref(0);
 const page = ref(1);
-const pageSize = 20;
+const pageSize = ref(100);
+const pageSizes = [20, 50, 100, 200, 500, 1000];
+const pageOffset = computed(() => (page.value - 1) * pageSize.value);
 const selected = ref<AddressReviewDetail | null>(null);
 const loading = ref(false);
 const cleaning = ref(false);
@@ -212,7 +214,7 @@ async function load() {
   loading.value = true;
   error.value = "";
   try {
-    const data = await api.addressReviews({ ...appliedFilters.value, limit: pageSize, offset: (page.value - 1) * pageSize }, active.signal);
+    const data = await api.addressReviews({ ...appliedFilters.value, limit: pageSize.value, offset: pageOffset.value }, active.signal);
     items.value = data.items;
     total.value = data.total;
     counts.value = data.counts;
@@ -465,7 +467,7 @@ async function prepareEvidenceBatch(scope: AddressEvidenceControlScope) {
   evidenceBatchBusy.value = true;
   try {
     evidencePreview.value = await api.previewAddressControl(scope, appliedFilters.value,
-      selectedRows.value.map(item => item.case_no), (page.value - 1) * pageSize);
+      selectedRows.value.map(item => item.case_no), pageOffset.value, pageSize.value);
     for (const entry of evidencePreview.value.entries) rowPreflight[entry.case_no] = entry;
     controlReceipt.value = null;
     evidencePreviewOpen.value = true;
@@ -750,7 +752,12 @@ function boxStyle(evidence: AddressReviewEvidence) {
 
 function search() {
   appliedFilters.value = { ...filters };
-  page.value = 1;
+  changePage(1);
+}
+
+function changePage(next: number) {
+  page.value = next;
+  tableRef.value?.setScrollTop(0);
   selectedRows.value = [];
   tableRef.value?.clearSelection();
   load();
@@ -979,7 +986,13 @@ onBeforeUnmount(() => {
             </template>
           </el-table-column>
         </el-table>
-        <el-pagination v-model:current-page="page" :page-size="pageSize" :total="total" layout="prev, pager, next" @current-change="load" />
+        <div class="address-pagination">
+          <el-select v-model="pageSize" aria-label="每页档案数" style="width: 140px" @change="changePage(1)">
+            <el-option v-for="size in pageSizes" :key="size" :value="size" :label="`每页 ${size} 条`" />
+          </el-select>
+          <el-pagination :current-page="page" :page-size="pageSize" :total="total" :pager-count="5"
+            layout="prev, pager, next" @update:current-page="changePage" />
+        </div>
       </section>
       <section class="address-detail archive-card">
         <p v-if="detailLoading">正在读取证据</p>
@@ -1353,6 +1366,7 @@ onBeforeUnmount(() => {
 </template>
 
 <style scoped>
+.address-pagination { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-top: 8px; }
 .address-page{display:grid;gap:12px}.address-head{display:flex;justify-content:space-between;align-items:end;gap:12px}.address-head h1{margin:0}.address-head p{margin:4px 0 0;color:#68717d}.address-head-actions{display:flex;gap:8px;flex-wrap:wrap}.address-auto-master{min-width:168px;height:44px;font-size:16px;font-weight:700}.address-counts{display:flex;gap:16px;font-size:13px;color:#4b5563}.address-filters{display:grid;grid-template-columns:minmax(180px,1fr) 120px 180px auto auto;gap:8px}.address-workspace{display:grid;grid-template-columns:minmax(300px,.8fr) minmax(420px,1.2fr);gap:12px}.address-list,.address-detail{padding:12px}.address-list small,.address-detail small{display:block;color:#68717d}.address-detail header{display:flex;justify-content:space-between}.address-evidence{display:grid;grid-template-columns:1fr 1fr;gap:10px;margin:10px 0}.address-image{position:relative;aspect-ratio:4/3;background:#eef1f5;overflow:hidden}.address-image img{width:100%;height:100%;object-fit:contain}.address-image i{position:absolute;border:2px solid #d94841;background:#d9484133}.address-error,.address-changed,.address-missing{background:#fff3df;border-left:3px solid #d98a20;padding:8px}.address-review-form{display:grid;gap:8px;border-top:1px solid #dfe3e8;padding-top:10px}.address-empty{padding:80px 20px;text-align:center;color:#68717d}.preview-note{color:#68717d}.batch-summary{display:flex;justify-content:space-between;margin-bottom:10px}@media(max-width:900px){.address-head{align-items:start;flex-direction:column}.address-auto-master{width:100%}.address-filters{grid-template-columns:1fr 1fr}.address-workspace{grid-template-columns:1fr}.address-evidence{grid-template-columns:1fr}}
 .smarty-box{display:grid;gap:8px;border:1px solid #d9e0e8;border-radius:6px;padding:10px;margin:10px 0}.smarty-box h3{margin:0}.smarty-box label{display:grid;gap:4px}.smarty-actions{display:flex;align-items:center;gap:8px}.smarty-checks{display:grid;gap:5px;margin:0}.smarty-checks div{display:grid;grid-template-columns:180px 1fr;gap:8px}.smarty-checks dt,.smarty-checks dd{margin:0}
 .evidence-box{display:grid;gap:10px;border:1px solid #d9e0e8;border-radius:8px;padding:12px;margin:10px 0;scroll-margin-top:12px}.evidence-heading{display:flex;justify-content:space-between;gap:12px}.evidence-heading h3,.evidence-heading small{margin:0}.evidence-heading strong{display:block;margin:4px 0;font-size:16px;color:#263442}.evidence-session{display:flex;align-items:center;gap:6px;flex-wrap:wrap;justify-content:flex-end}.evidence-progress{display:grid;grid-template-columns:minmax(180px,1fr) auto auto;align-items:center;gap:12px;padding:8px 10px;background:#f5f7fa;font-size:12px;color:#596574}.evidence-actions{display:flex;align-items:center;gap:8px}.evidence-actions span{color:#68717d;font-size:12px}.evidence-loading{min-height:80px;display:grid;place-items:center;background:#eef1f5}.evidence-groups{display:grid;grid-template-columns:1fr;gap:12px}.evidence-group{display:flex;flex-direction:column;gap:7px;border:1px solid #e1e5ea;border-radius:6px;padding:10px;min-width:0}.evidence-group header{display:flex;justify-content:space-between;align-items:center}.evidence-image-frame{display:grid;place-items:center;width:100%;aspect-ratio:16/10;max-height:min(72vh,760px);overflow:hidden;border:0;border-radius:5px;background:#eef1f5;padding:0}.evidence-image-frame img{width:100%;height:100%;object-fit:contain}.evidence-placeholder{color:#68717d;font-size:13px}.evidence-result{font-weight:600;margin:0}.evidence-group-actions{display:flex;gap:4px;align-items:center;flex-wrap:wrap}.evidence-upload{display:inline-flex;padding:5px 11px;border:1px solid #dcdfe6;border-radius:4px;cursor:pointer;font-size:12px}.evidence-links{display:flex;gap:10px}.evidence-note{background:#eef5ff;padding:5px}.evidence-history{max-height:160px;overflow:auto;font-size:12px;padding-left:20px}.evidence-zoom-image{display:block;max-width:100%;max-height:82vh;margin:auto;object-fit:contain}

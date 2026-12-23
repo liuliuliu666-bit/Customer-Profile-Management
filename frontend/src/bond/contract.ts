@@ -1564,9 +1564,9 @@ export function createBondApi(fetcher: typeof fetch = fetch, onUnauthorized = ()
           scope: options?.scope,
         })),
     previewAddressControl: (scope: AddressEvidenceControlScope, filters: Record<string, string>,
-      caseNos: string[], offset: number) =>
+      caseNos: string[], offset: number, pageSize: number) =>
       request<AddressControlPreview>("/api/address-evidence/batches/control/preview",
-        post(undefined, { scope, filters, case_nos: caseNos, offset })),
+        post(undefined, { scope, filters, case_nos: caseNos, offset, page_size: pageSize })),
     confirmAddressControl: (token: string) =>
       request<AddressControlReceipt>("/api/address-evidence/batches/control/confirm",
         post(undefined, { token })),

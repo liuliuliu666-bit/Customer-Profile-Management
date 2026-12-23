@@ -80,10 +80,11 @@ test("address API sends scoped filters and encoded case paths", async () => {
     calls.push([path, options]);
     return new Response(JSON.stringify({ items: [], total: 0, counts: {} }), { status: 200 });
   });
-  await api.addressReviews({ company: "A B", state: "CA", status: "review", limit: 20, offset: 40 });
+  await api.addressReviews({ company: "A B", state: "CA", status: "review", limit: 1000, offset: 1000 });
   assert.match(calls[0][0], /company=A\+B/);
   assert.match(calls[0][0], /state=CA/);
-  assert.match(calls[0][0], /offset=40/);
+  assert.match(calls[0][0], /limit=1000/);
+  assert.match(calls[0][0], /offset=1000/);
   await api.saveAddressReview("K/1", "different", "门牌不同");
   assert.equal(calls[1][0], "/api/address-reviews/K%2F1");
   assert.equal(calls[1][1].method, "POST");
@@ -171,11 +172,11 @@ test("control preview sends the list scope and confirmation only uses its frozen
     return Response.json({});
   });
   const filters = { company: "SAMPLE", state: "CA", status: "review" };
-  await api.previewAddressControl("current_page", filters, [], 40);
+  await api.previewAddressControl("current_page", filters, [], 1000, 1000);
   await api.confirmAddressControl("control-snapshot");
   assert.deepEqual(calls, [
     ["/api/address-evidence/batches/control/preview",
-      { scope: "current_page", filters, case_nos: [], offset: 40 }],
+      { scope: "current_page", filters, case_nos: [], offset: 1000, page_size: 1000 }],
     ["/api/address-evidence/batches/control/confirm", { token: "control-snapshot" }],
   ]);
 });

@@ -1,7 +1,7 @@
 # BOND 新版项目现状报告
 
 - **审阅日期** 2026-12-04（北京时间）
-- **项目** [新版 BOND · Gitee](https://gitee.com/Piapi/file-storage-system)
+- **项目** [新版 BOND · GitHub](https://github.com/liuliuliu666-bit/Customer-Profile-Management)
 - **审阅时的业务代码基线** `main@0af0730`，与本地 `origin/main` 引用一致
 - **阅读入口** [README](../README.md) · [开发交接](../HANDOFF.md) · [历史交接书](PROJECT-HANDOFF-20261201.md)
 

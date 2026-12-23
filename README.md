@@ -23,7 +23,7 @@ BOND 面向美国公司和相关人员档案，覆盖单档及文件夹批量入
 准备 Git、Node.js 24、pnpm 和 Python 3.10。地址证据 Worker 需要 Chrome；Linux 的可见渲染环境还需要 Xvfb。下列命令在 Windows PowerShell 中执行。
 
 ```powershell
-git clone https://gitee.com/Piapi/file-storage-system.git bond-address-hardening
+git clone https://github.com/liuliuliu666-bit/Customer-Profile-Management.git bond-address-hardening
 cd bond-address-hardening
 git checkout main
 python -m venv .venv

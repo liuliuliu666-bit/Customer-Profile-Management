@@ -10,6 +10,7 @@ from backend.app.permissions import case_scope, require_permission
 from backend.app.storage.local_case_store import ApiError
 from backend.app.services import case_core_fields, demo, smarty, sorting_attachments
 
+MAX_PAGE_SIZE = 1000
 STATES = {
     "same", "different", "review", "unprocessed", "pending", "unverified", "queued", "running",
     "valid_commercial", "valid_noncommercial", "invalid", "not_configured", "auth_failed",
@@ -164,7 +165,7 @@ def list_reviews(store, user, query, *, all_results=False):
         filtered.append(item)
     counts = {key: sum(item["status"] == key for item in items) for key in STATES}
     try:
-        limit, offset = min(150, max(1, int(query.get("limit", 25)))), max(0, int(query.get("offset", 0)))
+        limit, offset = min(MAX_PAGE_SIZE, max(1, int(query.get("limit", 25)))), max(0, int(query.get("offset", 0)))
     except ValueError:
         raise ApiError(400, "分页参数无效") from None
     return {"items": filtered if all_results else filtered[offset:offset + limit], "total": len(filtered),
