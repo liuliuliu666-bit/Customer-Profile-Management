@@ -216,30 +216,56 @@ def _person_groups_agree(groups):
     return False
 
 
-def _company_identity_conflict(core, blocked, sheet_officer=""):
-    """Require available legal-person evidence to agree before accepting a company name.
+def _person_source_values(core, blocked, key):
+    return {
+        _person_key(item[1])
+        for item in (*core.get(key, ()), *blocked.get(key, ()))
+        if item[1] and _person_key(item[1])
+    }
 
-    ``responsible_party`` is the only company-side person role used here. An
-    organizer or registered agent may legitimately differ from the current
-    legal person, so they remain ordinary fields and are not used as a hard
-    identity gate. The address-sheet person is an independent intake hint;
-    when it exists, it is checked against the same identity evidence.
-    """
-    responsible = {
-        _person_key(item[1]) for item in (*core.get("responsible_party", ()),
-                                          *blocked.get("responsible_party", ()))
-        if item[1] and _person_key(item[1])
-    }
-    holder = {
-        _person_key(item[1]) for item in (*core.get("holder", ()), *blocked.get("holder", ()))
-        if item[1] and _person_key(item[1])
-    }
-    sheet = _person_key(sheet_officer) if sheet_officer else ()
-    known = [value for value in (responsible, holder, {sheet} if sheet else set()) if value]
-    if len(known) < 2:
+
+def _person_sources_corroborate(hard_groups, support_groups):
+    """Accept a majority identity only when two independent role fields support it."""
+    if not support_groups:
         return False
-    # Every available source must agree on the same normalized person name.
-    return not _person_groups_agree(known)
+    candidates = set().union(*hard_groups)
+    supported = {
+        candidate for candidate in candidates
+        if sum(any(_person_names_compatible(candidate, other) for other in group)
+               for group in support_groups) >= 2
+    }
+    return len(supported) == 1
+
+
+def _company_identity_resolution(core, blocked, sheet_officer=""):
+    """Resolve legal-person evidence without letting one noisy role field block all.
+
+    Holder/responsible-party/sheet observations are the hard sources. Organizer
+    and registered-agent fields may legitimately refer to another person, so
+    they never create a conflict by themselves; they only corroborate a hard
+    source when both role fields agree with it.
+    """
+    responsible = _person_source_values(core, blocked, "responsible_party")
+    holder = _person_source_values(core, blocked, "holder")
+    sheet = {_person_key(sheet_officer)} if sheet_officer and _person_key(sheet_officer) else set()
+    hard = [value for value in (responsible, holder, sheet) if value]
+    if len(hard) < 2:
+        return {"conflict": False, "corroborated": False}
+    if _person_groups_agree(hard):
+        return {"conflict": False, "corroborated": False}
+    support = []
+    for key in ("organizer", "registered_agent_name"):
+        value = _person_source_values(core, blocked, key)
+        if value:
+            support.append(value)
+    if _person_sources_corroborate(hard, support):
+        return {"conflict": False, "corroborated": True}
+    return {"conflict": True, "corroborated": False}
+
+
+def _company_identity_conflict(core, blocked, sheet_officer=""):
+    """Return whether legal-person evidence has an unresolved hard conflict."""
+    return _company_identity_resolution(core, blocked, sheet_officer)["conflict"]
 
 
 def extract_case(materials, texts, today=None, *, read_errors=None, originals=None, ocr=None,
@@ -692,7 +718,14 @@ cache_backfill 仅用于离线历史重算：旧类型只提示核对范围，�
     core, blocked, role_notes, absent = case_core_fields.extract(
         materials, rows_by_id, core_classification,
         [logical] if logical else identities if not conflict else [], today, owner_ids=owner_ids)
-    identity_company_conflict = _company_identity_conflict(core, blocked, sheet_officer)
+    identity_resolution = _company_identity_resolution(core, blocked, sheet_officer)
+    identity_company_conflict = identity_resolution["conflict"]
+    if identity_resolution["corroborated"]:
+        checks.append(issue(
+            "identity_source_outlier",
+            "法人来源存在不一致项，但已有其他材料佐证，请核对税号信责任人栏",
+            "company.responsible_party",
+        ))
     if identity_company_conflict:
         checks.append(issue(
             "company_identity_conflict",

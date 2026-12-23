@@ -223,16 +223,35 @@ class CompanySubjectTest(TestCase):
         self.assertTrue(recognition._company_identity_conflict(
             different, {}, "BLAKE DIFFERENT"))
 
+    def test_company_identity_accepts_corroborated_outlier(self):
+        core = {
+            "responsible_party": [("tax", "WILLIAMS WILLIAMS MBR")],
+            "holder": [("passport", "BETH ANN WILLIAMS")],
+            "organizer": [("registry", "BETH ANN WILLIAMS")],
+            "registered_agent_name": [("registry", "BETH WILLIAMS")],
+        }
+        resolution = recognition._company_identity_resolution(core, {}, "")
+        self.assertFalse(resolution["conflict"])
+        self.assertTrue(resolution["corroborated"])
+
     def test_passport_mrz_recovers_damaged_name_separator(self):
-        rows = [
-            recognition.demo.Region("PASSPORT", 1, 1),
-            recognition.demo.Region("BURKE", 1, 2),
-            recognition.demo.Region("LAWRENCE REED", 1, 3),
-            recognition.demo.Region(
-                "P<USABURKE<CLAWRENCE<REED<<CC<<<<<<<<R<A<<<<", 1, 4),
+        cases = [
+            ("BURKE", "LAWRENCE REED",
+             "P<USABURKE<CLAWRENCE<REED<<CC<<<<<<<<R<A<<<<", "LAWRENCE REED BURKE"),
+            ("WILSON JR", "BENJAMIN",
+             "P<USAWILSON<JR<<BENJAMIN<<<<<<<<<<<<<<<<<<<<", "BENJAMIN WILSON JR"),
+            ("TOTTERER", "ISABEAU NICOLE",
+             "P<USATOTTERER<<ISABEAUCNTCOLE<SS<<SSSSSS<SSS", "ISABEAU NICOLE TOTTERER"),
         ]
-        self.assertEqual(recognition.demo.mrz_holder(rows)[0],
-                         "LAWRENCE REED BURKE")
+        for surname, given, mrz, expected in cases:
+            with self.subTest(expected=expected):
+                rows = [
+                    recognition.demo.Region("PASSPORT", 1, 1),
+                    recognition.demo.Region(surname, 1, 2),
+                    recognition.demo.Region(given, 1, 3),
+                    recognition.demo.Region(mrz, 1, 4),
+                ]
+                self.assertEqual(recognition.demo.mrz_holder(rows)[0], expected)
 
     def test_duplicate_company_name_requires_same_archive_legal_person(self):
         """同名档案只有在法人信息一致时才保留自动确认的公司名。"""

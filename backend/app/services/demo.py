@@ -342,52 +342,79 @@ def label_present(rows, *keywords):
     return any(any(word_matches(row.text, keyword) for keyword in keywords) for row in rows)
 
 
+_PASSPORT_NON_NAME_TOKENS = {
+    "AMERICA", "AUTHORITY", "BIRTH", "CODE", "COUNTRY", "DATE", "DEPARTMENT",
+    "EXPIRATION", "EXPIRY", "GIVEN", "ISSUE", "NAME", "NAMES", "NATIONALITY",
+    "OF", "PAGE", "PASAPORTE", "PASSEPORT", "PASSPORT", "PLACE", "SEX",
+    "STATE", "STATES", "SURNAME", "THE", "TYPE", "UNITED", "USA",
+}
+
+
+def _passport_name_tokens(text):
+    """Return a clean printed-name line; labels and country lines are rejected."""
+    value = re.sub(r"\s+", " ", str(text or "").strip().upper())
+    if not value or len(value) > 45 or re.search(r"[^A-Z '\-]", value):
+        return ()
+    tokens = value.split()
+    if not 1 <= len(tokens) <= 4:
+        return ()
+    if len(tokens) == 1 and tokens[0] in {"M", "F", "P"}:
+        return ()
+    if any(token in _PASSPORT_NON_NAME_TOKENS for token in tokens):
+        return ()
+    if any(not re.fullmatch(r"[A-Z][A-Z'\-]*", token) for token in tokens):
+        return ()
+    return tuple(tokens)
+
+
+def _visible_passport_holder(rows, mrz_index, mrz_token):
+    """Use the printed surname/given-name pair to recover OCR-damaged MRZ names."""
+    mrz_letters = re.sub(r"[^A-Z]", "", str(mrz_token or "").upper())
+    candidates = []
+    for index in range(mrz_index):
+        surname = _passport_name_tokens(getattr(rows[index], "text", ""))
+        if not surname:
+            continue
+        for gap in (1, 2):
+            value_index = index + gap
+            if value_index >= mrz_index:
+                continue
+            given = _passport_name_tokens(getattr(rows[value_index], "text", ""))
+            if not given:
+                continue
+            tokens = surname + given
+            overlap = sum(1 for token in tokens if token in mrz_letters)
+            if overlap < 2:
+                continue
+            candidates.append(((overlap, -gap, len(tokens)), " ".join(given + surname)))
+    return max(candidates, default=(None, None))[1]
+
+
 def mrz_holder(rows):
-    """护照机读区先姓后名，用“<”分隔；支持 OCR 空格和常见数字混淆。"""
+    """Prefer printed passport names and use MRZ as a bounded fallback."""
     fixes = str.maketrans({"0": "O", "1": "I", "2": "Z", "5": "S", "6": "G", "7": "T", "8": "B"})
-    visible_tokens = {
-        token for row in rows
-        if "P<" not in str(row.text).upper()
-        for token in re.findall(r"[A-Z]{2,}", str(row.text).upper())
-    }
-    for row in rows:
+    for index, row in enumerate(rows):
         # 机读区在拍摄件中可能被 OCR 拆出空格，先按固定字符集还原，再拆姓/名。
         token = re.sub(r"\s+", "", row.text.upper()).translate(fixes)
         match = re.search(r"P<[A-Z]{3}([A-Z<]{5,})", token)
         if not match:
             continue
+        printed = _visible_passport_holder(rows, index, token)
+        if printed:
+            return printed, [row]
         field = match[1][:39]
         separator = field.find("<<")
         if separator >= 0:
-            before = field[:separator]
-            if "<" not in before:
-                surname = before
-                rest = field[separator + 2:]
-                given = rest.split("<<", 1)[0].replace("<", " ").strip()
-            else:
-                # OCR may lose one angle bracket, or read it as C, in the
-                # surname/given-name separator. Use the first single < and
-                # score the optional leading-C repair against visible name
-                # lines so a legitimate C name is not removed.
-                first = before.find("<")
-                surname = before[:first]
-                given = before[first + 1:].replace("<", " ").strip()
-                if given.startswith("C"):
-                    repaired = given[1:].strip()
-                    raw_names = set(given.split())
-                    repaired_names = set(repaired.split())
-                    if (repaired_names and repaired_names.issubset(visible_tokens)
-                            and not raw_names.issubset(visible_tokens)):
-                        given = repaired
+            surname = field[:separator].replace("<", " ").strip()
+            rest = field[separator + 2:]
+            given = rest.split("<<", 1)[0].replace("<", " ").strip()
         else:
-            # A heavily degraded name field still needs a bounded separator;
-            # prefer the first single < and keep the visible-text check.
+            # Severe OCR damage: keep a bounded fallback for the MRZ row.
             first = field.find("<")
             if first < 1:
                 continue
-            surname = field[:first]
+            surname = field[:first].replace("<", " ").strip()
             given = field[first + 1:].replace("<", " ").strip()
-        surname = surname.replace("<", " ").strip()
         if surname and given:
             return given + " " + surname, [row]
     return None
