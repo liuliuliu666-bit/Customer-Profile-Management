@@ -81,7 +81,10 @@ async def _page_failure(page, reason):
             placeholder:e.placeholder,text:(e.innerText||e.value||'').slice(0,80)}))""")
     except Exception:
         controls = []
-    return Capture("failed", await _screenshot(page),
+    # Companies 仅保留核对字段，失败诊断也不能把公司页面存成人员证据。
+    current = urlsplit(page.url)
+    company_page = current.hostname == "opencorporates.com" and current.path.startswith("/companies")
+    return Capture("failed", None if company_page else await _screenshot(page),
                    {"page_text": body, "page_url": page.url, "controls": controls},
                    page.url, "", reason)
 
@@ -725,6 +728,24 @@ async def _opencorporates_results_rect(page, query):
       const input = [...document.querySelectorAll('input')].find(element =>
         visible(element) && element.value === query)
       if (!input) return null
+      // 截到最后一条可见任职记录，不能只截标题和姓名输入框。
+      if (location.pathname.replace(/\\/$/, '') === '/officers') {
+        const heading = [...document.querySelectorAll('h1,h2,h3,p,strong,span,div')]
+          .filter(el => visible(el) && el.innerText.length < 150 &&
+            /(?:no|[0-9,]+)\\s+(?:officers?|results?)\\b/i.test(el.innerText))
+          .sort((a,b) => a.innerText.length - b.innerText.length)[0]
+        if (!heading) return null
+        const rows = [...document.querySelectorAll('a[href*="/officers/"],a[href*="/companies/"]')]
+          .map(a => a.closest('li,tr,article,.search-result,.officer-row') || a)
+          .filter(el => visible(el) && (heading.compareDocumentPosition(el) & Node.DOCUMENT_POSITION_FOLLOWING))
+        if (!rows.length && !/\\b(no|0)\\s+(officers?|results?)\\b/i.test(heading.innerText)) return null
+        const boxes = [heading,input,...rows].map(el => el.getBoundingClientRect())
+        const x = Math.max(0,Math.min(...boxes.map(b => b.left)) + scrollX - 12)
+        const y = Math.max(0,Math.min(...boxes.map(b => b.top)) + scrollY - 12)
+        const right = Math.min(document.documentElement.scrollWidth,Math.max(...boxes.map(b => b.right))+scrollX+12)
+        const bottom = Math.min(document.documentElement.scrollHeight,Math.max(...boxes.map(b => b.bottom))+scrollY+20)
+        return {x,y,width:right-x,height:bottom-y}
+      }
       const matches = [...document.querySelectorAll('div,section,p,span')].filter(element => {
         if (!visible(element) || element.children.length > 6) return false
         const text = (element.innerText || '').trim()
@@ -870,15 +891,25 @@ async def _open_corporates_search(page, url, query):
     await _assert_loaded(page)
     await _pass_opencorporates_verify(page)
     await _check_challenge(page)
-    field = await _first(page, ('input[name="q"]', 'input[type="search"]', 'input[placeholder*="Search"]'))
-    await type_like_user(page, field, query)
-    await field.press("Enter")
+    # Officers 已通过 URL 提交姓名。页首通用搜索框默认 Companies，不能再次回车。
+    officer_search = urlsplit(url).path == "/officers"
+    if not officer_search:
+        field = await _first(page, ('input[name="q"]', 'input[type="search"]', 'input[placeholder*="Search"]'))
+        await type_like_user(page, field, query)
+        await field.press("Enter")
     await _wait_opencorporates_result(page)
     await _check_challenge(page)
     body = await page.locator("body").inner_text(timeout=5000)
-    count = parse_result_count(body)
+    if officer_search:
+        if urlsplit(page.url).path.rstrip("/") != "/officers":
+            raise RuntimeError("未到达 Officers 搜索结果页")
+        # 只统计人员命中，避免把列表内的任职公司数误作人数。
+        match = re.search(r"\b(no|[0-9][0-9,]*)\s+(?:officers?|results?)\b", body, re.I)
+        count = parse_result_count(match.group()) if match else None
+    else:
+        count = parse_result_count(body)
     rect = await _opencorporates_results_rect(page, query)
-    shot = await _clip_screenshot(page, rect)
+    shot = await _clip_screenshot(page, rect) if officer_search and rect else None
     candidates = await page.evaluate("""() => [...document.querySelectorAll('li,article,.search-result,.company-row,.officer-row')]
       .map(e => (e.innerText || '').replace(/\\s+/g,' ').trim())
       .filter(text => text.length >= 3 && text.length <= 500)
@@ -899,6 +930,8 @@ async def _open_corporates_search(page, url, query):
     metadata = {"result_count": count, "query": query, "page_text": body[:12000],
                 "zero_result": count == 0, "url": page.url, "result_boundary": bool(rect),
                 "candidates": candidates, "candidate_links": candidate_links}
+    if officer_search and shot:
+        metadata["screenshots"] = {"officer_search": "captured"}
     return metadata, shot
 
 
@@ -1041,16 +1074,7 @@ async def _officers_page(page, company):
     rows = _parse_role_rows(await page.evaluate("""() => [...document.querySelectorAll('table tr,li,.officer-row')]
       .map(e => (e.innerText || '').replace(/\\s+/g,' ').trim())
       .filter(text => text.length >= 3 && text.length <= 500).slice(0,100)"""))
-    rect = await page.evaluate("""() => {
-      const row = [...document.querySelectorAll('table tr,li,.officer-row')]
-        .find(e => ((e.innerText || '').trim()).length >= 3)
-      const box = row?.closest('table,section,article,.officers') || row
-      const rect = box?.getBoundingClientRect()
-      return rect ? {x:Math.max(0,rect.x+scrollX-12), y:Math.max(0,rect.y+scrollY-12),
-        width:Math.min(innerWidth,rect.width+24), height:Math.min(1400,rect.height+24)} : null
-    }""")
-    shot = await _clip_screenshot(page, rect)
-    return {"rows": rows, "url": page.url, "page_text": body, "result_boundary": bool(rows)}, shot
+    return {"rows": rows, "url": page.url, "page_text": body, "result_boundary": bool(rows)}
 
 
 async def _person_detail(page):
@@ -1172,19 +1196,17 @@ async def capture_opencorporates_company(page, address, company_name=None):
         rects = (detail.get("detail_rect"), detail.get("status_rect"))
         if not all(rects):
             return await _page_failure(page, "OpenCorporates 公司详情或状态区缺失，页面可能改版")
-        shots = [await _clip_screenshot(page, rect) for rect in rects]
-        image = compose_subject_detail("OpenCorporates 公司详情", shots, detail_url)
         metadata = {
             **company_meta, "detail": {key: detail[key] for key in (
                 "legal_name", "company_number", "incorporation_date", "jurisdiction",
                 "company_type", "status_raw", "status", "agent_name", "last_change", "page_text")},
             "detail_url": detail_url, "rule_version": subject_verification.RULE_VERSION,
             "required_labels": detail["required_labels"],
-            "screenshots": {"company_detail": "captured", "company_status": "captured"},
+            "screenshots": {},
         }
         status = "succeeded" if detail["status"] == "active" else "needs_review"
         reason = "" if status == "succeeded" else f"公司状态需复核：{detail.get('status_raw') or '未知'}"
-        return Capture(status, image, metadata, detail_url, address["value"], reason)
+        return Capture(status, None, metadata, detail_url, address["value"], reason)
     except (NeedsHuman, NeedsNetwork):
         raise
     except Exception as error:
@@ -1242,23 +1264,20 @@ async def capture_opencorporates_officer(page, holder, company_meta=None):
         person = await _person_detail(page)
         company["url"] = (company_meta or {}).get("detail_url") or company.get("url") or ""
         company["officers_url"] = company["url"].rstrip("/") + "/officers"
-        officers, officers_shot = await _officers_page(page, company)
-        shot = compose_subject_detail(
-            "OpenCorporates 人员详情", [await _clip_screenshot(page, person.get("rect")), officers_shot],
-            person.get("name") or holder)
+        officers = await _officers_page(page, company)
         metadata = {**officer_meta, "person": person, "officers": officers,
                     "detail_url": detail_url, "officers_url": officers["url"],
-                    "rule_version": subject_verification.RULE_VERSION,
-                    "screenshots": {"person_detail": "captured", "officers": "captured"}}
+                    "rule_version": subject_verification.RULE_VERSION}
         if not officers.get("result_boundary"):
-            return Capture("failed", shot, metadata, officers["url"], holder,
+            return Capture("failed", officer_shot, metadata, officer_meta["url"], holder,
                            "OpenCorporates Officers 结果区缺失")
-        return Capture("succeeded", shot, metadata, detail_url, holder)
+        return Capture("succeeded", officer_shot, metadata, officer_meta["url"], holder)
     except (NeedsHuman, NeedsNetwork):
         raise
     except Exception as error:
         _OC_GUARD.failure(str(error))
-        return await _page_failure(page, f"OpenCorporates 人员详情失败：{error}")
+        return Capture("failed", officer_shot, officer_meta, officer_meta["url"], holder,
+                       f"OpenCorporates 人员详情失败：{error}")
 
 
 def _opencorporates_capture(metadata, image, query, subject):

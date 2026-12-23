@@ -23,7 +23,7 @@ test("address evidence opens automatically and renders large images inline", () 
   assert.match(addressSource, /needs_login/);
   assert.match(addressSource, /needs_network/);
   assert.match(addressSource, /addressChallengeCommand/);
-  assert.match(addressSource, /重试\{\{ group\.label \}\}/);
+  assert.match(addressSource, /"重试" \+ group\.label/);
   assert.match(addressSource, /已完成验证，继续此档/);
   assert.match(addressSource, /setAddressEvidenceAuto/);
   assert.match(addressSource, /自动采集已关闭/);
@@ -192,4 +192,12 @@ test("control preview sends the list scope and confirmation only uses its frozen
       { scope: "current_page", filters, case_nos: [], offset: 1000, page_size: 1000 }],
     ["/api/address-evidence/batches/control/confirm", { token: "control-snapshot" }],
   ]);
+});
+
+test("Officers search replaces inline company and legacy detail screenshots", () => {
+  assert.match(addressSource, /OpenCorporates Officers · 法人关联公司/);
+  assert.match(addressSource, /group.latest\?\.document_id && showEvidenceImage\(group.latest\)/);
+  assert.match(addressSource, /version.kind === "opencorporates_company"\) return false/);
+  assert.match(addressSource, /重新采集 Officers/);
+  assert.doesNotMatch(addressSource, /documentFilePath\(companyDetailGroup/);
 });

@@ -9,7 +9,7 @@ import { ElDropdown, ElDropdownItem, ElDropdownMenu, ElMessage } from "element-p
 import {
   BondHttpError, type AddressEvidenceActivity, type AddressEvidenceActivityBatch,
   type AddressEvidenceBatch, type AddressControlPreview, type AddressControlReceipt,
-  type AddressEvidenceControlScope,
+  type AddressEvidenceControlScope, type AddressEvidenceVersion,
   type AddressEvidenceDetail, type AddressEvidenceKind, type AddressEvidencePreflight,
   type AddressReviewDetail, type AddressReviewEvidence, type AddressReviewItem, type SmartyBatch,
   type SmartyBatchPreview, caseDetailPath, documentFilePath, formatDateTime, can
@@ -206,6 +206,24 @@ const companyStatusLabel = computed(() => ({
 })[String(subjectMeta.value.company_status || evidence.value?.subject_linkage.company_status || "unknown")]);
 const companyDetailGroup = computed(() => evidence.value?.groups.find(group => group.kind === "opencorporates_company"));
 const officerDetailGroup = computed(() => evidence.value?.groups.find(group => group.kind === "opencorporates_officer"));
+// 公司资料仍参与主体裁决，只在展开核对信息时显示其操作和历史链接。
+const showCompanyCheck = ref(false);
+const visibleEvidenceGroups = computed(() => {
+  const groups = evidence.value?.groups || [];
+  const order = ["smarty_evidence", "opencorporates_officer", "street_view", "opencorporates_company"];
+  return order.flatMap(kind => groups.filter(group => group.kind === kind &&
+    (kind !== "opencorporates_company" || showCompanyCheck.value)));
+});
+
+// 旧版唯一命中时保存的是详情拼图，不能当作按姓名搜索的任职列表。
+function showEvidenceImage(version: AddressEvidenceVersion) {
+  if (version.kind === "opencorporates_company") return false;
+  if (version.kind !== "opencorporates_officer" || version.manual) return true;
+  const screenshots = version.metadata.screenshots as { officer_search?: string } | undefined;
+  if (screenshots?.officer_search === "captured") return true;
+  return !!version.url && /^https:\/\/opencorporates\.com\/officers\/?\?/.test(version.url)
+    && version.metadata.result_boundary === true && !version.metadata.detail_url;
+}
 const companyDetailUrl = computed(() => String(subjectMeta.value.company_url ||
   companyDetailGroup.value?.latest?.metadata.detail_url || companyDetailGroup.value?.latest?.url || ""));
 const officerDetailUrl = computed(() => String(subjectMeta.value.officer_url ||
@@ -362,6 +380,7 @@ async function open(item: AddressReviewItem) {
   error.value = "";
   try {
     selected.value = await api.addressReview(item.case_no);
+    showCompanyCheck.value = false;
     form.status = selected.value.item.manual_status || "pending";
     form.reason = selected.value.item.reason || defaultReason.value;
     queryField.value = (selected.value.address_options[0]?.field_key as typeof queryField.value)
@@ -1139,25 +1158,22 @@ onBeforeUnmount(() => {
               <ul v-if="subjectReasons.length" class="subject-reasons">
                 <li v-for="reason in subjectReasons" :key="reason">{{ reason }}</li>
               </ul>
-              <div class="subject-evidence">
-                <figure v-if="companyDetailGroup?.latest?.document_id">
-                  <img :src="documentFilePath(companyDetailGroup.latest.document_id)" alt="公司详情与状态证据" />
-                  <figcaption><a v-if="companyDetailUrl" :href="companyDetailUrl" target="_blank" rel="noopener">公司详情</a></figcaption>
-                </figure>
-                <figure v-if="officerDetailGroup?.latest?.document_id">
-                  <img :src="documentFilePath(officerDetailGroup.latest.document_id)" alt="人员详情与 Officers 证据" />
-                  <figcaption>
-                    <a v-if="officerDetailUrl" :href="officerDetailUrl" target="_blank" rel="noopener">人员详情</a>
-                    <a v-if="officersUrl" :href="officersUrl" target="_blank" rel="noopener">Officers</a>
-                  </figcaption>
-                </figure>
+              <div class="evidence-links">
+                <a v-if="companyDetailUrl" :href="companyDetailUrl" target="_blank" rel="noopener">公司详情</a>
+                <a v-if="officerDetailUrl" :href="officerDetailUrl" target="_blank" rel="noopener">人员详情</a>
+                <a v-if="officersUrl" :href="officersUrl" target="_blank" rel="noopener">公司 Officers</a>
               </div>
             </section>
             <div v-if="!evidenceLoading" class="evidence-groups">
-              <article v-for="group in (evidence?.groups || []).filter(item => item.kind !== 'subject_verification')"
+              <el-button v-if="companyDetailGroup" link type="primary" :aria-expanded="showCompanyCheck"
+                @click="showCompanyCheck = !showCompanyCheck">
+                {{ showCompanyCheck ? "收起公司核对记录" : "查看公司核对记录" }}
+                {{ companyDetailGroup.latest ? batchStatusLabel(companyDetailGroup.latest.status) : "" }}
+              </el-button>
+              <article v-for="group in visibleEvidenceGroups"
                 :key="group.kind" class="evidence-group">
                 <header>
-                  <strong>{{ group.label }}</strong>
+                  <strong>{{ group.kind === "opencorporates_officer" ? "OpenCorporates Officers · 法人关联公司" : group.label }}</strong>
                   <el-tag v-if="group.latest" :type="group.latest.invalid ? 'danger' :
                     group.latest.status === 'succeeded' ? 'success' :
                     ['failed', 'needs_network'].includes(group.latest.status) ? 'danger' : 'warning'"
@@ -1186,12 +1202,19 @@ onBeforeUnmount(() => {
                     {{ evidence?.active_reason || "登录或验证码需要人工接管" }}
                   </p>
                 </template>
-                <button v-if="group.latest?.document_id" type="button" class="evidence-image-frame"
+                <template v-if="group.kind === 'opencorporates_officer'">
+                  <p v-if="group.latest?.query">查询姓名 · {{ group.latest.query }}</p>
+                  <small>同名任职记录仅供核对，不代表持股或已确认归属。</small>
+                  <p v-if="group.latest?.document_id && !showEvidenceImage(group.latest)" class="address-missing">
+                    该版本没有 Officers 搜索结果截图，请重新采集。
+                  </p>
+                </template>
+                <button v-if="group.latest?.document_id && showEvidenceImage(group.latest)" type="button" class="evidence-image-frame"
                   :aria-label="'放大' + group.label" @click="zoomEvidence(group.latest.document_id)">
                   <img :src="documentFilePath(group.latest.document_id)" :alt="group.label + '证据大图'"
                     loading="eager" decoding="async" fetchpriority="high" />
                 </button>
-                <div v-else class="evidence-image-frame evidence-placeholder">
+                <div v-else-if="group.kind !== 'opencorporates_company' && !group.latest?.document_id" class="evidence-image-frame evidence-placeholder">
                   {{ group.latest ? "本版本无图片" : evidencePendingLabel }}
                 </div>
                 <template v-if="group.latest">
@@ -1203,7 +1226,7 @@ onBeforeUnmount(() => {
                     class="evidence-candidates">
                     <li v-for="(candidate, index) in group.latest.metadata.candidates" :key="index">{{ candidate }}</li>
                   </ul>
-                  <small>来源 {{ group.latest.query || "—" }}</small>
+                  <small v-if="group.kind !== 'opencorporates_officer'">来源 {{ group.latest.query || "—" }}</small>
                   <small>版本 #{{ group.latest.id }} · {{ group.latest.captured_at ?
                     formatDateTime(group.latest.captured_at) : "采集未完成" }} · 第 {{ group.latest.attempts }} 次</small>
                   <div class="evidence-links">
@@ -1214,7 +1237,7 @@ onBeforeUnmount(() => {
                   <div class="evidence-group-actions">
                     <el-button v-if="canRetry" size="small" type="primary" plain
                       :disabled="['queued', 'running'].includes(group.latest.status)"
-                      @click="retryEvidence(group.kind)">重试{{ group.label }}</el-button>
+                      @click="retryEvidence(group.kind)">{{ group.kind === "opencorporates_officer" ? "重新采集 Officers" : "重试" + group.label }}</el-button>
                     <label v-if="canManual" class="evidence-upload">人工补图
                       <input type="file" accept=".png,.jpg,.jpeg" hidden
                         @change="uploadEvidence(group.kind, $event)" />
@@ -1242,7 +1265,7 @@ onBeforeUnmount(() => {
                 <template v-else>
                   <div class="evidence-group-actions">
                     <el-button v-if="canRetry" size="small" type="primary" plain :disabled="evidence?.active_status === 'running'"
-                      @click="retryEvidence(group.kind)">重试{{ group.label }}</el-button>
+                      @click="retryEvidence(group.kind)">{{ group.kind === "opencorporates_officer" ? "重新采集 Officers" : "重试" + group.label }}</el-button>
                     <label v-if="canManual" class="evidence-upload">人工补图
                       <input type="file" accept=".png,.jpg,.jpeg" hidden @change="uploadEvidence(group.kind, $event)" />
                     </label>
@@ -1421,8 +1444,8 @@ onBeforeUnmount(() => {
 @media(max-width:900px){.evidence-heading{flex-direction:column}.evidence-session{justify-content:flex-start}.evidence-progress{grid-template-columns:1fr}.evidence-actions{align-items:flex-start;flex-direction:column}.evidence-image-frame{max-height:60vh}}
 .evidence-tone-bar{height:5px;border-radius:999px;background:#7a8b9d}.evidence-tone-bar.is-success{background:#2da44e}.evidence-tone-bar.is-warning{background:#d98a20}.evidence-tone-bar.is-danger{background:#d94841}.evidence-tone-bar.is-primary{background:#3f7fbf}
 .evidence-count{margin:0;font-weight:600}.evidence-candidates{margin:0;padding-left:20px;font-size:12px;color:#4b5563}
-.subject-verification{display:grid;gap:10px;padding:12px;border:1px solid #c8d2df;border-radius:8px;background:#f8fafc}.subject-verification>header{display:flex;justify-content:space-between;gap:12px}.subject-verification h4{margin:0}.subject-facts{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:8px}.subject-facts>div{display:grid;gap:4px;padding:9px;border:1px solid #dfe5ec;border-radius:6px;background:white}.subject-facts span,.subject-linkage{color:#64748b;font-size:13px}.subject-facts strong{font-size:17px}.subject-linkage{display:flex;gap:8px 16px;flex-wrap:wrap}.subject-reasons{margin:0;padding-left:20px;color:#b4232c}.subject-evidence{display:grid;grid-template-columns:1fr 1fr;gap:10px}.subject-evidence figure{display:grid;gap:6px;margin:0}.subject-evidence img{width:100%;max-height:520px;object-fit:contain;background:#eef1f5;border:1px solid #dbe1e8}.subject-evidence figcaption{display:flex;gap:12px}
-@media(max-width:900px){.subject-facts{grid-template-columns:1fr 1fr}.subject-evidence{grid-template-columns:1fr}}
+.subject-verification{display:grid;gap:10px;padding:12px;border:1px solid #c8d2df;border-radius:8px;background:#f8fafc}.subject-verification>header{display:flex;justify-content:space-between;gap:12px}.subject-verification h4{margin:0}.subject-facts{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:8px}.subject-facts>div{display:grid;gap:4px;padding:9px;border:1px solid #dfe5ec;border-radius:6px;background:white}.subject-facts span,.subject-linkage{color:#64748b;font-size:13px}.subject-facts strong{font-size:17px}.subject-linkage{display:flex;gap:8px 16px;flex-wrap:wrap}.subject-reasons{margin:0;padding-left:20px;color:#b4232c}
+@media(max-width:900px){.subject-facts{grid-template-columns:1fr 1fr}}
 .address-live-status{display:grid;gap:8px;padding:12px 14px;border:1px solid #c9d4e2;border-radius:10px;background:rgba(248,250,252,.97);box-shadow:0 6px 20px rgba(31,45,61,.12);backdrop-filter:blur(8px)}
 .live-status-primary,.live-status-counts{display:flex;align-items:center;gap:10px 18px;flex-wrap:wrap;min-width:0}.live-status-primary span{color:#3f4c5c;font-size:13px}.live-status-counts span{padding-right:14px;border-right:1px solid #dbe2ea;color:#637083;font-size:12px}.live-status-counts span:last-child{border-right:0}.live-status-counts strong{color:#1f2d3d;font-size:14px}
 .active-batches{padding:12px}.active-batches>header{display:flex;align-items:center;justify-content:space-between;gap:12px}.active-batches h2{margin:0;font-size:17px}.active-batches header small{display:block;color:#68717d}.active-batch-list{display:grid;grid-template-columns:repeat(auto-fit,minmax(300px,1fr));gap:10px;margin-top:10px}.active-batch-card{display:grid;gap:5px;min-width:0;padding:10px;border:1px solid #dfe6ee;border-radius:8px;background:#fff}.active-batch-card p{margin:0;color:#526071;font-size:13px}.active-batch-heading{display:flex;align-items:center;justify-content:space-between;gap:8px}.active-batch-time{color:#8491a1!important;font-size:11px!important}.active-batches-empty{margin:8px 0 0;color:#68717d}.station-row{display:flex;gap:5px;flex-wrap:wrap}.station-chip{padding:3px 7px;border-radius:999px;background:#eef1f5;color:#5d6978;font-size:11px}.station-chip.is-succeeded{background:#e7f6ec;color:#18773a}.station-chip.is-needs_review,.station-chip.is-needs_login{background:#fff3df;color:#996315}.station-chip.is-failed,.station-chip.is-needs_network{background:#fdeaea;color:#a32929}.row-task-label{color:#3f6f9f!important}.row-preflight-failure{color:#b4232c!important;margin-top:3px}

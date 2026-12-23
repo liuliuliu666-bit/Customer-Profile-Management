@@ -122,12 +122,15 @@ class SearchPage(FakePage):
         super().__init__(body="")
         self.current_value = ""
         self.keyboard = self
+        self.shot_urls = []
         self.company_body, self.officer_body = company_body, officer_body
         self.company_status = "Active"
 
     async def goto(self, url, **_):
         self.url = url
-        if "/companies/" in url and url.rstrip("/").endswith("/officers"):
+        if "/officers?" in url:
+            self.body = self.officer_body
+        elif "/companies/" in url and url.rstrip("/").endswith("/officers"):
             self.body = "Officers\nAVERY SAMPLE Director"
         elif "/officers" in url and "/officers/" in url:
             self.body = "Officer\nAVERY SAMPLE\nCompanies\nSAMPLE LLC Director"
@@ -139,6 +142,7 @@ class SearchPage(FakePage):
         pass
 
     async def screenshot(self, **_):
+        self.shot_urls.append(self.url)
         output = BytesIO()
         Image.new("RGB", (300, 200), "white").save(output, "PNG")
         return output.getvalue()
@@ -551,6 +555,19 @@ class BrowserChallengeTest(TestCase):
         self.assertGreater(browser_evidence.building_occupancy(buildings.getvalue()),
                            browser_evidence.building_occupancy(plain.getvalue()))
 
+    def test_officers_redirect_to_companies_never_saves_company_image(self):
+        class RedirectPage(SearchPage):
+            async def goto(self, url, **kwargs):
+                self.url = "https://opencorporates.com/companies?q=AVERY+SAMPLE"
+                self.body = "Found 1 company"
+
+        page = RedirectPage()
+        result = asyncio.run(browser_evidence.capture_opencorporates_officer(page, "AVERY SAMPLE"))
+        self.assertEqual(result.status, "failed")
+        self.assertIn("Officers", result.reason)
+        self.assertIsNone(result.image)
+        self.assertEqual(page.shot_urls, [])
+
     def test_duplicate_officer_names_need_review_but_single_company_is_valid(self):
         address = {"value": "100 SAMPLE ST, SAMPLE CITY, CA 90000"}
         result = asyncio.run(browser_evidence.capture_opencorporates(SearchPage(), address, "AVERY SAMPLE"))
@@ -591,9 +608,13 @@ class BrowserChallengeTest(TestCase):
         self.assertEqual(company.status, "succeeded")
         self.assertEqual(company.metadata["detail"]["company_number"], "123")
         self.assertEqual(company.metadata["detail"]["status"], "active")
-        self.assertTrue(company.image)
+        self.assertIsNone(company.image)
         officer = asyncio.run(browser_evidence.capture_opencorporates_officer(
             page, "AVERY SAMPLE", company.metadata))
+        self.assertEqual(page.shot_urls, ["https://opencorporates.com/officers?q=AVERY+SAMPLE"])
+        self.assertEqual(officer.url, page.shot_urls[0])
+        self.assertTrue(officer.image)
+        self.assertEqual(officer.metadata["screenshots"], {"officer_search": "captured"})
         self.assertEqual(officer.metadata["person"]["name"], "AVERY SAMPLE")
         self.assertEqual(officer.metadata["officers"]["rows"][0]["role"], "Director")
         decision = subject_verification.decide(
