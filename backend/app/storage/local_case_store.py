@@ -845,8 +845,11 @@ class Store:
                 groups.setdefault(company_key, []).append((detail, person_key, officer))
 
         for entries in groups.values():
-            persons = {person_key for _, person_key, _ in entries}
-            if len(persons) <= 1:
+            person_keys = [person_key for _, person_key, _ in entries]
+            if len(person_keys) <= 1 or all(
+                    recognition._person_names_compatible(left, right)
+                    for index, left in enumerate(person_keys)
+                    for right in person_keys[index + 1:]):
                 continue
             person_names = "、".join(sorted({name for _, _, name in entries}))
             for detail, _, _ in entries:

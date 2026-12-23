@@ -81,6 +81,7 @@ ORGANIZER_LINE = re.compile(r"^ORGANIZERS? (?:NAME|NAMES)?\s*[:.]?\s*(.*)$", re.
 ORGANIZER_SIGNATURE = re.compile(r"ORGANIZER(?:\s+S)?\s*SIGNATURE", re.I)
 EACH_ORGANIZER = re.compile(r"EACH ORGANIZER", re.I)
 SOLE_MEMBER = re.compile(r"\bSOLE\s+(?:MBR|MEMBER)\b", re.I)
+MEMBER_TRAILER = re.compile(r"\s+(?:MBR|MEMBER)\s*$", re.I)
 MANAGED_BY = re.compile(r"(?:MANAGED|GOVERNED)\s+BY\s+(?:ONE\s+MANAGER|ONE\s+MEMBER|"
                         r"MANAGER[- ]MANAGED|MEMBER[- ]MANAGED|MANAGERS?|MEMBERS?)\b[^\n]{0,40}", re.I)
 NAME_COMMA = re.compile(r"[A-Z][A-Z.'’\-]+,\s*[A-Z][A-Z .'’\-]+")
@@ -283,14 +284,17 @@ def responsible_parties(rows):
     """
     for row in rows:
         text = subject.layout_text(row.text).strip()
-        if SOLE_MEMBER.search(text):
-            if value := role_name(SOLE_MEMBER.sub("", text)):
-                yield value, [row]
-                return
-        elif text.startswith("%"):
-            if value := role_name(text.lstrip("% ")):
-                yield value, [row]
-                return
+        # IRS CP575 percentage lines often omit SOLE but retain the MBR/MEMBER
+        # role marker (for example "% ANGELA MANKE MBR"). Remove the role
+        # marker before treating the remaining text as a person name.
+        if not (text.startswith("%") or SOLE_MEMBER.search(text)):
+            continue
+        text = text.lstrip("% ").strip()
+        text = SOLE_MEMBER.sub("", text).strip()
+        text = MEMBER_TRAILER.sub("", text).strip()
+        if value := role_name(text):
+            yield value, [row]
+            return
 
 
 def managements(rows):

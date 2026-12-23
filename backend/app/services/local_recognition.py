@@ -176,8 +176,44 @@ def face_model_directory(originals):
 
 
 def _person_key(value):
-    """Return a stable name key for comparing person evidence without changing display text."""
-    return tuple(sorted(re.findall(r"[A-Z0-9]+", intake_rules.body(value))))
+    """Return a normalized token key for comparing person evidence.
+
+    Role words such as ``MBR`` are metadata around a person's name, not part
+    of the name. Keep the token order-independent so given/surname ordering
+    does not matter, and let the compatibility check below tolerate a source
+    that omits a middle name.
+    """
+    ignored = {"SOLE", "MBR", "MEMBER"}
+    return tuple(sorted(token for token in re.findall(r"[A-Z0-9]+", intake_rules.body(value))
+                        if token not in ignored))
+
+
+def _person_names_compatible(left, right):
+    """Compare two normalized person keys without accepting a different person."""
+    if not left or not right:
+        return False
+    left_tokens, right_tokens = set(left), set(right)
+    if left_tokens == right_tokens:
+        return True
+    if len(left_tokens) < 2 or len(right_tokens) < 2:
+        return False
+    shorter, longer = sorted((left_tokens, right_tokens), key=len)
+    # A source may omit a middle name or one part of a compound surname
+    # (for example ``DANZINE-EDWARDS``), but a different middle initial/name
+    # must still be reviewed as a potential different legal person.
+    return len(shorter) >= 2 and shorter.issubset(longer)
+
+
+def _person_groups_agree(groups):
+    """Return whether every available source has a compatible person key."""
+    groups = [set(group) for group in groups if group]
+    if len(groups) < 2:
+        return True
+    for candidate in groups[0]:
+        if all(any(_person_names_compatible(candidate, other) for other in group)
+               for group in groups[1:]):
+            return True
+    return False
 
 
 def _company_identity_conflict(core, blocked, sheet_officer=""):
@@ -202,8 +238,8 @@ def _company_identity_conflict(core, blocked, sheet_officer=""):
     known = [value for value in (responsible, holder, {sheet} if sheet else set()) if value]
     if len(known) < 2:
         return False
-    # Every available source must share at least one normalized person name.
-    return not set.intersection(*known)
+    # Every available source must agree on the same normalized person name.
+    return not _person_groups_agree(known)
 
 
 def extract_case(materials, texts, today=None, *, read_errors=None, originals=None, ocr=None,

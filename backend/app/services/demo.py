@@ -345,15 +345,49 @@ def label_present(rows, *keywords):
 def mrz_holder(rows):
     """护照机读区先姓后名，用“<”分隔；支持 OCR 空格和常见数字混淆。"""
     fixes = str.maketrans({"0": "O", "1": "I", "2": "Z", "5": "S", "6": "G", "7": "T", "8": "B"})
+    visible_tokens = {
+        token for row in rows
+        if "P<" not in str(row.text).upper()
+        for token in re.findall(r"[A-Z]{2,}", str(row.text).upper())
+    }
     for row in rows:
         # 机读区在拍摄件中可能被 OCR 拆出空格，先按固定字符集还原，再拆姓/名。
         token = re.sub(r"\s+", "", row.text.upper()).translate(fixes)
         match = re.search(r"P<[A-Z]{3}([A-Z<]{5,})", token)
         if not match:
             continue
-        parts = match[1].split("<<")
-        surname = parts[0].replace("<", " ").strip()
-        given = parts[1].replace("<", " ").strip() if len(parts) > 1 else ""
+        field = match[1][:39]
+        separator = field.find("<<")
+        if separator >= 0:
+            before = field[:separator]
+            if "<" not in before:
+                surname = before
+                rest = field[separator + 2:]
+                given = rest.split("<<", 1)[0].replace("<", " ").strip()
+            else:
+                # OCR may lose one angle bracket, or read it as C, in the
+                # surname/given-name separator. Use the first single < and
+                # score the optional leading-C repair against visible name
+                # lines so a legitimate C name is not removed.
+                first = before.find("<")
+                surname = before[:first]
+                given = before[first + 1:].replace("<", " ").strip()
+                if given.startswith("C"):
+                    repaired = given[1:].strip()
+                    raw_names = set(given.split())
+                    repaired_names = set(repaired.split())
+                    if (repaired_names and repaired_names.issubset(visible_tokens)
+                            and not raw_names.issubset(visible_tokens)):
+                        given = repaired
+        else:
+            # A heavily degraded name field still needs a bounded separator;
+            # prefer the first single < and keep the visible-text check.
+            first = field.find("<")
+            if first < 1:
+                continue
+            surname = field[:first]
+            given = field[first + 1:].replace("<", " ").strip()
+        surname = surname.replace("<", " ").strip()
         if surname and given:
             return given + " " + surname, [row]
     return None

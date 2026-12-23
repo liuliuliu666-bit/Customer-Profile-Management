@@ -197,6 +197,43 @@ class CompanySubjectTest(TestCase):
         self.assertEqual(fields["company.organizer"]["sources"][0]["line"], 9)
         self.assertEqual(fields["company.responsible_party"]["sources"][0]["page"], 1)
 
+    def test_percentage_responsible_party_strips_member_suffix(self):
+        rows = [recognition.demo.Region("% AVERY MANKE MBR", 1, 1)]
+        self.assertEqual(list(recognition.case_core_fields.responsible_parties(rows))[0][0],
+                         "AVERY MANKE")
+
+    def test_company_identity_allows_middle_name_omission(self):
+        core = {
+            "responsible_party": [("tax", "ANGELA MANKE MBR")],
+            "holder": [("license", "ANGELA MARIE MANKE")],
+        }
+        self.assertFalse(recognition._company_identity_conflict(
+            core, {}, "ANGELA MARIE MANKE"))
+        compound = {
+            "responsible_party": [("tax", "JAHKORI DOPWELL HALL MBR")],
+            "holder": [("passport", "JAHKORI KENRICK DOPWELL HALL")],
+        }
+        self.assertFalse(recognition._company_identity_conflict(
+            compound, {}, "JAHKORI KENRICK DOPWELL HALL"))
+
+        different = {
+            "responsible_party": [("tax", "ANGELA MANKE MBR")],
+            "holder": [("license", "BLAKE DIFFERENT")],
+        }
+        self.assertTrue(recognition._company_identity_conflict(
+            different, {}, "BLAKE DIFFERENT"))
+
+    def test_passport_mrz_recovers_damaged_name_separator(self):
+        rows = [
+            recognition.demo.Region("PASSPORT", 1, 1),
+            recognition.demo.Region("BURKE", 1, 2),
+            recognition.demo.Region("LAWRENCE REED", 1, 3),
+            recognition.demo.Region(
+                "P<USABURKE<CLAWRENCE<REED<<CC<<<<<<<<R<A<<<<", 1, 4),
+        ]
+        self.assertEqual(recognition.demo.mrz_holder(rows)[0],
+                         "LAWRENCE REED BURKE")
+
     def test_duplicate_company_name_requires_same_archive_legal_person(self):
         """同名档案只有在法人信息一致时才保留自动确认的公司名。"""
         details = [
@@ -217,6 +254,22 @@ class CompanySubjectTest(TestCase):
                                  ("", "conflict", "archive"))
                 self.assertTrue(any(item["code"] == "duplicate_company_identity_conflict"
                                     for item in detail["validations"]))
+
+    def test_duplicate_company_name_accepts_omitted_middle_name(self):
+        details = [
+            {"case": {"case_no": "20261222001", "sheet_officer": "SARAH RIVERA"},
+             "fields": [{"key": "company.name", "value": "AMAMELO LLC", "status": "extracted"},
+                        {"key": "officer.name", "value": "SARAH RIVERA"}],
+             "validations": [], "summary": {"errors": 0}},
+            {"case": {"case_no": "20261222002", "sheet_officer": "SARAH MICHELLE RIVERA"},
+             "fields": [{"key": "company.name", "value": "AMAMELO LLC", "status": "extracted"},
+                        {"key": "officer.name", "value": "SARAH MICHELLE RIVERA"}],
+             "validations": [], "summary": {"errors": 0}},
+        ]
+        cases.Store._annotate_duplicate_company_identity(details)
+        for detail in details:
+            self.assertEqual(detail["fields"][0]["value"], "AMAMELO LLC")
+            self.assertEqual(detail["fields"][0]["status"], "extracted")
     def test_company_name_waits_for_legal_person_consistency(self):
         """章程/EIN给出的公司名不能越过法人证件与税务责任人的冲突。"""
         tax = ["INTERNAL REVENUE SERVICE", "EIN: 99-0012345", "EXAMPLE TERRACE SERVICES LLC",
