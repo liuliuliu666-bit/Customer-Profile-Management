@@ -148,7 +148,11 @@ def list_reviews(store, user, query, *, all_results=False):
     with store.db() as db:
         rows = db.execute(f"""SELECT c.*,a.username FROM cases c JOIN accounts a ON a.id=c.owner_id
                               WHERE ({scope}) AND c.deleted_at IS NULL
-                              ORDER BY c.created_at DESC,c.case_no""", params).fetchall()
+                              -- 日流水号兼容历史两位和第 1000 号，自定义编号仍按文本排序。
+                              ORDER BY substr(c.case_no, 1, 8),
+                                       CASE WHEN c.case_no NOT GLOB '*[^0-9]*' AND length(c.case_no) BETWEEN 10 AND 17
+                                            THEN CAST(substr(c.case_no, 9) AS INTEGER) END,
+                                       c.case_no""", params).fetchall()
         _, config_state = _config_state(db)
         items = [_item(store, db, row, config_state) for row in rows]
     statuses = set(query.get("status", "").split(",")) if query.get("status") else set(DEFAULT_STATES)

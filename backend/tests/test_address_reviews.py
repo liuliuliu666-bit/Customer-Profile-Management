@@ -138,6 +138,22 @@ class AddressReviewTest(TestCase):
             self.assertIsNotNone(archived)
             self.assertIsNotNone(archived["deleted_at"])
 
+    def test_case_number_order_is_shared_by_pages_and_batch_preview(self):
+        with temporary_directory() as directory:
+            store, owner, _, _ = self.store(directory)
+            numbers = ["2026010102", "20260101101", "202601011000", "20260102001"]
+            # 建档顺序与编号不同，历史两位和四位流水号都应按数值排序。
+            for number in (numbers[2], numbers[1], numbers[0], numbers[3]):
+                store.store_upload(owner, payload(company=f"SAMPLE {number} LLC"), number=number, kind="client")
+                store.recognize(store.claim())
+            query = {"status": "all", "limit": "2"}
+            first = address_reviews.list_reviews(store, owner, query)
+            second = address_reviews.list_reviews(store, owner, {**query, "offset": "2"})
+            full = address_reviews.list_reviews(store, owner, query, all_results=True)
+            self.assertEqual([item["case_no"] for item in first["items"]], numbers[:2])
+            self.assertEqual([item["case_no"] for item in second["items"]], numbers[2:])
+            self.assertEqual([item["case_no"] for item in full["items"]], numbers)
+
     def test_other_user_404_and_filters_are_scoped(self):
         with temporary_directory() as directory:
             store, owner, other, admin = self.store(directory)
