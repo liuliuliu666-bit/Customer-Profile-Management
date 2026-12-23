@@ -5,7 +5,7 @@
  */
 import { computed, nextTick, onBeforeUnmount, reactive, ref } from "vue";
 import { useRoute, useRouter } from "vue-router";
-import { ElMessage } from "element-plus";
+import { ElDropdown, ElDropdownItem, ElDropdownMenu, ElMessage } from "element-plus";
 import {
   BondHttpError, type AddressEvidenceActivity, type AddressEvidenceActivityBatch,
   type AddressEvidenceBatch, type AddressControlPreview, type AddressControlReceipt,
@@ -64,7 +64,7 @@ const evidenceTop = ref<HTMLElement | null>(null);
 const evidenceAutoStarting = ref(false);
 const evidenceActivity = ref<AddressEvidenceActivity | null>(null);
 const activityLoading = ref(false);
-const controlScope = ref<AddressEvidenceControlScope>("selected");
+const showActivity = ref(false);
 const controlStopMessage = ref("");
 const rowPreflight = reactive<Record<string, AddressEvidencePreflight>>({});
 const rowBusy = ref<Set<string>>(new Set());
@@ -120,6 +120,15 @@ const challengeWaits = computed(() => (evidenceActivity.value?.batches || []).fl
 const activitySummary = computed(() => evidenceActivity.value?.summary || {
   active_batches: 0, next_case_no: null, waiting_network: 0, completed: 0, succeeded: 0,
   needs_review: 0, failed: 0, waiting_login: 0, waiting_takeover: 0, remaining: 0,
+});
+// 空闲时只保留详情入口，异常提示和停止操作不随详情折叠。
+const showSummary = computed(() => {
+  const activity = evidenceActivity.value;
+  const summary = activitySummary.value;
+  return autoReceipt.value || controlStopMessage.value || workerMaintenance.value ||
+    activity?.worker.healthy === false || activity?.batches.length || summary.remaining ||
+    summary.failed || summary.waiting_login || summary.waiting_network ||
+    activity?.queue_counts.paused || activity?.queue_counts.waiting_takeover;
 });
 const activeBatchIds = computed(() =>
   (evidenceActivity.value?.batches || []).map(batch => "#" + batch.id).join("、") || "无");
@@ -814,22 +823,70 @@ onBeforeUnmount(() => {
 <template>
   <section class="address-page">
     <header class="address-head">
-      <div><h1>地址核验</h1><p>只比较同一公司 EIN 税号信与章程/登记材料主要办公地址。</p></div>
+      <div class="address-title">
+        <h1>地址核验</h1>
+        <span>共 {{ total }} 档</span>
+        <span v-if="!canAuto && autoEnabled">自动采集已开启</span>
+        <el-button link type="primary" :aria-expanded="showActivity" aria-controls="address-activity"
+          @click="showActivity = !showActivity">{{ showActivity ? "收起详情" : "采集详情" }} {{ showActivity ? "⌃" : "⌄" }}</el-button>
+      </div>
       <div class="address-head-actions">
-        <el-button v-if="canAuto" size="large" class="address-auto-master"
-          :type="autoEnabled ? 'danger' : 'primary'"
+        <el-button v-if="canAuto" class="address-auto-master"
+          :type="autoEnabled ? 'danger' : 'default'" plain
+          title="只控制后续自动入队，手动批次单独停止"
           :loading="autoBusy"
           :disabled="autoEnabled === null"
           :aria-pressed="autoEnabled === true"
           @click="toggleAuto(!autoEnabled)">
           {{ autoEnabled === null ? "等待自动采集状态" : autoEnabled ? "关闭自动采集" : "开启自动采集" }}
         </el-button>
-        <el-button v-if="admin" @click="settingsOpen = true">Smarty 设置</el-button>
-        <el-button v-if="canCollect" :disabled="!selectedRows.length" @click="prepareBatch(false)">Smarty API 选中 {{ selectedRows.length || "" }}</el-button>
-        <el-button v-if="canCollect" @click="prepareBatch(true)">Smarty API 筛选结果</el-button>
+        <el-dropdown v-if="canCollect" trigger="click" @command="prepareEvidenceBatch">
+          <el-button type="primary" :disabled="loading" :loading="evidenceBatchBusy">
+            批量采集{{ selectedRows.length ? " (" + selectedRows.length + ")" : "" }} ▾
+          </el-button>
+          <template #dropdown>
+            <el-dropdown-menu>
+              <el-dropdown-item command="selected" :disabled="!selectedRows.length">当前选中（{{ selectedRows.length }}）</el-dropdown-item>
+              <el-dropdown-item command="current_page">当前页</el-dropdown-item>
+              <el-dropdown-item command="first_five_pages">前五页</el-dropdown-item>
+              <el-dropdown-item command="all_filtered">全部筛选结果（{{ total }}）</el-dropdown-item>
+            </el-dropdown-menu>
+          </template>
+        </el-dropdown>
+        <el-dropdown trigger="click">
+          <el-button :loading="cleaning">更多 ▾</el-button>
+          <template #dropdown>
+            <el-dropdown-menu>
+              <el-dropdown-item v-if="canCollect" :disabled="!selectedRows.length" @click="prepareBatch(false)">Smarty API 核验选中档案</el-dropdown-item>
+              <el-dropdown-item v-if="canCollect" @click="prepareBatch(true)">Smarty API 核验筛选结果</el-dropdown-item>
+              <el-dropdown-item v-if="admin" @click="settingsOpen = true">Smarty 设置</el-dropdown-item>
+              <el-dropdown-item :divided="canCollect || admin" :disabled="loading || cleaning" @click="cleanupInaccessible">清理不可访问</el-dropdown-item>
+            </el-dropdown-menu>
+          </template>
+        </el-dropdown>
       </div>
     </header>
-    <section class="address-live-status" aria-label="地址采集实时状态">
+    <div v-if="showSummary"
+      class="collection-summary" role="status">
+      <span v-if="autoReceipt">{{ autoReceipt }}</span>
+      <span v-if="controlStopMessage">{{ controlStopMessage }}</span>
+      <span v-if="workerMaintenance">开启后新任务会入队，Worker 恢复后才开始采集。</span>
+      <span v-else-if="evidenceActivity?.worker.healthy === false">采集服务{{ workerLabel }}</span>
+      <span v-if="runningCases.length">正在采集 {{ runningCases[0].caseNo }}</span>
+      <span v-if="evidenceActivity?.batches.length || activitySummary.remaining">
+        已完成 {{ activitySummary.completed }} · 剩余 {{ activitySummary.remaining }}
+      </span>
+      <strong v-if="activitySummary.waiting_login">等待登录 {{ activitySummary.waiting_login }}</strong>
+      <strong v-if="activitySummary.waiting_network">等待网络 {{ activitySummary.waiting_network }}</strong>
+      <strong v-if="activitySummary.failed">失败 {{ activitySummary.failed }}</strong>
+      <strong v-if="evidenceActivity?.queue_counts.paused">暂停 {{ evidenceActivity.queue_counts.paused }}</strong>
+      <strong v-if="evidenceActivity?.queue_counts.waiting_takeover">等待接管 {{ evidenceActivity.queue_counts.waiting_takeover }}</strong>
+      <el-button v-for="group in (canCollect ? controlBatches : [])" :key="group.id" size="small" type="danger" plain
+        :loading="stopBusy === group.id" @click="stopControlBatch(group.id)">
+        停止控制组 {{ group.batches.map(batch => "#" + batch.id).join("、") }}
+      </el-button>
+    </div>
+    <section v-show="showActivity" id="address-activity" class="address-live-status" aria-label="地址采集实时状态">
       <div class="live-status-primary">
         <el-tag :type="autoEnabled ? 'success' : 'info'" effect="dark">
           自动采集：{{ autoEnabled === null ? "状态未读取" : autoEnabled ? "已开启" : "已关闭" }}
@@ -844,8 +901,6 @@ onBeforeUnmount(() => {
         </span>
         <span>下一档 {{ activitySummary.next_case_no || "—" }}</span>
       </div>
-      <p v-if="autoReceipt" role="status">{{ autoReceipt }}</p>
-      <p v-if="workerMaintenance">开启后新任务会入队，Worker 恢复后才开始采集。</p>
       <div class="live-status-counts">
         <span>完成 <strong>{{ activitySummary.completed }}</strong></span>
         <span>成功 <strong>{{ activitySummary.succeeded }}</strong></span>
@@ -882,7 +937,7 @@ onBeforeUnmount(() => {
         </article>
       </div>
     </section>
-    <section class="active-batches archive-card" v-loading="activityLoading">
+    <section v-if="showActivity" class="active-batches archive-card" v-loading="activityLoading">
       <header>
         <div>
           <h2>当前批次</h2>
@@ -890,15 +945,8 @@ onBeforeUnmount(() => {
         </div>
         <div>
           <el-button size="small" @click="loadEvidenceActivity">刷新批次</el-button>
-          <span v-if="controlStopMessage" class="control-stopped">{{ controlStopMessage }}</span>
         </div>
       </header>
-      <div v-for="group in controlBatches" :key="group.id">
-        <el-button v-if="canCollect" size="small" type="danger" plain
-          :loading="stopBusy === group.id" @click="stopControlBatch(group.id)">
-          停止控制组 {{ group.batches.map(batch => "#" + batch.id).join("、") }}
-        </el-button>
-      </div>
       <div v-if="evidenceActivity?.batches.length" class="active-batch-list">
         <article v-for="batch in evidenceActivity.batches" :key="batch.id" class="active-batch-card">
           <div class="active-batch-heading">
@@ -923,22 +971,11 @@ onBeforeUnmount(() => {
       </div>
       <p v-else class="active-batches-empty">当前没有活动批次。</p>
     </section>
-    <section v-if="canCollect" class="batch-controls archive-card">
-      <div>
-        <strong>显式地址采集</strong>
-        <small>全局自动采集开关只控制未来自动入队；此控制栏启动的批次独立停止。</small>
-      </div>
-      <el-select v-model="controlScope" aria-label="采集范围">
-        <el-option label="当前选中" value="selected" />
-        <el-option label="当前页" value="current_page" />
-        <el-option label="前五页" value="first_five_pages" />
-        <el-option label="全部筛选结果" value="all_filtered" />
-      </el-select>
-      <el-button type="primary" :loading="evidenceBatchBusy" @click="prepareEvidenceBatch(controlScope)">
-        开始本次批次
-      </el-button>
-    </section>
-    <div class="address-counts">
+    <div v-if="showActivity" class="address-counts">
+      <span>仅比较同一公司 EIN 税号信与章程或登记材料中的主要办公地址。</span>
+      <span>自动采集只控制后续自动入队，手动批次单独停止。</span>
+    </div>
+    <div v-if="showActivity" class="address-counts">
       <span>待复核 {{ counts.review || 0 }}</span><span>外部无效 {{ counts.invalid || 0 }}</span>
       <span>排队 {{ (counts.queued || 0) + (counts.running || 0) }}</span><span>明确不同 {{ counts.different || 0 }}</span>
     </div>
@@ -953,7 +990,7 @@ onBeforeUnmount(() => {
         <el-option label="排队/核验中" value="queued,running" /><el-option label="未配置" value="not_configured" />
         <el-option label="文件间不同" value="different" />
       </el-select>
-      <el-button type="primary" native-type="submit">查询</el-button><el-button @click="reset">重置</el-button><el-button :loading="cleaning" :disabled="loading" @click="cleanupInaccessible">清理不可访问</el-button>
+      <el-button type="primary" native-type="submit">查询</el-button><el-button text @click="reset">重置</el-button>
     </form>
     <p v-if="error" class="address-error" role="alert">{{ error }}</p>
     <div class="address-workspace">
@@ -961,13 +998,13 @@ onBeforeUnmount(() => {
         <el-table ref="tableRef" v-loading="loading" :data="items" row-key="case_no" height="640" @row-click="open"
           @selection-change="selectionChanged">
           <el-table-column type="selection" width="42" />
-          <el-table-column label="档案" min-width="220">
+          <el-table-column label="档案" min-width="150">
             <template #default="{ row }"><strong>{{ row.company_name || row.case_no }}</strong><small>{{ row.case_no }} · {{ row.company_state || "州未知" }}</small></template>
           </el-table-column>
           <el-table-column label="状态" width="96">
             <template #default="{ row }"><el-tag :type="row.status === 'different' || row.status === 'invalid' ? 'danger' : ['same', 'valid_commercial', 'valid_noncommercial'].includes(row.status) ? 'success' : 'warning'">{{ statusLabels[row.status] }}</el-tag></template>
           </el-table-column>
-          <el-table-column label="采集" min-width="164">
+          <el-table-column label="采集" width="110">
             <template #default="{ row }">
               <el-button v-if="canCollect" size="small" type="primary" plain
                 :loading="rowBusy.has(row.case_no)" @click="collectThisCase(row, $event)">
@@ -1367,7 +1404,18 @@ onBeforeUnmount(() => {
 
 <style scoped>
 .address-pagination { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-top: 8px; }
-.address-page{display:grid;gap:12px}.address-head{display:flex;justify-content:space-between;align-items:end;gap:12px}.address-head h1{margin:0}.address-head p{margin:4px 0 0;color:#68717d}.address-head-actions{display:flex;gap:8px;flex-wrap:wrap}.address-auto-master{min-width:168px;height:44px;font-size:16px;font-weight:700}.address-counts{display:flex;gap:16px;font-size:13px;color:#4b5563}.address-filters{display:grid;grid-template-columns:minmax(180px,1fr) 120px 180px auto auto;gap:8px}.address-workspace{display:grid;grid-template-columns:minmax(300px,.8fr) minmax(420px,1.2fr);gap:12px}.address-list,.address-detail{padding:12px}.address-list small,.address-detail small{display:block;color:#68717d}.address-detail header{display:flex;justify-content:space-between}.address-evidence{display:grid;grid-template-columns:1fr 1fr;gap:10px;margin:10px 0}.address-image{position:relative;aspect-ratio:4/3;background:#eef1f5;overflow:hidden}.address-image img{width:100%;height:100%;object-fit:contain}.address-image i{position:absolute;border:2px solid #d94841;background:#d9484133}.address-error,.address-changed,.address-missing{background:#fff3df;border-left:3px solid #d98a20;padding:8px}.address-review-form{display:grid;gap:8px;border-top:1px solid #dfe3e8;padding-top:10px}.address-empty{padding:80px 20px;text-align:center;color:#68717d}.preview-note{color:#68717d}.batch-summary{display:flex;justify-content:space-between;margin-bottom:10px}@media(max-width:900px){.address-head{align-items:start;flex-direction:column}.address-auto-master{width:100%}.address-filters{grid-template-columns:1fr 1fr}.address-workspace{grid-template-columns:1fr}.address-evidence{grid-template-columns:1fr}}
+.address-page { display:grid; gap:12px; min-width:0 }
+.address-head,.address-title,.address-head-actions,.collection-summary,.address-counts {
+  display:flex; align-items:center; gap:10px; flex-wrap:wrap;
+}
+.address-head { justify-content:space-between }
+.address-title h1 { margin:0; font-size:24px }
+.address-title span,.address-counts { font-size:13px; color:#58677c }
+.collection-summary { position:sticky; top:0; z-index:12; padding:9px 14px; background:#edf4ff; color:#28496e; border-radius:8px; font-size:13px }
+.collection-summary strong { color:#a04e0b }
+.address-filters { display:grid; grid-template-columns:minmax(160px,1fr) 120px 180px auto auto; gap:8px }
+.address-filters .el-button { margin:0 }
+.address-workspace{display:grid;grid-template-columns:minmax(300px,.8fr) minmax(420px,1.2fr);gap:12px}.address-list,.address-detail{padding:12px}.address-list small,.address-detail small{display:block;color:#68717d}.address-detail header{display:flex;justify-content:space-between}.address-evidence{display:grid;grid-template-columns:1fr 1fr;gap:10px;margin:10px 0}.address-image{position:relative;aspect-ratio:4/3;background:#eef1f5;overflow:hidden}.address-image img{width:100%;height:100%;object-fit:contain}.address-image i{position:absolute;border:2px solid #d94841;background:#d9484133}.address-error,.address-changed,.address-missing{background:#fff3df;border-left:3px solid #d98a20;padding:8px}.address-review-form{display:grid;gap:8px;border-top:1px solid #dfe3e8;padding-top:10px}.address-empty{padding:80px 20px;text-align:center;color:#68717d}.preview-note{color:#68717d}.batch-summary{display:flex;justify-content:space-between;margin-bottom:10px}@media(max-width:900px){.address-head{align-items:start;flex-direction:column}.address-filters{grid-template-columns:1fr 1fr}.address-workspace{grid-template-columns:1fr}.address-evidence{grid-template-columns:1fr}}
 .smarty-box{display:grid;gap:8px;border:1px solid #d9e0e8;border-radius:6px;padding:10px;margin:10px 0}.smarty-box h3{margin:0}.smarty-box label{display:grid;gap:4px}.smarty-actions{display:flex;align-items:center;gap:8px}.smarty-checks{display:grid;gap:5px;margin:0}.smarty-checks div{display:grid;grid-template-columns:180px 1fr;gap:8px}.smarty-checks dt,.smarty-checks dd{margin:0}
 .evidence-box{display:grid;gap:10px;border:1px solid #d9e0e8;border-radius:8px;padding:12px;margin:10px 0;scroll-margin-top:12px}.evidence-heading{display:flex;justify-content:space-between;gap:12px}.evidence-heading h3,.evidence-heading small{margin:0}.evidence-heading strong{display:block;margin:4px 0;font-size:16px;color:#263442}.evidence-session{display:flex;align-items:center;gap:6px;flex-wrap:wrap;justify-content:flex-end}.evidence-progress{display:grid;grid-template-columns:minmax(180px,1fr) auto auto;align-items:center;gap:12px;padding:8px 10px;background:#f5f7fa;font-size:12px;color:#596574}.evidence-actions{display:flex;align-items:center;gap:8px}.evidence-actions span{color:#68717d;font-size:12px}.evidence-loading{min-height:80px;display:grid;place-items:center;background:#eef1f5}.evidence-groups{display:grid;grid-template-columns:1fr;gap:12px}.evidence-group{display:flex;flex-direction:column;gap:7px;border:1px solid #e1e5ea;border-radius:6px;padding:10px;min-width:0}.evidence-group header{display:flex;justify-content:space-between;align-items:center}.evidence-image-frame{display:grid;place-items:center;width:100%;aspect-ratio:16/10;max-height:min(72vh,760px);overflow:hidden;border:0;border-radius:5px;background:#eef1f5;padding:0}.evidence-image-frame img{width:100%;height:100%;object-fit:contain}.evidence-placeholder{color:#68717d;font-size:13px}.evidence-result{font-weight:600;margin:0}.evidence-group-actions{display:flex;gap:4px;align-items:center;flex-wrap:wrap}.evidence-upload{display:inline-flex;padding:5px 11px;border:1px solid #dcdfe6;border-radius:4px;cursor:pointer;font-size:12px}.evidence-links{display:flex;gap:10px}.evidence-note{background:#eef5ff;padding:5px}.evidence-history{max-height:160px;overflow:auto;font-size:12px;padding-left:20px}.evidence-zoom-image{display:block;max-width:100%;max-height:82vh;margin:auto;object-fit:contain}
 @media(max-width:900px){.evidence-heading{flex-direction:column}.evidence-session{justify-content:flex-start}.evidence-progress{grid-template-columns:1fr}.evidence-actions{align-items:flex-start;flex-direction:column}.evidence-image-frame{max-height:60vh}}
@@ -1375,8 +1423,8 @@ onBeforeUnmount(() => {
 .evidence-count{margin:0;font-weight:600}.evidence-candidates{margin:0;padding-left:20px;font-size:12px;color:#4b5563}
 .subject-verification{display:grid;gap:10px;padding:12px;border:1px solid #c8d2df;border-radius:8px;background:#f8fafc}.subject-verification>header{display:flex;justify-content:space-between;gap:12px}.subject-verification h4{margin:0}.subject-facts{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:8px}.subject-facts>div{display:grid;gap:4px;padding:9px;border:1px solid #dfe5ec;border-radius:6px;background:white}.subject-facts span,.subject-linkage{color:#64748b;font-size:13px}.subject-facts strong{font-size:17px}.subject-linkage{display:flex;gap:8px 16px;flex-wrap:wrap}.subject-reasons{margin:0;padding-left:20px;color:#b4232c}.subject-evidence{display:grid;grid-template-columns:1fr 1fr;gap:10px}.subject-evidence figure{display:grid;gap:6px;margin:0}.subject-evidence img{width:100%;max-height:520px;object-fit:contain;background:#eef1f5;border:1px solid #dbe1e8}.subject-evidence figcaption{display:flex;gap:12px}
 @media(max-width:900px){.subject-facts{grid-template-columns:1fr 1fr}.subject-evidence{grid-template-columns:1fr}}
-.address-live-status{position:sticky;top:0;z-index:12;display:grid;gap:8px;padding:12px 14px;border:1px solid #c9d4e2;border-radius:10px;background:rgba(248,250,252,.97);box-shadow:0 6px 20px rgba(31,45,61,.12);backdrop-filter:blur(8px)}
+.address-live-status{display:grid;gap:8px;padding:12px 14px;border:1px solid #c9d4e2;border-radius:10px;background:rgba(248,250,252,.97);box-shadow:0 6px 20px rgba(31,45,61,.12);backdrop-filter:blur(8px)}
 .live-status-primary,.live-status-counts{display:flex;align-items:center;gap:10px 18px;flex-wrap:wrap;min-width:0}.live-status-primary span{color:#3f4c5c;font-size:13px}.live-status-counts span{padding-right:14px;border-right:1px solid #dbe2ea;color:#637083;font-size:12px}.live-status-counts span:last-child{border-right:0}.live-status-counts strong{color:#1f2d3d;font-size:14px}
-.active-batches,.batch-controls{padding:12px}.active-batches>header,.batch-controls{display:flex;align-items:center;justify-content:space-between;gap:12px}.active-batches h2{margin:0;font-size:17px}.active-batches header small,.batch-controls small{display:block;color:#68717d}.active-batch-list{display:grid;grid-template-columns:repeat(auto-fit,minmax(300px,1fr));gap:10px;margin-top:10px}.active-batch-card{display:grid;gap:5px;min-width:0;padding:10px;border:1px solid #dfe6ee;border-radius:8px;background:#fff}.active-batch-card p{margin:0;color:#526071;font-size:13px}.active-batch-heading{display:flex;align-items:center;justify-content:space-between;gap:8px}.active-batch-time{color:#8491a1!important;font-size:11px!important}.active-batches-empty{margin:8px 0 0;color:#68717d}.station-row{display:flex;gap:5px;flex-wrap:wrap}.station-chip{padding:3px 7px;border-radius:999px;background:#eef1f5;color:#5d6978;font-size:11px}.station-chip.is-succeeded{background:#e7f6ec;color:#18773a}.station-chip.is-needs_review,.station-chip.is-needs_login{background:#fff3df;color:#996315}.station-chip.is-failed,.station-chip.is-needs_network{background:#fdeaea;color:#a32929}.control-stopped{padding:5px 9px;border-radius:999px;background:#e8f6ec;color:#19743b;font-size:12px;font-weight:700}.batch-controls{flex-wrap:wrap}.batch-controls>div{min-width:260px;flex:1}.batch-controls .el-select{width:180px}.row-task-label{color:#3f6f9f!important}.row-preflight-failure{color:#b4232c!important;margin-top:3px}
-@media(max-width:700px){.address-live-status{position:sticky;top:0;padding:9px}.live-status-primary,.live-status-counts{gap:6px 10px;overflow-wrap:anywhere}.live-status-counts span{padding-right:8px}.active-batch-list{grid-template-columns:1fr}.active-batches>header,.batch-controls{align-items:flex-start;flex-direction:column}.batch-controls .el-select{width:100%}.batch-controls .el-button{width:100%;margin-left:0}}
+.active-batches{padding:12px}.active-batches>header{display:flex;align-items:center;justify-content:space-between;gap:12px}.active-batches h2{margin:0;font-size:17px}.active-batches header small{display:block;color:#68717d}.active-batch-list{display:grid;grid-template-columns:repeat(auto-fit,minmax(300px,1fr));gap:10px;margin-top:10px}.active-batch-card{display:grid;gap:5px;min-width:0;padding:10px;border:1px solid #dfe6ee;border-radius:8px;background:#fff}.active-batch-card p{margin:0;color:#526071;font-size:13px}.active-batch-heading{display:flex;align-items:center;justify-content:space-between;gap:8px}.active-batch-time{color:#8491a1!important;font-size:11px!important}.active-batches-empty{margin:8px 0 0;color:#68717d}.station-row{display:flex;gap:5px;flex-wrap:wrap}.station-chip{padding:3px 7px;border-radius:999px;background:#eef1f5;color:#5d6978;font-size:11px}.station-chip.is-succeeded{background:#e7f6ec;color:#18773a}.station-chip.is-needs_review,.station-chip.is-needs_login{background:#fff3df;color:#996315}.station-chip.is-failed,.station-chip.is-needs_network{background:#fdeaea;color:#a32929}.row-task-label{color:#3f6f9f!important}.row-preflight-failure{color:#b4232c!important;margin-top:3px}
+@media(max-width:700px){.address-live-status{padding:9px}.live-status-primary,.live-status-counts{gap:6px 10px;overflow-wrap:anywhere}.live-status-counts span{padding-right:8px}.active-batch-list{grid-template-columns:1fr}.active-batches>header{align-items:flex-start;flex-direction:column}.address-filters .el-select{grid-column:1/-1}}
 </style>

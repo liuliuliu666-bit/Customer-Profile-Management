@@ -69,6 +69,19 @@ test("address review exposes live worker, active batch, row preflight and scoped
   assert.match(addressSource, /station-chip/);
 });
 
+test("compact address toolbar keeps scope previews and urgent actions accessible", () => {
+  assert.match(addressSource, /const showActivity = ref\(false\)/);
+  assert.match(addressSource, /@command="prepareEvidenceBatch"/);
+  for (const scope of ["selected", "current_page", "first_five_pages", "all_filtered"]) {
+    assert.ok(addressSource.includes('command="' + scope + '"'));
+  }
+  assert.match(addressSource, /command="selected" :disabled="!selectedRows.length"/);
+  assert.match(addressSource, /v-if="showSummary"[\s\S]*?stopControlBatch\(group.id\)[\s\S]*?v-show="showActivity"/);
+  assert.match(addressSource, /v-if="challengeWaits.length"/);
+  assert.match(addressSource, /@click="prepareBatch\(false\)"/);
+  assert.match(addressSource, /@click="prepareBatch\(true\)"/);
+});
+
 test("address review can clean inaccessible rows from the list", () => {
   assert.match(addressSource, /清理不可访问/);
   assert.match(addressSource, /cleanupInaccessible/);
