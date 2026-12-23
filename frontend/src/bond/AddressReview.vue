@@ -59,7 +59,11 @@ const evidenceBatch = ref<AddressEvidenceBatch | null>(null);
 const evidenceBatchOpen = ref(false);
 const evidenceBatchBusy = ref(false);
 const controlReceipt = ref<AddressControlReceipt | null>(null);
-const stopBusy = ref("");
+const stopBusy = ref(false);
+const stopOpen = ref(false);
+const stopChoice = ref("");
+const stopOptions = ref<{ key: string; label: string; ids: number[]; group?: string }[]>([]);
+const stopTarget = computed(() => stopOptions.value.find(option => option.key === stopChoice.value));
 const evidenceTop = ref<HTMLElement | null>(null);
 const evidenceAutoStarting = ref(false);
 const evidenceActivity = ref<AddressEvidenceActivity | null>(null);
@@ -526,19 +530,69 @@ async function createEvidenceBatch() {
   }
 }
 
-async function stopControlBatch(group: string) {
-  if (stopBusy.value) return;
-  stopBusy.value = group;
+// 打开时固定批次编号，避免轮询期间新启动的任务被“全部停止”误选。
+function openStopDialog() {
+  const batches = evidenceActivity.value?.batches || [];
+  if (!canCollect.value || !batches.length || stopBusy.value) return;
+  stopOptions.value = batches.map(batch => ({
+    key: String(batch.id), ids: [batch.id],
+    label: "#" + batch.id + " · " + batchOriginLabel(batch) + " · " + batchStatusLabel(batch.status)
+      + " · " + (batch.total === 1 ? batch.items[0]?.case_no || "单档" : batch.total + " 档"),
+  }));
+  for (const group of controlBatches.value) {
+    if (group.batches.length < 2) continue;
+    const ids = group.batches.map(batch => batch.id);
+    stopOptions.value.push({ key: "group-" + group.id, group: group.id, ids,
+      label: "停止控制组 " + ids.map(id => "#" + id).join("、") });
+  }
+  if (batches.length > 1) {
+    stopOptions.value.push({ key: "all", ids: batches.map(batch => batch.id),
+      label: "全部可见批次（" + batches.length + " 个）" });
+  }
+  stopChoice.value = batches.length === 1 ? String(batches[0].id) : "";
+  stopOpen.value = true;
+}
+
+async function stopCollection() {
+  const target = stopTarget.value;
+  if (!target || !canCollect.value || stopBusy.value) return;
+  stopBusy.value = true;
+  const stopped: number[] = [];
+  const failed: number[] = [];
   try {
-    const stopped = await api.stopAddressEvidenceControl(group);
-    controlStopMessage.value = stopped.batch_ids.length
-      ? "已停止 " + stopped.batch_ids.map(id => "#" + id).join("、")
-      : "该控制组已结束";
+    if (target.group) {
+      const result = await api.stopAddressEvidenceControl(target.group);
+      stopped.push(...result.batch_ids);
+    } else {
+      // 逐批沿用现有权限与审计接口，单批失败不阻断其余批次。
+      for (const id of target.ids) {
+        try {
+          const result = await api.commandAddressEvidenceBatch(id, "cancel");
+          if (result.status === "cancelled") stopped.push(id);
+          else if (result.status !== "succeeded") failed.push(id);
+        } catch {
+          failed.push(id);
+        }
+      }
+    }
+    const local = evidenceBatch.value;
+    if (local && target.ids.includes(local.id) && !failed.includes(local.id)) {
+      if (evidenceTimer) clearTimeout(evidenceTimer);
+      evidenceBatchActive?.abort();
+      evidenceBatch.value = null;
+    }
+    controlStopMessage.value = stopped.length ? "已停止 " + stopped.map(id => "#" + id).join("、")
+      : failed.length ? "" : "所选批次已结束";
+    if (failed.length) {
+      controlStopMessage.value += " 未能停止 " + failed.map(id => "#" + id).join("、") + "，请刷新后重试";
+    }
+    stopOpen.value = false;
     await loadEvidenceActivity();
+    if (selected.value) await loadEvidence(selected.value.item.case_no, false);
   } catch (failure) {
-    ElMessage.error(failure instanceof Error ? failure.message : "停止批次失败");
+    ElMessage.error(failure instanceof Error ? failure.message : "停止采集失败");
   } finally {
-    stopBusy.value = "";
+    stopBusy.value = false;
   }
 }
 
@@ -900,10 +954,8 @@ onBeforeUnmount(() => {
       <strong v-if="activitySummary.failed">失败 {{ activitySummary.failed }}</strong>
       <strong v-if="evidenceActivity?.queue_counts.paused">暂停 {{ evidenceActivity.queue_counts.paused }}</strong>
       <strong v-if="evidenceActivity?.queue_counts.waiting_takeover">等待接管 {{ evidenceActivity.queue_counts.waiting_takeover }}</strong>
-      <el-button v-for="group in (canCollect ? controlBatches : [])" :key="group.id" size="small" type="danger" plain
-        :loading="stopBusy === group.id" @click="stopControlBatch(group.id)">
-        停止控制组 {{ group.batches.map(batch => "#" + batch.id).join("、") }}
-      </el-button>
+      <el-button v-if="canCollect && evidenceActivity?.batches.length" type="danger" plain
+        :loading="stopBusy" @click="openStopDialog">停止采集</el-button>
     </div>
     <section v-show="showActivity" id="address-activity" class="address-live-status" aria-label="地址采集实时状态">
       <div class="live-status-primary">
@@ -1297,6 +1349,21 @@ onBeforeUnmount(() => {
         </template>
       </section>
     </div>
+    <el-dialog v-model="stopOpen" title="停止采集" width="min(460px, 92vw)" :show-close="!stopBusy"
+      :close-on-click-modal="false" :close-on-press-escape="!stopBusy">
+      <el-select v-model="stopChoice" aria-label="停止范围" placeholder="请选择要停止的批次" :disabled="stopBusy">
+        <el-option v-for="option in stopOptions" :key="option.key" :label="option.label" :value="option.key" />
+      </el-select>
+      <p v-if="stopTarget && stopTarget.ids.length > 1" class="stop-batch-ids">
+        {{ stopTarget.ids.map(id => "#" + id).join("、") }}
+      </p>
+      <p>停止所选批次中所有未完成的档案，保留已保存的证据。已发出的站点请求可能稍后结束。</p>
+      <p v-if="autoEnabled">自动采集仍会接收新任务。如需停止自动入队，请另行关闭自动采集。</p>
+      <template #footer>
+        <el-button :disabled="stopBusy" @click="stopOpen = false">返回</el-button>
+        <el-button type="danger" :disabled="!stopTarget" :loading="stopBusy" @click="stopCollection">确认停止</el-button>
+      </template>
+    </el-dialog>
     <el-dialog v-model="previewOpen" title="确认批量外部核验" width="560px">
       <template v-if="preview">
         <el-descriptions :column="2" border>
@@ -1412,8 +1479,8 @@ onBeforeUnmount(() => {
           @click="showChallengeList">查看外站验证待办</el-button>
         <el-button v-if="canTakeover && evidenceBatch?.status === 'needs_network'" :loading="evidenceBatchBusy"
           :disabled="workerMaintenance" type="primary" @click="evidenceBatchCommand('resume')">出口已处理，继续批次</el-button>
-        <el-button v-if="evidenceBatch && !['succeeded', 'cancelled'].includes(evidenceBatch.status)"
-          :loading="evidenceBatchBusy" @click="evidenceBatchCommand('cancel')">取消</el-button>
+        <el-button v-if="canCollect && evidenceBatch && !['succeeded', 'cancelled'].includes(evidenceBatch.status)"
+          :loading="evidenceBatchBusy" @click="evidenceBatchCommand('cancel')">停止采集</el-button>
         <el-button @click="evidenceBatchOpen = false">收起</el-button>
       </template>
     </el-dialog>
@@ -1435,6 +1502,7 @@ onBeforeUnmount(() => {
 .address-title h1 { margin:0; font-size:24px }
 .address-title span,.address-counts { font-size:13px; color:#58677c }
 .collection-summary { position:sticky; top:0; z-index:12; padding:9px 14px; background:#edf4ff; color:#28496e; border-radius:8px; font-size:13px }
+.stop-batch-ids { max-height:100px; overflow:auto; overflow-wrap:anywhere }
 .collection-summary strong { color:#a04e0b }
 .address-filters { display:grid; grid-template-columns:minmax(160px,1fr) 120px 180px auto auto; gap:8px }
 .address-filters .el-button { margin:0 }

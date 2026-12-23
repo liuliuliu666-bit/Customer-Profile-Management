@@ -552,6 +552,33 @@ class EvidenceStoreTest(TestCase):
             self.assertEqual(row["lease_owner"], "new-worker")
             self.assertEqual(json.loads(row["completed_kinds_json"]), ["smarty_evidence"])
 
+    def test_stop_during_capture_keeps_previous_evidence_and_skips_retry(self):
+        with temporary_directory() as directory:
+            store, owner, number = self.make(directory)
+            with patch.object(address_evidence, "_wake"):
+                batch = address_evidence.collect_one(store, owner, number)
+            item = batch["items"][0]["id"]
+            with store.db(write=True) as db:
+                db.execute("""INSERT INTO address_evidence_versions(case_no,kind,status,captured_at)
+                              VALUES (?,'street_view','succeeded',1)""", (number,))
+
+            # 在模拟的请求边界停止，不启动共享浏览器或改变全局临时目录。
+            def stop_during_request(coroutine):
+                coroutine.close()
+                address_evidence.command(store, owner, batch["id"], "cancel")
+                raise RuntimeError("late failure")
+
+            with patch.object(SESSION, "run", side_effect=stop_during_request) as capture:
+                address_evidence._run_item(store, owner, item)
+            self.assertEqual(capture.call_count, 1)
+            stopped = address_evidence.command(store, owner, batch["id"], "cancel")
+            self.assertEqual(stopped["items"][0]["status"], "cancelled")
+            self.assertEqual(stopped["completed"], 0)
+            self.assertFalse(address_evidence.activity(store, owner)["batches"])
+            with store.db() as db:
+                self.assertEqual(db.execute("SELECT COUNT(*) FROM address_evidence_versions WHERE case_no=?",
+                                            (number,)).fetchone()[0], 1)
+
     def test_cancel_releases_running_item_and_recovery_keeps_it_cancelled(self):
         with temporary_directory() as directory:
             store, owner, number = self.make(directory)

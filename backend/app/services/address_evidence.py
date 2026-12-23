@@ -758,7 +758,7 @@ def _queue(store, user, batch_id):
         _queue(store, user, batch_id)
     elif status and status["status"] == "running":
         with store.db(write=True) as db:
-            db.execute("UPDATE address_evidence_batches SET status='succeeded',updated_at=? WHERE id=?",
+            db.execute("UPDATE address_evidence_batches SET status='succeeded',updated_at=? WHERE id=? AND status='running'",
                        (_now(), batch_id))
 
 
@@ -895,14 +895,28 @@ def _subject_capture(store, number, context):
     return browser_evidence.Capture(status, None, metadata, company_url, context["holder"], reason)
 
 
+def _capture_stopped(store, context):
+    """站点请求可能在停止后才返回。失去任务租约时不再重试或保存迟到的结果。"""
+    if "capture_item_id" not in context:
+        return False
+    with store.db() as db:
+        return not db.execute("""SELECT 1 FROM address_evidence_items
+            WHERE id=? AND status='running' AND lease_owner IS ?""",
+            (context["capture_item_id"], context["capture_owner"])).fetchone()
+
+
 def _capture_one(store, number, kind, context):
     network_retried = False
     for attempt in range(1, MAX_ATTEMPTS + 1):
+        if _capture_stopped(store, context):
+            return "cancelled", None
         started = _now()
         try:
             result = _subject_capture(store, number, context) if kind == "subject_verification" \
                 else SESSION.run(_browser_capture(kind, context))
         except NeedsHuman as error:
+            if _capture_stopped(store, context):
+                return "cancelled", None
             _record_challenge_error(store, number, kind, "needs_login", error, started)
             SESSION.last_domain = {"smarty_evidence": "smarty", "street_view": "google_maps"}.get(
                 kind, "opencorporates")
@@ -911,6 +925,8 @@ def _capture_one(store, number, kind, context):
                                error="登录或验证码需要人工接管", started=started, attempts=attempt - 1)
             raise NeedsHuman(version)
         except NeedsNetwork as error:
+            if _capture_stopped(store, context):
+                return "cancelled", None
             _record_challenge_error(store, number, kind, "needs_network", error, started)
             if not network_retried:
                 network_retried = True
@@ -923,6 +939,8 @@ def _capture_one(store, number, kind, context):
                                error="服务器出口被判定为 VPN", started=started, attempts=attempt)
             raise NeedsNetwork(version)
         except Exception as error:
+            if _capture_stopped(store, context):
+                return "cancelled", None
             version = _version(
                 store, number, kind, "failed", context["address_value"],
                 metadata={"error_type": type(error).__name__}, error=str(error)[:1000],
@@ -933,6 +951,8 @@ def _capture_one(store, number, kind, context):
                 time.sleep(2 ** (attempt - 1))
                 continue
             return "failed", version
+        if _capture_stopped(store, context):
+            return "cancelled", None
         document_id = filename = None
         if result.image:
             document_id, filename = _save_document(store, number, kind, context["company"], result.image)
@@ -1003,6 +1023,7 @@ def _run_item(store, user, item_id):
         context = _context(
             store, user, item["case_no"], ignore_active_item_id=item_id,
             allow_valid_evidence=True)
+        context.update(capture_item_id=item_id, capture_owner=item["lease_owner"])
         requested = json.loads(item["kinds_json"])
         waiting = {}
         for kind in requested:
@@ -1045,6 +1066,8 @@ def _run_item(store, user, item_id):
                         return
                     try:
                         status, _ = _capture_one(store, item["case_no"], kind, current_context)
+                        if status == "cancelled":
+                            return
                     finally:
                         with store.db(write=True) as db:
                             db.execute("""UPDATE address_evidence_items SET running_kind=NULL
@@ -1083,9 +1106,12 @@ def _run_item(store, user, item_id):
                 waiting_labels.append(f"{site}{'等待登录' if site_status == 'needs_login' else '出口待处理'}")
             reason = "；".join(waiting_labels) + "；其他已完成站点保留"
             with store.db(write=True) as db:
-                db.execute("""UPDATE address_evidence_items
+                changed = db.execute("""UPDATE address_evidence_items
                               SET status='queued',reason=?,lease_owner=NULL,lease_until=NULL
-                              WHERE id=?""", (reason, item_id))
+                              WHERE id=? AND status='running' AND lease_owner IS ?""",
+                           (reason, item_id, item["lease_owner"]))
+                if not changed.rowcount:
+                    return
                 db.execute("""UPDATE address_evidence_batches
                               SET status=?,pause_reason=?,updated_at=?
                               WHERE id=? AND status IN ('queued','running')""",
@@ -1102,8 +1128,11 @@ def _run_item(store, user, item_id):
         reason = "；".join(f"{KIND_LABELS[kind]}待复核" for kind, status in
                            zip(json.loads(item["kinds_json"]), statuses) if status == "needs_review") or None
         with store.db(write=True) as db:
-            db.execute("""UPDATE address_evidence_items SET status=?,reason=?,lease_owner=NULL,lease_until=NULL
-                          WHERE id=?""", (final, reason, item_id))
+            changed = db.execute("""UPDATE address_evidence_items SET status=?,reason=?,lease_owner=NULL,lease_until=NULL
+                          WHERE id=? AND status='running' AND lease_owner IS ?""",
+                           (final, reason, item_id, item["lease_owner"]))
+            if not changed.rowcount:
+                return
             db.execute("""UPDATE address_evidence_batches SET
                 completed=completed+1,succeeded=succeeded+?,needs_review=needs_review+?,failed=failed+?,
                 estimated_remaining=MAX(0,estimated_remaining-1),updated_at=? WHERE id=?""",
@@ -1120,16 +1149,22 @@ def _run_item(store, user, item_id):
     except BrowserUnavailable as error:
         final, reason = "failed", str(error)
         with store.db(write=True) as db:
-            db.execute("""UPDATE address_evidence_items SET status='failed',reason=?,lease_owner=NULL,lease_until=NULL
-                          WHERE id=?""", (reason, item_id))
+            changed = db.execute("""UPDATE address_evidence_items SET status='failed',reason=?,lease_owner=NULL,lease_until=NULL
+                          WHERE id=? AND status='running' AND lease_owner IS ?""",
+                           (reason, item_id, item["lease_owner"]))
+            if not changed.rowcount:
+                return
             db.execute("""UPDATE address_evidence_batches SET completed=completed+1,failed=failed+1,
                           updated_at=? WHERE id=?""", (_now(), batch_id))
     except Exception as error:
         frames = traceback.format_exc(limit=3).strip().splitlines()
         final, reason = "failed", " | ".join(frames[-3:]) or type(error).__name__
         with store.db(write=True) as db:
-            db.execute("""UPDATE address_evidence_items SET status='failed',reason=?,lease_owner=NULL,lease_until=NULL
-                          WHERE id=?""", (reason, item_id))
+            changed = db.execute("""UPDATE address_evidence_items SET status='failed',reason=?,lease_owner=NULL,lease_until=NULL
+                          WHERE id=? AND status='running' AND lease_owner IS ?""",
+                           (reason, item_id, item["lease_owner"]))
+            if not changed.rowcount:
+                return
             db.execute("""UPDATE address_evidence_batches SET completed=completed+1,failed=failed+1,
                           updated_at=? WHERE id=?""", (_now(), batch_id))
 
@@ -1153,11 +1188,17 @@ def command(store, user, batch_id, action):
         else:
             SESSION.resume()
             start_batch(store, user, batch_id, force=True)
-    elif action == "cancel" and row["status"] not in ("succeeded", "cancelled"):
+    elif action == "cancel":
+        # 与完成回写串行化。重复点击停止不会覆盖已完成状态，也不会复活等待登录的任务。
         with store.db(write=True) as db:
-            db.execute("UPDATE address_evidence_batches SET status='cancelled',updated_at=? WHERE id=?", (_now(), batch_id))
-            db.execute("""UPDATE address_evidence_items SET status='cancelled',lease_owner=NULL,lease_until=NULL
-                          WHERE batch_id=? AND status IN ('queued','running')""", (batch_id,))
+            db.execute("""UPDATE address_evidence_batches SET status='cancelled',pause_reason=NULL,updated_at=?
+                          WHERE id=? AND status IN ('queued','running','paused','needs_login','needs_network')""",
+                       (_now(), batch_id))
+            db.execute("""UPDATE address_evidence_items SET status='cancelled',lease_owner=NULL,
+                          lease_until=NULL,running_kind=NULL WHERE batch_id=?
+                          AND status IN ('queued','running','needs_login','needs_network')
+                          AND EXISTS (SELECT 1 FROM address_evidence_batches WHERE id=? AND status='cancelled')""",
+                       (batch_id, batch_id))
     else:
         raise ApiError(409, "当前批次状态不允许此操作")
     return get_batch(store, user, batch_id)

@@ -76,7 +76,7 @@ test("compact address toolbar keeps scope previews and urgent actions accessible
     assert.ok(addressSource.includes('command="' + scope + '"'));
   }
   assert.match(addressSource, /command="selected" :disabled="!selectedRows.length"/);
-  assert.match(addressSource, /v-if="showSummary"[\s\S]*?stopControlBatch\(group.id\)[\s\S]*?v-show="showActivity"/);
+  assert.match(addressSource, /v-if="showSummary"[\s\S]*?@click="openStopDialog">停止采集[\s\S]*?v-show="showActivity"/);
   assert.match(addressSource, /v-if="challengeWaits.length"/);
   assert.match(addressSource, /@click="prepareBatch\(false\)"/);
   assert.match(addressSource, /@click="prepareBatch\(true\)"/);
@@ -166,6 +166,9 @@ test("address API sends scoped filters and encoded case paths", async () => {
     scope: "current_page",
   });
   await api.stopAddressEvidenceControl("control-123");
+  await api.commandAddressEvidenceBatch(42, "cancel");
+  assert.equal(calls[26][0], "/api/address-evidence/batches/42/cancel");
+  assert.equal(calls[26][1].method, "POST");
   assert.equal(calls[25][0], "/api/address-evidence/batches/stop");
   assert.deepEqual(JSON.parse(calls[25][1].body), { launch_group: "control-123" });
 });
@@ -200,4 +203,13 @@ test("Officers search replaces inline company and legacy detail screenshots", ()
   assert.match(addressSource, /version.kind === "opencorporates_company"\) return false/);
   assert.match(addressSource, /重新采集 Officers/);
   assert.doesNotMatch(addressSource, /documentFilePath\(companyDetailGroup/);
+});
+
+test("stopping collection snapshots visible batches without changing auto enrollment", () => {
+  const stop = addressSource.slice(addressSource.indexOf("function openStopDialog"), addressSource.indexOf("function candidateLocations"));
+  assert.match(stop, /!canCollect.value/);
+  assert.match(stop, /ids: batches.map/);
+  assert.match(stop, /commandAddressEvidenceBatch\(id, "cancel"\)/);
+  assert.match(stop, /await loadEvidenceActivity\(\)/);
+  assert.doesNotMatch(stop, /toggleAuto|setAddressEvidenceAuto/);
 });
