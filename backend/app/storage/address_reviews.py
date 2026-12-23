@@ -190,6 +190,35 @@ def _address_source(fields, document_ids):
     return None
 
 
+def _address_box(refs):
+    """只合并地址自身同页的行框，不把标签、其他页或文本行号作为图像坐标。"""
+    page = refs[-1].page
+    boxes = [ref.location for ref in refs if ref.page == page and isinstance(ref.location, tuple)
+             and len(ref.location) == 4]
+    if not boxes:
+        return None
+    return (min(b[0] for b in boxes), min(b[1] for b in boxes),
+            max(b[2] for b in boxes), max(b[3] for b in boxes))
+
+
+def _align_address(db, evidence):
+    """仅修正展示位置，命中同一原件内相同门牌、街道和邮编后才替换已有来源。"""
+    if not evidence:
+        return None
+    row = db.execute("SELECT cached FROM documents WHERE id=?", (evidence["document_id"],)).fetchone()
+    try:
+        raw = json.loads(row["cached"]) if row and row["cached"] else {}
+    except ValueError:
+        return evidence
+    rows = [demo.Region(text, page, tuple(loc) if isinstance(loc, list) else loc)
+            for text, page, loc in raw.get("rows", []) if not evidence["page"] or page == evidence["page"]]
+    target = sorting_attachments.address_hits([demo.Region(evidence["value"], 1, 1)])
+    for key, refs in sorting_attachments.address_hits(rows).items():
+        if key in target and key[2] and (box := _address_box(refs)):
+            return {**evidence, "page": refs[0].page, "bbox": box}
+    return evidence
+
+
 def _fallback_address(db, document_ids):
     """旧档或字段未展示时，从已缓存行读取明确角色地址，仍保留行坐标。"""
     for document_id in document_ids:
@@ -205,7 +234,7 @@ def _fallback_address(db, document_ids):
         for key, value, refs in case_core_fields.role_addresses(rows):
             ref = refs[-1]
             return {"value": value, "field_key": "company." + key, "confidence": 80,
-                    "page": ref.page, "bbox": ref.location if isinstance(ref.location, tuple) else None,
+                    "page": ref.page, "bbox": _address_box(refs),
                     "document_id": document_id}
         hits = sorting_attachments.address_hits(rows)
         for (house, road, postal, unit), refs in hits.items():
@@ -216,7 +245,7 @@ def _fallback_address(db, document_ids):
                 value += ", " + refs[-1].text
             ref = refs[0]
             return {"value": value, "field_key": "company.address", "confidence": 78,
-                    "page": ref.page, "bbox": ref.location if isinstance(ref.location, tuple) else None,
+                    "page": ref.page, "bbox": _address_box(refs),
                     "document_id": document_id}
     return None
 
@@ -235,8 +264,8 @@ def detail(store, number, user):
     ein = _address_source(fields, by_kind["ein_notice"])
     filing = _address_source(fields, filing_ids)
     with store.db() as db:
-        ein = ein or _fallback_address(db, by_kind["ein_notice"])
-        filing = filing or _fallback_address(db, sorted(filing_ids))
+        ein = _align_address(db, ein) or _fallback_address(db, by_kind["ein_notice"])
+        filing = _align_address(db, filing) or _fallback_address(db, sorted(filing_ids))
         external = db.execute("SELECT * FROM smarty_receipts WHERE case_no=? ORDER BY id DESC LIMIT 1",
                               (number,)).fetchone()
         config, config_state = _config_state(db)

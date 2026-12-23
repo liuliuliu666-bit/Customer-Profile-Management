@@ -32,6 +32,21 @@ class AddressReviewTest(TestCase):
         store.recognize(store.claim())
         return created["case"]["case_no"]
 
+    def test_address_highlight_uses_both_lines_on_same_page(self):
+        with temporary_directory() as directory:
+            store, owner, _, _ = self.store(directory)
+            number = self.make(store, owner)
+            with store.db(write=True) as db:
+                doc = db.execute("SELECT id FROM documents WHERE case_no=?", (number,)).fetchone()[0]
+                rows = [["100 SAMPLE ST", 1, [.14, .23, .32, .25]],
+                        ["SAMPLE CITY, CA 90000", 1, [.14, .26, .36, .28]]]
+                db.execute("UPDATE documents SET cached=? WHERE id=?", (json.dumps({"rows": rows}), doc))
+                evidence = {"value": "100 SAMPLE ST, SAMPLE CITY, CA 90000", "page": 1,
+                            "document_id": doc, "bbox": [.1, .1, .3, .2]}
+                self.assertEqual(address_reviews._align_address(db, evidence)["bbox"], (.14, .23, .36, .28))
+                evidence["page"] = 2
+                self.assertEqual(address_reviews._align_address(db, evidence), evidence)
+
     def test_usps_abbreviation_is_same_and_unit_or_street_is_different(self):
         with temporary_directory() as directory:
             store, owner, _, _ = self.store(directory)

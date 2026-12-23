@@ -222,7 +222,13 @@ const visibleEvidenceGroups = computed(() => {
 // 旧版唯一命中时保存的是详情拼图，不能当作按姓名搜索的任职列表。
 function showEvidenceImage(version: AddressEvidenceVersion) {
   if (version.kind === "opencorporates_company") return false;
-  if (version.kind !== "opencorporates_officer" || version.manual) return true;
+  if (version.manual) return true;
+  // 旧版把失败时的平面地图存成街景附件。保留历史文件，只预览已确认的全景。
+  if (version.kind === "street_view") {
+    return version.metadata.panorama === true && version.metadata.fallback !== "map";
+  }
+  if (version.kind === "smarty_evidence" && version.error === "Smarty 结果区边界缺失") return false;
+  if (version.kind !== "opencorporates_officer") return true;
   const screenshots = version.metadata.screenshots as { officer_search?: string } | undefined;
   if (screenshots?.officer_search === "captured") return true;
   return !!version.url && /^https:\/\/opencorporates\.com\/officers\/?\?/.test(version.url)
@@ -1266,15 +1272,18 @@ onBeforeUnmount(() => {
                   <img :src="documentFilePath(group.latest.document_id)" :alt="group.label + '证据大图'"
                     loading="eager" decoding="async" fetchpriority="high" />
                 </button>
-                <div v-else-if="group.kind !== 'opencorporates_company' && !group.latest?.document_id" class="evidence-image-frame evidence-placeholder">
+                <p v-else-if="group.kind === 'street_view' && group.latest" class="address-missing">
+                  暂无有效街景，可打开原文核对或重新采集。
+                </p>
+                <div v-else-if="group.kind !== 'opencorporates_company' && !group.latest?.document_id && !group.latest?.error" class="evidence-image-frame evidence-placeholder">
                   {{ group.latest ? "本版本无图片" : evidencePendingLabel }}
                 </div>
                 <template v-if="group.latest">
                   <p v-if="group.latest.note" class="evidence-note">{{ group.latest.note }}</p>
-                  <p v-if="typeof group.latest.metadata.result_count === 'number'" class="evidence-count">
+                  <p v-if="!group.latest.metadata.name_mismatch && typeof group.latest.metadata.result_count === 'number'" class="evidence-count">
                     命中 {{ group.latest.metadata.result_count }} 条
                   </p>
-                  <ul v-if="Array.isArray(group.latest.metadata.candidates) && group.latest.metadata.candidates.length"
+                  <ul v-if="!group.latest.metadata.name_mismatch && Array.isArray(group.latest.metadata.candidates) && group.latest.metadata.candidates.length"
                     class="evidence-candidates">
                     <li v-for="(candidate, index) in group.latest.metadata.candidates" :key="index">{{ candidate }}</li>
                   </ul>
@@ -1327,8 +1336,8 @@ onBeforeUnmount(() => {
             </div>
           </section>
           <div class="address-evidence">
-            <article v-for="(evidence, index) in selectedEvidence" :key="evidence.document_id + evidence.field_key">
-              <h3>{{ index === 0 ? "EIN 税号信地址" : "登记材料主要办公地址" }}</h3>
+            <article v-for="evidence in selectedEvidence" :key="evidence.document_id + evidence.field_key">
+              <h3>{{ evidence === selected.ein ? "EIN 税号信地址" : "登记材料主要办公地址" }}</h3>
               <p>{{ evidence.value }}<small v-if="evidence.confidence"> · 评分 {{ evidence.confidence }}</small></p>
               <div class="address-image">
                 <img :src="pageImage(evidence)" :alt="evidence.value" />
@@ -1506,7 +1515,11 @@ onBeforeUnmount(() => {
 .collection-summary strong { color:#a04e0b }
 .address-filters { display:grid; grid-template-columns:minmax(160px,1fr) 120px 180px auto auto; gap:8px }
 .address-filters .el-button { margin:0 }
-.address-workspace{display:grid;grid-template-columns:minmax(300px,.8fr) minmax(420px,1.2fr);gap:12px}.address-list,.address-detail{padding:12px}.address-list small,.address-detail small{display:block;color:#68717d}.address-detail header{display:flex;justify-content:space-between}.address-evidence{display:grid;grid-template-columns:1fr 1fr;gap:10px;margin:10px 0}.address-image{position:relative;aspect-ratio:4/3;background:#eef1f5;overflow:hidden}.address-image img{width:100%;height:100%;object-fit:contain}.address-image i{position:absolute;border:2px solid #d94841;background:#d9484133}.address-error,.address-changed,.address-missing{background:#fff3df;border-left:3px solid #d98a20;padding:8px}.address-review-form{display:grid;gap:8px;border-top:1px solid #dfe3e8;padding-top:10px}.address-empty{padding:80px 20px;text-align:center;color:#68717d}.preview-note{color:#68717d}.batch-summary{display:flex;justify-content:space-between;margin-bottom:10px}@media(max-width:900px){.address-head{align-items:start;flex-direction:column}.address-filters{grid-template-columns:1fr 1fr}.address-workspace{grid-template-columns:1fr}.address-evidence{grid-template-columns:1fr}}
+.address-workspace{display:grid;grid-template-columns:minmax(300px,.8fr) minmax(420px,1.2fr);gap:12px}.address-list,.address-detail{padding:12px}.address-list small,.address-detail small{display:block;color:#68717d}.address-detail header{display:flex;justify-content:space-between}.address-evidence{display:grid;grid-template-columns:1fr 1fr;gap:10px;margin:10px 0}.address-evidence article{min-width:0}
+ /* 归一化坐标相对于整页原图。容器随图像高度变化，避免竖版原件的留白偏移。 */
+.address-image{position:relative;background:#eef1f5;overflow:hidden}
+.address-image img{display:block;width:100%;height:auto}
+.address-image i{position:absolute;box-sizing:border-box;pointer-events:none;border:2px solid #d94841;background:#d9484133}.address-error,.address-changed,.address-missing{background:#fff3df;border-left:3px solid #d98a20;padding:8px}.address-review-form{display:grid;gap:8px;border-top:1px solid #dfe3e8;padding-top:10px}.address-empty{padding:80px 20px;text-align:center;color:#68717d}.preview-note{color:#68717d}.batch-summary{display:flex;justify-content:space-between;margin-bottom:10px}@media(max-width:900px){.address-head{align-items:start;flex-direction:column}.address-filters{grid-template-columns:1fr 1fr}.address-workspace{grid-template-columns:1fr}.address-evidence{grid-template-columns:1fr}}
 .smarty-box{display:grid;gap:8px;border:1px solid #d9e0e8;border-radius:6px;padding:10px;margin:10px 0}.smarty-box h3{margin:0}.smarty-box label{display:grid;gap:4px}.smarty-actions{display:flex;align-items:center;gap:8px}.smarty-checks{display:grid;gap:5px;margin:0}.smarty-checks div{display:grid;grid-template-columns:180px 1fr;gap:8px}.smarty-checks dt,.smarty-checks dd{margin:0}
 .evidence-box{display:grid;gap:10px;border:1px solid #d9e0e8;border-radius:8px;padding:12px;margin:10px 0;scroll-margin-top:12px}.evidence-heading{display:flex;justify-content:space-between;gap:12px}.evidence-heading h3,.evidence-heading small{margin:0}.evidence-heading strong{display:block;margin:4px 0;font-size:16px;color:#263442}.evidence-session{display:flex;align-items:center;gap:6px;flex-wrap:wrap;justify-content:flex-end}.evidence-progress{display:grid;grid-template-columns:minmax(180px,1fr) auto auto;align-items:center;gap:12px;padding:8px 10px;background:#f5f7fa;font-size:12px;color:#596574}.evidence-actions{display:flex;align-items:center;gap:8px}.evidence-actions span{color:#68717d;font-size:12px}.evidence-loading{min-height:80px;display:grid;place-items:center;background:#eef1f5}.evidence-groups{display:grid;grid-template-columns:1fr;gap:12px}.evidence-group{display:flex;flex-direction:column;gap:7px;border:1px solid #e1e5ea;border-radius:6px;padding:10px;min-width:0}.evidence-group header{display:flex;justify-content:space-between;align-items:center}.evidence-image-frame{display:grid;place-items:center;width:100%;aspect-ratio:16/10;max-height:min(72vh,760px);overflow:hidden;border:0;border-radius:5px;background:#eef1f5;padding:0}.evidence-image-frame img{width:100%;height:100%;object-fit:contain}.evidence-placeholder{color:#68717d;font-size:13px}.evidence-result{font-weight:600;margin:0}.evidence-group-actions{display:flex;gap:4px;align-items:center;flex-wrap:wrap}.evidence-upload{display:inline-flex;padding:5px 11px;border:1px solid #dcdfe6;border-radius:4px;cursor:pointer;font-size:12px}.evidence-links{display:flex;gap:10px}.evidence-note{background:#eef5ff;padding:5px}.evidence-history{max-height:160px;overflow:auto;font-size:12px;padding-left:20px}.evidence-zoom-image{display:block;max-width:100%;max-height:82vh;margin:auto;object-fit:contain}
 @media(max-width:900px){.evidence-heading{flex-direction:column}.evidence-session{justify-content:flex-start}.evidence-progress{grid-template-columns:1fr}.evidence-actions{align-items:flex-start;flex-direction:column}.evidence-image-frame{max-height:60vh}}

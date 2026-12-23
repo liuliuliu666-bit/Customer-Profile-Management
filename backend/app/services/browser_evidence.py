@@ -84,7 +84,8 @@ async def _page_failure(page, reason):
     # Companies 仅保留核对字段，失败诊断也不能把公司页面存成人员证据。
     current = urlsplit(page.url)
     company_page = current.hostname == "opencorporates.com" and current.path.startswith("/companies")
-    return Capture("failed", None if company_page else await _screenshot(page),
+    image = None if company_page or current.path.startswith("/officers") else await _screenshot(page)
+    return Capture("failed", image,
                    {"page_text": body, "page_url": page.url, "controls": controls},
                    page.url, "", reason)
 
@@ -485,8 +486,15 @@ def map_body_matches(body, address):
                 (street and street in body and zipcode and zipcode in body))
 
 
+def _panorama_url(url):
+    """平面地图同样有画布、缩放按钮和街景入口，仅接受已进入全景的航向 URL。"""
+    return bool(re.search(r",3a,\d+(?:\.\d+)?y(?:,|/|$)", url or ""))
+
+
 async def _street_canvas(page):
     """返回满足视口占比、控制标志的可见全景 canvas 边界。"""
+    if not _panorama_url(page.url):
+        return None
     return await page.evaluate("""() => {
       document.querySelectorAll('[data-bond-panorama]').forEach(bool => bool.removeAttribute('data-bond-panorama'))
       const width = innerWidth, height = innerHeight
@@ -562,6 +570,8 @@ def _image_mean(image_bytes):
 
 async def _activate_street_imagery(page, rect):
     """新版 Google 先展示可点选的图片路径，空白画布需要点选后才会加载。"""
+    if _image_mean(await _panorama_clip_screenshot(page, rect)) > 18:
+        return
     for label in ("Show imagery", "Show images", "显示图像", "显示图片"):
         button = page.get_by_role("button", name=label, exact=True)
         if await button.count() and await button.first.is_visible():
@@ -578,20 +588,20 @@ async def _activate_street_imagery(page, rect):
 
 
 async def _panorama_screenshot(page, rect):
-    try:
-        await page.evaluate("""() => {
-          const selectors = ['.gm-style-mtc', '.gmnoprint', '.app-viewcard-strip',
-            '.XltNde', '.ZhtFke', '.TorxFf', '.l4mL3', '.F63Kk', '.HwIhFe',
-            '.Owrmqf', '.AJQtp', '.zZDWD', '#assistant',
-            '[aria-label*="Zoom"]', '[aria-label*="Street View"]', '[class*="watermark"]']
-          for (const node of document.querySelectorAll(selectors.join(','))) {
-            if (node.querySelector('canvas')) continue
-            node.style.visibility = 'hidden'
-            node.setAttribute('data-bond-hidden-control', '1')
-          }
-        }""")
-    except Exception:
-        pass
+    # 仅收起覆盖街景的交互浮层。保留影像中的来源署名，不修改画布像素。
+    await page.evaluate(r"""() => {
+      const panel = /Google\s*(?:街景服务|街景服務|Street View|ストリートビュー)|查看更多日期|See more dates/i
+      const controls = /^(分享|共享|关闭|關閉|退出街景|share|close|exit street view|zoom in|zoom out|放大|缩小)$/i
+      for (const el of document.querySelectorAll('button,[role=button],div,section,aside')) {
+        const box = el.getBoundingClientRect()
+        if (!box.width || !box.height || box.width > innerWidth * .48 || box.height > innerHeight * .38 ||
+            el.querySelector('canvas') || box.bottom < 0 || box.top > innerHeight * .25) continue
+        const label = el.getAttribute('aria-label') || el.title || el.innerText || ''
+        if (controls.test(label.trim()) || panel.test(el.innerText || '')) {
+          el.style.setProperty('visibility','hidden','important')
+        }
+      }
+    }""")
     stable = None
     for _ in range(8):
         current = await _panorama_clip_screenshot(page, rect)
@@ -599,7 +609,7 @@ async def _panorama_screenshot(page, rect):
             break
         stable = current
         await page.wait_for_timeout(250)
-    return crop_maps_controls(current, margin=30)
+    return current
 
 
 def building_occupancy(image_bytes):
@@ -673,15 +683,19 @@ def extract_coordinates(url, links=()):
 
 
 async def _result_rect(page):
-    return await page.evaluate("""() => {
-      const candidates = [...document.querySelectorAll('div')].filter(element => {
+    """兼容新版结果标题和 Raw JSON 标签，跳过隐藏面板和空容器。"""
+    return await page.evaluate(r"""() => {
+      const candidates = [...document.querySelectorAll('div,section,article,main,pre,code')].filter(element => {
+        const rect = element.getBoundingClientRect()
+        if (rect.width < 120 || rect.height < 30 || getComputedStyle(element).visibility === 'hidden') return false
         const text = (element.innerText || '').trim()
-        return text.startsWith('Results:') && text.includes('SMARTY PRODUCTS USED')
+        const title = text.startsWith('Results:') || /\b(?:address |validation )?results?\b/i.test(text)
+        return (title && /smarty products used|\bdpv\b|\banalysis\b|delivery line/i.test(text))
+          || (/"analysis"\s*:/.test(text) && /"delivery_line_1"\s*:/.test(text))
       })
-      candidates.sort((a, b) => (a.innerText || '').length - (b.innerText || '').length)
-      const element = candidates[0]
-      if (!element) return null
-      const rect = element.getBoundingClientRect()
+      candidates.sort((a,b) => a.innerText.length - b.innerText.length)
+      if (!candidates.length) return null
+      const rect = candidates[0].getBoundingClientRect()
       return {x: Math.max(0, rect.x + scrollX - 8), y: Math.max(0, rect.y + scrollY - 8),
               width: Math.min(1400, rect.width + 16), height: Math.min(2200, rect.height + 16)}
     }""")
@@ -691,6 +705,7 @@ async def _rdi_rect(page, value=""):
     return await page.evaluate("""rdi => {
       const candidates = [...document.querySelectorAll('pre,code,div')].filter(element => {
         const text = element.innerText || ''
+        if (!element.getClientRects().length || getComputedStyle(element).visibility === 'hidden') return false
         if (text.length >= 20000) return false
         return (text.includes('"rdi"') && text.includes('"analysis"')) ||
           (rdi && text.toUpperCase().includes('RDI') && text.includes(rdi) && text.length < 3000)
@@ -726,7 +741,7 @@ async def _opencorporates_results_rect(page, query):
         return rect.width > 0 && rect.height > 0
       }
       const input = [...document.querySelectorAll('input')].find(element =>
-        visible(element) && element.value === query)
+        visible(element) && element.value.trim().toUpperCase() === query.trim().toUpperCase())
       if (!input) return null
       // 截到最后一条可见任职记录，不能只截标题和姓名输入框。
       if (location.pathname.replace(/\\/$/, '') === '/officers') {
@@ -735,9 +750,10 @@ async def _opencorporates_results_rect(page, query):
             /(?:no|[0-9,]+)\\s+(?:officers?|results?)\\b/i.test(el.innerText))
           .sort((a,b) => a.innerText.length - b.innerText.length)[0]
         if (!heading) return null
-        const rows = [...document.querySelectorAll('a[href*="/officers/"],a[href*="/companies/"]')]
+        const rows = [...document.querySelectorAll('a[href*="/officers/"]')]
           .map(a => a.closest('li,tr,article,.search-result,.officer-row') || a)
-          .filter(el => visible(el) && (heading.compareDocumentPosition(el) & Node.DOCUMENT_POSITION_FOLLOWING))
+          .filter(el => visible(el) && (heading.compareDocumentPosition(el) & Node.DOCUMENT_POSITION_FOLLOWING)
+            && el.getBoundingClientRect().left < input.getBoundingClientRect().right)
         if (!rows.length && !/\\b(no|0)\\s+(officers?|results?)\\b/i.test(heading.innerText)) return null
         const boxes = [heading,input,...rows].map(el => el.getBoundingClientRect())
         const x = Math.max(0,Math.min(...boxes.map(b => b.left)) + scrollX - 12)
@@ -788,7 +804,7 @@ async def _clip_screenshot(page, rect):
 async def _raw_json(page):
     return await page.evaluate("""() => [...document.querySelectorAll('pre,code,div')]
       .map(e => (e.innerText || '').trim())
-      .filter(t => t.startsWith('{') && t.includes('"analysis"'))
+      .filter(t => (t.startsWith('{') || t.startsWith('[')) && t.includes('"analysis"'))
       .sort((a,b) => a.length-b.length)[0] || ''""")
 
 
@@ -806,15 +822,14 @@ async def capture_smarty(page, address):
         submit = await _first(page, (
             'button:has-text("View Results")', 'button:has-text("Search")', 'button[type="submit"]'))
         await submit.click()
-        await _wait_text(page, ("Results:", "SMARTY PRODUCTS USED", "Analysis:"))
+        await _wait_text(page, ("Results:", "SMARTY PRODUCTS USED", "Analysis:", "Address Results", "Validation Results", '"analysis"', "DPV"))
         await _check_challenge(page)
     except (NeedsHuman, NeedsNetwork):
         raise
     except Exception as error:
         return await _page_failure(page, str(error))
-    main_body = await page.locator("body").inner_text(timeout=5000)
     raw = await _raw_json(page)
-    if '"rdi"' not in raw and "RDI" not in main_body.upper():
+    if '"rdi"' not in raw:
         for label in ("Raw JSON", "RAW JSON", "Raw Output", "JSON"):
             try:
                 await page.get_by_text(label, exact=False).last.click(timeout=1800)
@@ -824,14 +839,19 @@ async def capture_smarty(page, address):
                     break
             except Exception:
                 continue
-    candidate = extract_smarty_payload(raw)
+    # 结果容器与 JSON 异步挂载，必须等两者都就绪，不能仅凭标题生成空白证据。
+    for attempt in range(16):
+        result_rect = await _result_rect(page)
+        candidate = extract_smarty_payload(raw)
+        if result_rect and candidate:
+            break
+        if attempt < 15:
+            await page.wait_for_timeout(300)
+            await _check_challenge(page)
+            raw = await _raw_json(page) or raw
     body_text = await page.locator("body").inner_text(timeout=5000)
-    result_rect = await _result_rect(page)
     if not result_rect:
-        decision = {"status": "failed", "candidate": None, "checks": [{
-            "key": "result_boundary", "label": "结果区", "value": None, "pass": False,
-            "reason": "结果区边界缺失"}]}
-        return Capture("failed", compose_smarty(address["value"], decision),
+        return Capture("failed", None,
                        {"raw_json": raw, "page_text": body_text[:12000], "version": smarty.VERSION,
                         "missing_fields": ["结果区边界"]},
                        page.url, address["value"], "Smarty 结果区边界缺失")
@@ -885,6 +905,12 @@ async def capture_smarty(page, address):
     return Capture("failed", image, metadata, page.url, address["value"], decision["reason"])
 
 
+def _officer_count(body):
+    """仅数人员，避免把任职公司数量当作人数。"""
+    match = re.search(r"\b(no|[0-9][0-9,]*)\s+(?:officers?|results?)\b", body, re.I)
+    return parse_result_count(match.group()) if match else None
+
+
 async def _open_corporates_search(page, url, query):
     await page.goto(url, wait_until="domcontentloaded", timeout=45000)
     await prepare_page(page)
@@ -893,7 +919,14 @@ async def _open_corporates_search(page, url, query):
     await _check_challenge(page)
     # Officers 已通过 URL 提交姓名。页首通用搜索框默认 Companies，不能再次回车。
     officer_search = urlsplit(url).path == "/officers"
-    if not officer_search:
+    if officer_search:
+        # 站点未回填查询值时，只在 Officers 表单中补填，禁止提交页首 Companies 表单。
+        field = page.locator('form[action*="/officers"] input[name="q"]:visible').first
+        if await field.is_visible(timeout=1000) and (await field.input_value()).strip().casefold() != query.casefold():
+            await field.fill(query)
+            await field.press("Enter")
+            await prepare_page(page)
+    else:
         field = await _first(page, ('input[name="q"]', 'input[type="search"]', 'input[placeholder*="Search"]'))
         await type_like_user(page, field, query)
         await field.press("Enter")
@@ -903,13 +936,22 @@ async def _open_corporates_search(page, url, query):
     if officer_search:
         if urlsplit(page.url).path.rstrip("/") != "/officers":
             raise RuntimeError("未到达 Officers 搜索结果页")
-        # 只统计人员命中，避免把列表内的任职公司数误作人数。
-        match = re.search(r"\b(no|[0-9][0-9,]*)\s+(?:officers?|results?)\b", body, re.I)
-        count = parse_result_count(match.group()) if match else None
+        count = _officer_count(body)
     else:
         count = parse_result_count(body)
     rect = await _opencorporates_results_rect(page, query)
-    shot = await _clip_screenshot(page, rect) if officer_search and rect else None
+    if officer_search:
+        # 导航栏可能已显示 Officers，但姓名输入和实际任职列表仍未渲染。
+        for _ in range(20):
+            if count is not None and rect:
+                break
+            await page.wait_for_timeout(300)
+            await _check_challenge(page)
+            body = await page.locator("body").inner_text(timeout=5000)
+            count = _officer_count(body)
+            rect = await _opencorporates_results_rect(page, query)
+        if not rect or count is None or urlsplit(page.url).path.rstrip("/") != "/officers":
+            raise RuntimeError("Officers 姓名或任职列表未就绪，未保存截图")
     candidates = await page.evaluate("""() => [...document.querySelectorAll('li,article,.search-result,.company-row,.officer-row')]
       .map(e => (e.innerText || '').replace(/\\s+/g,' ').trim())
       .filter(text => text.length >= 3 && text.length <= 500)
@@ -930,7 +972,16 @@ async def _open_corporates_search(page, url, query):
     metadata = {"result_count": count, "query": query, "page_text": body[:12000],
                 "zero_result": count == 0, "url": page.url, "result_boundary": bool(rect),
                 "candidates": candidates, "candidate_links": candidate_links}
-    if officer_search and shot:
+    shot = None
+    if officer_search:
+        names = await page.evaluate("""() => [...document.querySelectorAll('a[href*="/officers/"]')]
+          .filter(a => a.getClientRects().length && a.pathname.split('/').filter(Boolean).length === 2)
+          .map(a => a.innerText.trim()).filter(Boolean)""")
+        if count and not any(subject_verification.same_name(query, name) for name in names):
+            metadata["name_mismatch"] = True
+            return metadata, None
+        shot = await _clip_screenshot(page, rect)
+        metadata["name_checked"] = True
         metadata["screenshots"] = {"officer_search": "captured"}
     return metadata, shot
 
@@ -1215,6 +1266,7 @@ async def capture_opencorporates_company(page, address, company_name=None):
 
 
 async def capture_opencorporates_officer(page, holder, company_meta=None):
+    holder = str(holder or "").strip()
     if not holder:
         return Capture("needs_review", None,
                        {"result_count": None, "query": "", "zero_result": False,
@@ -1251,6 +1303,9 @@ async def capture_opencorporates_officer(page, holder, company_meta=None):
             return await _page_failure(page, str(error))
         officer_meta.update(holder_query=holder, query_fallback=fallback_name,
                             circuit=_OC_GUARD.snapshot())
+    if officer_meta.get("name_mismatch"):
+        return Capture("needs_review", None, officer_meta, officer_meta["url"], holder,
+                       "Officers 返回姓名与法人不符，未保存截图，请核对姓名")
     if not officer_meta["result_boundary"]:
         return await _page_failure(page, "OpenCorporates 人员结果区边界缺失")
     if officer_meta.get("result_count") != 1:
@@ -1306,23 +1361,21 @@ async def capture_street_view(page, address, vision=None):
     except (NeedsHuman, NeedsNetwork):
         raise
     except Exception as error:
-        return await _page_failure(page, str(error))
+        return Capture("failed", None, {"panorama": False}, page.url, address["value"], str(error))
     coordinates, body = await _map_place(page, address)
-    map_image = await _maps_screenshot(page)
-    await _restore_maps_controls(page)
     place_name = ""
     try:
         place_name = (await page.locator("h1").first.inner_text(timeout=1500)).strip()
     except Exception:
         pass
     if not coordinates:
-        return Capture("failed", map_image,
-                       {"coordinates": None, "fallback": "map", "place_name": place_name,
+        return Capture("failed", None,
+                       {"coordinates": None, "fallback": False, "place_name": place_name,
                         "place_matched": False, "page_text": body[:12000]},
                        page.url, address["value"], "地点未命中或页面落到默认地图")
     if not await _open_street_entry(page):
-        return Capture("failed", map_image,
-                       {"coordinates": list(coordinates), "fallback": "map", "place_name": place_name,
+        return Capture("failed", None,
+                       {"coordinates": list(coordinates), "fallback": False, "place_name": place_name,
                         "place_matched": True, "street_entry": False, "page_text": body[:12000]},
                        page.url, address["value"], "该点无街景")
     await page.wait_for_timeout(1200)
@@ -1335,8 +1388,8 @@ async def capture_street_view(page, address, vision=None):
         await page.wait_for_timeout(500)
     if not canvas:
         diagnostics = await _street_diagnostics(page)
-        return Capture("failed", map_image,
-                       {"coordinates": list(coordinates), "fallback": "map", "place_name": place_name,
+        return Capture("failed", None,
+                       {"coordinates": list(coordinates), "fallback": False, "place_name": place_name,
                         "place_matched": True, "street_entry": True, "panorama": False,
                         "street_diagnostics": diagnostics},
                        page.url, address["value"], "街景入口存在，但全景画布未加载")
@@ -1346,21 +1399,21 @@ async def capture_street_view(page, address, vision=None):
     if any(token in street_body.casefold() for token in (
             "这里没有街景", "没有街景图像", "ここにはストリートビュー画像がありません",
             "no street view imagery", "no imagery here")):
-        return Capture("failed", map_image,
-                       {"coordinates": list(coordinates), "fallback": "map",
+        return Capture("failed", None,
+                       {"coordinates": list(coordinates), "fallback": False,
                         "place_name": place_name, "place_matched": True,
                         "street_entry": True, "panorama": False,
                         "page_text": street_body[:12000]},
                        page.url, address["value"], "该点无街景")
     if not canvas or _image_mean(await _panorama_clip_screenshot(page, canvas)) <= 18:
-        return Capture("failed", map_image,
-                       {"coordinates": list(coordinates), "fallback": "map",
+        return Capture("failed", None,
+                       {"coordinates": list(coordinates), "fallback": False,
                         "place_name": place_name, "place_matched": True,
                         "street_entry": True, "panorama": False},
                        page.url, address["value"], "街景画面过暗或空画布")
     if not await _canvas_changed(page, canvas):
-        return Capture("failed", map_image,
-                       {"coordinates": list(coordinates), "fallback": "map", "place_name": place_name,
+        return Capture("failed", None,
+                       {"coordinates": list(coordinates), "fallback": False, "place_name": place_name,
                         "place_matched": True, "street_entry": True, "panorama": False,
                         "canvas_static": True},
                        page.url, address["value"], "全景画布中心像素无变化")
@@ -1372,6 +1425,8 @@ async def capture_street_view(page, address, vision=None):
         if not canvas:
             break
         shot = await _panorama_screenshot(page, canvas)
+        if not _panorama_url(page.url):
+            break
         occupancy = building_occupancy(shot)
         choices.append((occupancy, heading, shot, page.url))
         if index < len(headings) - 1:
@@ -1382,8 +1437,8 @@ async def capture_street_view(page, address, vision=None):
             await page.mouse.up()
             await page.wait_for_timeout(1000)
     if not choices:
-        return Capture("failed", map_image,
-                       {"coordinates": [lat, lng], "fallback": "map", "place_matched": True,
+        return Capture("failed", None,
+                       {"coordinates": [lat, lng], "fallback": False, "place_matched": True,
                         "street_entry": True, "panorama": False},
                        page.url, address["value"], "该点无街景")
     occupancy, heading, best, best_url = max(choices, key=lambda item: item[0])
@@ -1402,6 +1457,5 @@ async def capture_street_view(page, address, vision=None):
         metadata["heading"] = chosen[1]
         metadata["building_occupancy"] = chosen[0]
         return Capture("succeeded", chosen[2], metadata, chosen[3], address["value"])
-    metadata["fallback"] = "map"
-    return Capture("failed", map_image, metadata, page.url, address["value"],
+    return Capture("failed", best, metadata, best_url, address["value"],
                    "未找到合格建筑视角")

@@ -103,6 +103,9 @@ class AsyncLocator:
             self.page.url = ("https://www.google.com/maps/@34.1,-118.2,3a,75y,30h,90t/"
                              "data=!4m1!1e1!3m1!1sSAMPLE")
 
+    async def input_value(self):
+        return self.page.current_value
+
     async def fill(self, value):
         self.page.current_value = value
 
@@ -174,6 +177,8 @@ class SearchPage(FakePage):
                 "status_rect": {"x": 10, "y": 70, "width": 300, "height": 120},
                 "page_text": self.body,
             }
+        if "a.pathname.split" in script:
+            return [self.current_value or "AVERY SAMPLE"]
         if "officer-name" in script:
             return {"name": self.current_value or "AVERY SAMPLE", "page_text": self.body,
                     "rows": [{"text": "SAMPLE LLC Director 01 Jan 2020",
@@ -718,12 +723,12 @@ class BrowserChallengeTest(TestCase):
         self.assertEqual(mismatch.status, "failed")
         self.assertIn("主体名不匹配", mismatch.reason)
 
-    def test_missing_street_view_coordinates_keeps_map_for_review(self):
+    def test_missing_street_view_coordinates_never_saves_map(self):
         address = {"value": "100 SAMPLE ST, SAMPLE CITY, CA 90000"}
         result = asyncio.run(browser_evidence.capture_street_view(DefaultMapPage(), address))
         self.assertEqual(result.status, "failed")
-        self.assertEqual(result.metadata["fallback"], "map")
-        self.assertTrue(result.image)
+        self.assertFalse(result.metadata["fallback"])
+        self.assertIsNone(result.image)
         self.assertIn("地点未命中", result.reason)
 
     def test_map_address_mismatch_and_default_map_fail(self):
@@ -743,6 +748,7 @@ class BrowserChallengeTest(TestCase):
         missing = asyncio.run(browser_evidence.capture_street_view(no_entry, address))
         self.assertEqual(missing.status, "failed")
         self.assertEqual(missing.reason, "该点无街景")
+        self.assertIsNone(missing.image)
         static = PanoramaPage()
         static.static = True
         still = asyncio.run(browser_evidence.capture_street_view(static, address))
@@ -756,11 +762,12 @@ class BrowserChallengeTest(TestCase):
         self.assertEqual(result.status, "failed")
         self.assertEqual(result.reason, "该点无街景")
 
-    def test_low_building_panorama_fails_with_map_evidence(self):
+    def test_low_building_panorama_keeps_real_panorama_for_review(self):
         address = {"value": "100 SAMPLE ST, SAMPLE CITY, CA 90000"}
         result = asyncio.run(browser_evidence.capture_street_view(PanoramaPage(), address))
         self.assertEqual(result.status, "failed")
-        self.assertEqual(result.metadata["fallback"], "map")
+        self.assertFalse(result.metadata["fallback"])
+        self.assertTrue(result.metadata["panorama"])
         self.assertTrue(result.metadata["candidates"])
         self.assertIn("未找到合格", result.reason)
 
@@ -775,6 +782,42 @@ class BrowserChallengeTest(TestCase):
                 PanoramaPage(), address, vision=object()))
         self.assertEqual(result.status, "succeeded")
         self.assertEqual(result.metadata["heading"], 55)
+
+    def test_officer_wrong_name_does_not_save_a_search_image(self):
+        class WrongName(SearchPage):
+            async def evaluate(self, script, _arg=None):
+                if "a.pathname.split" in script:
+                    return ["OTHER PERSON"]
+                return await super().evaluate(script, _arg)
+
+        page = WrongName()
+        result = asyncio.run(browser_evidence.capture_opencorporates_officer(page, "AVERY SAMPLE"))
+        self.assertEqual(page.current_value, "AVERY SAMPLE")
+        self.assertEqual(result.status, "needs_review")
+        self.assertIsNone(result.image)
+        self.assertFalse(page.shot_urls)
+
+    def test_flat_map_with_street_view_button_is_not_a_panorama(self):
+        self.assertFalse(browser_evidence._panorama_url("https://www.google.com/maps/@34.1,-118.2,17z/data=!1e1!3m"))
+        self.assertTrue(browser_evidence._panorama_url("https://www.google.com/maps/@34.1,-118.2,3a,75y,90h,80t"))
+
+    def test_smarty_waits_for_delayed_results_boundary(self):
+        class SlowPage(SmartyPage):
+            attempts = 0
+
+            async def evaluate(self, script, _arg=None):
+                if "startsWith('Results:')" in script:
+                    self.attempts += 1
+                    if self.attempts < 3:
+                        return None
+                return await super().evaluate(script, _arg)
+
+        page = SlowPage()
+        result = asyncio.run(browser_evidence.capture_smarty(page, {
+            "street": "100 SAMPLE ST", "city": "SAMPLE CITY", "state": "CA",
+            "zipcode": "90000", "value": "100 SAMPLE ST, SAMPLE CITY, CA 90000"}))
+        self.assertEqual(result.status, "succeeded")
+        self.assertEqual(page.attempts, 3)
 
     def test_smarty_public_aria_input_and_raw_rdi_are_used(self):
         address = {"street": "100 SAMPLE ST", "city": "SAMPLE CITY", "state": "CA",

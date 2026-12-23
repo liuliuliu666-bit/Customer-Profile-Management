@@ -213,3 +213,10 @@ test("stopping collection snapshots visible batches without changing auto enroll
   assert.match(stop, /await loadEvidenceActivity\(\)/);
   assert.doesNotMatch(stop, /toggleAuto|setAddressEvidenceAuto/);
 });
+
+test("address proof uses original image geometry and excludes map fallbacks", () => {
+  assert.ok(addressSource.includes(".address-image img{display:block;width:100%;height:auto}"));
+  assert.ok(addressSource.includes('version.metadata.panorama === true && version.metadata.fallback !== "map"'));
+  assert.match(addressSource, /暂无有效街景/);
+  assert.match(addressSource, /!group.latest.metadata.name_mismatch/);
+});
