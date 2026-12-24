@@ -659,6 +659,26 @@ class EvidenceStoreTest(TestCase):
             self.assertEqual(address_evidence.challenge_command_status(
                 store, owner, item, challenge, command["id"])["result"]["status"], "opened")
 
+            # 接管凭据只在打开响应返回，轮询命令和操作表均不暴露原令牌。
+            with patch("pathlib.Path.is_socket", return_value=True):
+                opened_view = address_evidence.challenge_command(store, owner, item, challenge, "open", viewer=True)
+            with patch.object(SESSION, "open_challenge", return_value={"status": "opened"}), \
+                    patch.object(SESSION, "view_command", None):
+                address_evidence.execute_commands(store)
+            view = address_evidence.challenge_view
+            payload = {"token": opened_view["viewer"], "event": {"type": "frame"}}
+            with patch.object(address_evidence.verification_view, "exchange", return_value={"image": "ok"}) as channel:
+                self.assertEqual(view(store, owner, item, challenge, payload)["image"], "ok")
+                with self.assertRaises(address_evidence.ApiError):
+                    view(store, owner, item, challenge, dict(payload, token="wrong"))
+                with patch.object(address_evidence, "_now", return_value=10**12), \
+                        patch.object(address_evidence, "_require_command_worker"):
+                    with self.assertRaises(address_evidence.ApiError):
+                        view(store, owner, item, challenge, payload)
+                channel.assert_called_once()
+            with store.db() as db:
+                row = db.execute("SELECT * FROM address_evidence_commands WHERE id=?", (opened_view["id"],)).fetchone()
+                self.assertNotIn(payload["token"], str(tuple(row)))
             resume = address_evidence.challenge_command(store, owner, item, challenge, "resume")
             with patch.object(SESSION, "verify_challenge", return_value={"status": "blocked"}):
                 address_evidence.execute_commands(store)

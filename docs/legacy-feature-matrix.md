@@ -158,3 +158,7 @@
 
 街景核验支持加州州道编号别名。地点未匹配与地点已匹配但未找到街景入口分开提示。
 验收见 `backend/tests/test_browser_session.py` 和 `frontend/tests/bond-address-review.test.mjs`。
+
+OpenCorporates 登录及验证码接管已接入地址核验待办与 Officers 卡片。
+权限、过期及隔离验收见 `backend/tests/test_verification_view.py`、
+`backend/tests/test_address_evidence.py` 和 `frontend/tests/bond-address-review.test.mjs`。

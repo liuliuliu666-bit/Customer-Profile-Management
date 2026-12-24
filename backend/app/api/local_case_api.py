@@ -56,7 +56,7 @@ SMARTY_TEST_PATH = "/api/smarty/test"
 SMARTY_BATCH_PATH = re.compile(r"/api/smarty/batches(?:/(\d+)(?:/(pause|resume|cancel|preview))?)?")
 EVIDENCE_SESSION_PATH = re.compile(r"/api/address-evidence/session(?:/(open|resume))?")
 EVIDENCE_CHALLENGE_PATH = re.compile(
-    r"/api/address-evidence/session/challenges/(\d+)/(\d+)/(open|resume|\d+)")
+    r"/api/address-evidence/session/challenges/(\d+)/(\d+)/(open|resume|view|\d+)")
 EVIDENCE_SETTINGS_PATH = "/api/address-evidence/settings"
 EVIDENCE_CASE_PATH = re.compile(
     r"/api/address-evidence/cases/(" + cases.CASE_NO +
@@ -380,9 +380,12 @@ class Handler(BaseHTTPRequestHandler):
             item, challenge_id, action = challenge.groups()
             if self.command == "POST" and action in ("open", "resume"):
                 # Drain the request body before polling over the same HTTP connection.
-                self.read_json()
+                body = self.read_json()
                 return self.json(address_evidence.challenge_command(
-                    store, user, int(item), int(challenge_id), action), 202)
+                    store, user, int(item), int(challenge_id), action, viewer=body.get("viewer") is True), 202)
+            if self.command == "POST" and action == "view":
+                return self.json(address_evidence.challenge_view(
+                    store, user, int(item), int(challenge_id), self.read_json(4096)))
             if self.command == "GET" and action.isdecimal():
                 return self.json(address_evidence.challenge_command_status(
                     store, user, int(item), int(challenge_id), int(action)))

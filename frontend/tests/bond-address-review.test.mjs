@@ -91,6 +91,23 @@ test("address review can clean inaccessible rows from the list", () => {
   assert.match(addressSource, /cleanupInaccessible/);
 });
 
+test("only the assigned task receives viewer events in an uncached POST", async () => {
+  const calls = [];
+  const api = createBondApi(async (path, options) => {
+    calls.push([path, options]);
+    return new Response(JSON.stringify({ id: 1, viewer: "example" }));
+  });
+  const command = await api.addressChallengeCommand(5, 7, "open");
+  assert.equal(JSON.parse(calls[0][1].body).viewer, true);
+  await api.addressChallengeView(5, 7, command.viewer, { type: "frame" });
+  const [path, options] = calls[1];
+  assert.equal(path, "/api/address-evidence/session/challenges/5/7/view");
+  assert.equal(options.method, "POST");
+  assert.equal(options.cache, "no-store");
+  assert.ok(options.headers.has("X-CSRF-Token"));
+  assert.deepEqual(JSON.parse(options.body), { token: "example", event: { type: "frame" } });
+});
+
 test("address API sends scoped filters and encoded case paths", async () => {
   const calls = [];
   const api = createBondApi(async (path, options) => {

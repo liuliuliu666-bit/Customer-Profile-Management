@@ -18,7 +18,7 @@ import uuid
 from pathlib import Path
 
 from backend.app.paths import WORKSPACE
-from backend.app.services import address_evidence, address_scheduler
+from backend.app.services import address_evidence, address_scheduler, verification_view
 from backend.app.services.browser_session import (
     SESSION, BrowserUnavailable, chrome_binary,
 )
@@ -279,7 +279,8 @@ def main():
     if hasattr(signal, "SIGBREAK"):
         signal.signal(signal.SIGBREAK, stop)
     try:
-        worker.run()
+        with verification_view.worker_channel(root, SESSION):
+            worker.run()
     except KeyboardInterrupt:
         worker.stop.set()
     return 0

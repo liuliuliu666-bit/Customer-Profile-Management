@@ -15,6 +15,7 @@ import {
   type SmartyBatchPreview, caseDetailPath, documentFilePath, formatDateTime, evidenceTime, evidenceDisplayStatus, can
 } from "./contract";
 import { api, session } from "./session";
+import VerificationWindow from "./VerificationWindow.vue";
 import SmartySettingsDialog from "./SmartySettingsDialog.vue";
 import AddressAutoSettings from "./AddressAutoSettings.vue";
 
@@ -97,7 +98,7 @@ const statusLabels: Record<string, string> = {
 };
 const batchStatusLabels: Record<string, string> = {
   queued: "排队", running: "核验中", succeeded: "已完成", review: "待复核", failed: "失败",
-  needs_login: "等待人工登录", needs_network: "服务器出口判定为 VPN", needs_review: "待复核",
+  needs_login: "等待人工验证", needs_network: "服务器出口判定为 VPN", needs_review: "待复核",
   cancelled: "已取消", stopped: "已停止", paused: "已暂停", idle: "空闲", stale: "心跳过期",
   unavailable: "不可用", stopped_worker: "Worker 已停止",
 };
@@ -121,6 +122,10 @@ const challengeWaits = computed(() => (evidenceActivity.value?.batches || []).fl
     item.status === "queued" ? Object.values(item.stations).filter(station => station.status === "needs_login")
       .map(station => ({ ...station, case_no: item.case_no, itemId: item.id, batchId: batch.id,
         key: `${item.id}:${station.kind}:${station.challenge_id ?? ""}` })) : []) : []));
+type WaitingTask = (typeof challengeWaits.value)[number];
+const viewer = ref<{ task: WaitingTask; token: string } | null>(null);
+const officerWait = computed(() => challengeWaits.value.find(task =>
+  task.case_no === selected.value?.item.case_no && task.kind.startsWith("opencorporates_") && task.challenge_id));
 const activitySummary = computed(() => evidenceActivity.value?.summary || {
   active_batches: 0, next_case_no: null, waiting_network: 0, completed: 0, succeeded: 0,
   needs_review: 0, failed: 0, waiting_login: 0, waiting_takeover: 0, remaining: 0,
@@ -659,7 +664,9 @@ async function runChallenge(task: (typeof challengeWaits.value)[number], action:
         if (result.status === "opened") {
           challengeOpened.clear();
           challengeOpened.add(task.key);
+          viewer.value = command.viewer ? { task, token: command.viewer } : null;
         } else if (result.status === "resumed") {
+          viewer.value = null;
           challengeOpened.delete(task.key);
           ElMessage.success(result.reason);
           void loadEvidenceActivity();
@@ -1268,6 +1275,10 @@ onBeforeUnmount(() => {
                   </p>
                 </template>
                 <template v-if="group.kind === 'opencorporates_officer'">
+                  <el-button v-if="canTakeover && officerWait" type="primary"
+                    :disabled="workerMaintenance" :loading="challengeBusy.has(officerWait.key)"
+                    @click="runChallenge(officerWait, 'open')">打开验证窗口</el-button>
+                  <p v-if="officerWait && challengeReceipts[officerWait.key]" role="status">{{ challengeReceipts[officerWait.key] }}</p>
                   <p v-if="group.latest?.query">查询姓名 · {{ group.latest.query }}</p>
                   <p v-if="group.latest?.metadata.query_fallback">补查姓名 · {{ group.latest.metadata.query_fallback }}</p>
                   <small>同名任职记录仅供核对，不代表持股或已确认归属。</small>
@@ -1504,6 +1515,11 @@ onBeforeUnmount(() => {
     <el-dialog v-model="zoomOpen" title="地址证据大图" width="90vw" append-to-body>
       <img v-if="zoomDocumentId" class="evidence-zoom-image" :src="documentFilePath(zoomDocumentId)" alt="地址证据大图" />
     </el-dialog>
+    <VerificationWindow v-if="viewer && canTakeover && viewer.task.challenge_id" :key="viewer.task.key"
+      :token="viewer.token" :case-no="viewer.task.case_no" :item="viewer.task.itemId"
+      :challenge="viewer.task.challenge_id" :busy="challengeBusy.has(viewer.task.key)"
+      :receipt="challengeReceipts[viewer.task.key] || ''" @close="viewer = null"
+      @resume="runChallenge(viewer.task, 'resume')" />
     <SmartySettingsDialog v-if="admin" v-model="settingsOpen" @saved="load" />
     <AddressAutoSettings v-if="admin" v-model="autoSettingsOpen" :readonly="!canAuto" @saved="handleAutoSettingsSaved" />
   </section>

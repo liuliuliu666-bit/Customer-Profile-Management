@@ -185,6 +185,7 @@ class BrowserSession:
         self._launch = RLock()
         self.takeover = Event()
         self.challenge_target = None
+        self.view_command = None
         self.status = "running"
         self.reason = None
         self.updated_at = utc_now()
@@ -362,6 +363,7 @@ class BrowserSession:
             if page is None or page.is_closed():
                 page = await self._new_page(domain)
                 self._pages[domain] = page
+            self.view_command = None
             self.challenge_target = None
             if page.url != url:
                 try:
@@ -403,6 +405,7 @@ class BrowserSession:
         return self.run(self._verify_challenge(target), timeout=12)
 
     def release_challenge(self):
+        self.view_command = None
         self.challenge_target = None
         self.takeover.clear()
         self._set("running")

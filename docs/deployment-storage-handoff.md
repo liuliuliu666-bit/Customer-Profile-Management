@@ -65,3 +65,10 @@ Worker，保证 profile 不是热复制。恢复时同时恢复数据库与原�
 - Chrome 调试口 9223 仅绑回环，管理员用 SSH 转发。
 - Worker 设置在 Xvfb 下运行并固定 `BOND_BROWSER_HEADLESS=0`；缺少 Xvfb 时应启动失败，不自动降级为街景空画布模式。
 - `/srv/bond-data` 只允许 `bond` 服务和部署管理员访问。
+
+## OpenCorporates 网页接管
+
+Linux 生产环境优先从 BOND 的“打开验证窗口”接管对应标签页，
+详见 [在线人工验证](address-evidence.md#opencorporates-在线人工验证)。
+API 与采集服务须使用相同的数据根目录和系统账号。画面经 BOND 的 HTTPS 返回。
+无需对外开放 Chrome 调试端口。固定的 Chrome 配置目录沿用站点允许保留的登录状态。

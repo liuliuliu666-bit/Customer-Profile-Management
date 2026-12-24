@@ -24,7 +24,7 @@ import re
 from backend.app import audit, storage_guard
 from backend.app.services import (
     address_scheduler, browser_evidence, case_core_fields, demo, field_confidence, intake_rules, role_policy, smarty,
-    sorting_attachments, sorting_subject, subject_verification,
+    sorting_attachments, sorting_subject, subject_verification, verification_view,
 )
 from backend.app.services.browser_session import (
     NeedsHuman, NeedsNetwork, SESSION, BrowserUnavailable, browser_temp_path, profile_path,
@@ -1275,26 +1275,61 @@ def _pending_challenge(db, item_id, challenge_id):
     return row
 
 
-def challenge_command(store, user, item_id, challenge_id, action):
+def _viewer_hash(user, token):
+    return sha256(f"oc-view:{user['id']}:{token}".encode()).hexdigest()
+
+
+def challenge_view(store, user, item_id, challenge_id, body):
+    """每帧重新校验档案、任务、接管人、短期令牌及最新打开命令，输入绝不进入队列表。"""
+    _challenge_scope(store, user, item_id)
+    _require_command_worker(store, require_fresh=True)
+    target = f"{item_id}:{challenge_id}"
+    token, event = body.get("token"), body.get("event")
+    if not isinstance(token, str) or not token or not verification_view.valid_event(event):
+        raise ApiError(422, "无效的验证操作")
+    with store.db() as db:
+        challenge = _pending_challenge(db, item_id, challenge_id)
+        row = db.execute("""SELECT id,domain,token_hash,finished_at FROM address_evidence_commands
+                            WHERE action='challenge_open' ORDER BY id DESC LIMIT 1""").fetchone()
+    if (KIND_DOMAINS.get(challenge["kind"]) != "opencorporates" or not row or row["domain"] != target
+            or not row["finished_at"] or _now() - row["finished_at"] >= verification_view.TTL
+            or not secrets.compare_digest(row["token_hash"] or "", _viewer_hash(user, token))):
+        raise ApiError(409, verification_view.CLOSED)
+    try:
+        result = verification_view.exchange(store.root, row["id"], target, event)
+    except (OSError, ValueError):
+        raise ApiError(503, "验证窗口连接中断，请重新打开") from None
+    if result.get("error"):
+        raise ApiError(409, result["error"])
+    return result
+
+
+def challenge_command(store, user, item_id, challenge_id, action, *, viewer=False):
     """Queue an authorized command for a specific task and challenge."""
     _challenge_scope(store, user, item_id)
     _require_command_worker(store, require_fresh=True)
     if not external_worker_mode():
         raise ApiError(409, "此入口需要独立地址 Worker")
     with store.db(write=True) as db:
-        _pending_challenge(db, item_id, challenge_id)
+        challenge = _pending_challenge(db, item_id, challenge_id)
+        token = (secrets.token_urlsafe(32) if viewer and action == "open"
+                 and KIND_DOMAINS.get(challenge["kind"]) == "opencorporates"
+                 and (store.root / verification_view.SOCKET).is_socket() else None)
         target = f"{item_id}:{challenge_id}"
         action = f"challenge_{action}"
         pending = db.execute("""SELECT id FROM address_evidence_commands
             WHERE action=? AND domain=? AND status IN ('queued','running') ORDER BY id DESC LIMIT 1""",
             (action, target)).fetchone()
         if pending:
+            if token:
+                raise ApiError(409, "验证页正在打开，请稍后重试")
             return {"id": pending["id"]}
-        cursor = db.execute("""INSERT INTO address_evidence_commands(action,domain,status,created_at)
-                              VALUES (?,?,'queued',?)""", (action, target, _now()))
+        cursor = db.execute("""INSERT INTO address_evidence_commands(action,domain,status,created_at,token_hash)
+                              VALUES (?,?,'queued',?,?)""", (action, target, _now(),
+                                                              _viewer_hash(user, token) if token else None))
         audit.record(db, user, "address." + action, resource=f"task:{item_id}",
                      after={"challenge_id": challenge_id}, ip=user.get("ip", ""))
-        return {"id": cursor.lastrowid}
+        return {"id": cursor.lastrowid, **({"viewer": token} if token else {})}
 
 
 def challenge_command_status(store, user, item_id, challenge_id, command_id):
@@ -1539,6 +1574,9 @@ def execute_commands(store, worker_id=None, *, browser_available=False,
                 result = SESSION.open_login(command["domain"])
             elif command["action"] in ("challenge_open", "challenge_resume"):
                 result = _execute_challenge(store, command["action"], command["domain"])
+                if result.get("status") == "opened" and command["token_hash"]:
+                    SESSION.view_command = command["id"]
+                    result["reason"] = "请在当前页面完成 OpenCorporates 验证，再继续此档。"
             else:
                 result = SESSION.resume()
             status = SESSION.status if command["action"].startswith("challenge_") else result["status"]
