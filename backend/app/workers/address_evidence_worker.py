@@ -270,6 +270,12 @@ def main():
     root = root_for(args.acceptance, args.root)
     root.mkdir(parents=True, exist_ok=True)
     store = Store(root)
+    # 独立进程不共享 API 的模块变量，按同一开关加载。
+    from backend.app.agents.qwen_sorting import Config
+    try:
+        address_evidence.configure_vision(Config.from_env())
+    except ValueError:
+        address_evidence.configure_vision(None)
     worker = EvidenceWorker(store)
 
     def stop(*_):

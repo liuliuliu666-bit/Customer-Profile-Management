@@ -1553,6 +1553,11 @@ export function createBondApi(fetcher: typeof fetch = fetch, onUnauthorized = ()
     retryAddressEvidence: (caseNo: string, kind: AddressEvidenceKind) =>
       request<AddressEvidenceBatch>("/api/address-evidence/cases/" + encodeURIComponent(caseNo) + "/retry/" + kind,
         post(undefined, {})),
+    refreshStreetViews: (caseNos: string[]) =>
+      request<AddressEvidenceBatch>("/api/address-evidence/batches/streets", post(undefined, { case_nos: caseNos })),
+    chooseStreetView: (caseNo: string, version: number, index: number) =>
+      request<AddressEvidenceDetail>("/api/address-evidence/cases/" + encodeURIComponent(caseNo) +
+        "/versions/" + version + "/street-main", post(undefined, { index })),
     invalidateAddressEvidence: (caseNo: string, version: number, invalid = true) =>
       request<AddressEvidenceDetail>("/api/address-evidence/cases/" + encodeURIComponent(caseNo) +
         "/versions/" + version + "/invalid", post(undefined, { invalid })),

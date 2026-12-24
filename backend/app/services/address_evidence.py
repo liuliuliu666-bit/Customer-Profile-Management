@@ -816,9 +816,16 @@ def _save_document(store, number, kind, company, image):
 
 
 def _version(store, number, kind, status, query, *, metadata=None, url="", document_id=None,
-             error="", actor="automatic", manual=0, started=None, attempts=0):
+             error="", actor="automatic", manual=0, started=None, attempts=0, expected_version=None):
     now = _now()
     with store.db(write=True) as db:
+        if kind == "street_view":
+            latest = _latest_street(db, number)
+            if expected_version is not None and (not latest or latest["id"] != expected_version or latest["invalid"]):
+                raise ApiError(409, "街景已更新，请刷新后重新选择")
+            # 人工选择可能发生在采集期间，必须在写锁内再检查。
+            if not manual and latest and latest["manual"] and not latest["invalid"]:
+                return latest["id"]
         db.execute("UPDATE address_evidence_versions SET superseded=1 WHERE case_no=? AND kind=? AND superseded=0",
                    (number, kind))
         cursor = db.execute("""INSERT INTO address_evidence_versions
@@ -931,6 +938,11 @@ def _capture_stopped(store, context):
 
 
 def _capture_one(store, number, kind, context):
+    if kind == "street_view":
+        with store.db() as db:
+            latest = _latest_street(db, number)
+            if latest and latest["manual"] and not latest["invalid"]:
+                return "succeeded", latest["id"]
     network_retried = False
     for attempt in range(1, MAX_ATTEMPTS + 1):
         if _capture_stopped(store, context):
@@ -979,7 +991,13 @@ def _capture_one(store, number, kind, context):
         if _capture_stopped(store, context):
             return "cancelled", None
         document_id = filename = None
-        if result.image:
+        if kind == "street_view" and result.street_images:
+            for idx, raw in enumerate(result.street_images):
+                candidate_id, name = _save_document(store, number, kind, context["company"], raw)
+                result.metadata["candidates"][idx]["document_id"] = candidate_id
+                if result.status == "succeeded" and idx == result.metadata["selected_index"]:
+                    document_id, filename = candidate_id, name
+        elif result.image:
             document_id, filename = _save_document(store, number, kind, context["company"], result.image)
         metadata = {**result.metadata, "document_filename": filename}
         if kind == "opencorporates_company":
@@ -1777,11 +1795,66 @@ def detail(store, user, number):
             "auto_start": enabled and address_complete and not active and not valid}
 
 
+def _latest_street(db, number):
+    return db.execute("""SELECT * FROM address_evidence_versions WHERE case_no=? AND kind='street_view'
+                         ORDER BY id DESC LIMIT 1""", (number,)).fetchone()
+
+
+def select_street(store, user, number, version, index):
+    """只从当前版本同档候选中选择，保留原始评分和操作者，不接受客户端文件路径。"""
+    with store.db() as db:
+        store.require_case(db, number, user)
+        row = _latest_street(db, number)
+        if not row or row["id"] != version or row["invalid"]:
+            raise ApiError(409, "街景已更新，请刷新后重新选择")
+        meta = json.loads(row["metadata_json"])
+        candidates = meta.get("candidates", [])
+        if type(index) is not int or not 0 <= index < len(candidates):
+            raise ApiError(422, "请选择有效候选图")
+        item = candidates[index]
+        doc = item.get("document_id")
+        if not db.execute("SELECT 1 FROM documents WHERE id=? AND case_no=? AND role='evidence:street_view'",
+                          (doc, number)).fetchone():
+            raise ApiError(422, "候选图不可用")
+        if item.get("number_check") == "conflict":
+            raise ApiError(422, "门牌冲突，请核实后人工补图")
+    meta.update(selected_index=index, heading=item["heading"], selected_from=version)
+    _version(store, number, "street_view", "succeeded", row["query"], metadata=meta, url=item["url"],
+             document_id=doc, actor=user["username"], manual=1, expected_version=version)
+    return detail(store, user, number)
+
+
+def refresh_streets(store, user, numbers):
+    """重采勾选范围内缺失、旧版或不合格的街景，跳过人工主图和运行中的任务。"""
+    from backend.app.services.street_quality import RULE
+    if not isinstance(numbers, list) or not 1 <= len(numbers) <= MAX_CASES or not all(
+            isinstance(n, str) for n in numbers):
+        raise ApiError(422, "请勾选 1 至 150 份档案")
+    pending = []
+    with store.db() as db:
+        for number in dict.fromkeys(numbers):
+            store.require_case(db, number, user)
+            row = _latest_street(db, number)
+            if row and not row["invalid"] and (row["manual"] or (
+                    row["status"] == "succeeded" and row["document_id"] and
+                    json.loads(row["metadata_json"]).get("street_rule") == RULE)):
+                continue
+            if not _has_active_item(db, [number]):
+                pending.append(number)
+    if not pending:
+        raise ApiError(422, "选中档案没有需要重采的街景")
+    return create(store, user, pending, kinds=("street_view",), allow_valid_evidence=True)
+
+
 def retry(store, user, number, kind):
     if kind not in KINDS:
         raise ApiError(404, "证据类型不存在")
     with store.db() as db:
         store.require_case(db, number, user)
+        if kind == "street_view":
+            latest = _latest_street(db, number)
+            if latest and latest["manual"] and not latest["invalid"]:
+                raise ApiError(409, "已保留人工主图，如需重采请先标无效")
     return create(store, user, [number], kinds=(kind,), confirmed=True,
                   allow_valid_evidence=True)
 

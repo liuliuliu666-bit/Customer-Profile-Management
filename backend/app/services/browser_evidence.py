@@ -9,8 +9,7 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 from io import BytesIO
 from pathlib import Path
-from urllib.parse import quote_plus, urlencode, urlsplit
-from base64 import b64encode
+from urllib.parse import parse_qs, quote_plus, urlencode, urlsplit
 import asyncio
 import json
 import math
@@ -20,7 +19,7 @@ import time
 
 from PIL import Image, ImageDraw, ImageFont, ImageOps
 
-from backend.app.services import smarty
+from backend.app.services import smarty, street_camera, street_quality
 from backend.app.services import subject_verification
 from backend.app.services.provider_guard import CircuitOpen, ThrottleCircuit
 from backend.app.services.browser_session import (
@@ -48,6 +47,7 @@ class Capture:
     url: str
     query: str
     reason: str = ""
+    street_images: list[bytes] | None = None
 
 
 def _now():
@@ -474,7 +474,7 @@ async def _map_place(page, address):
 
 # 地点页的全景参数可从 3a 变为 59a、293a 等值。入口等待与逐帧检查共用规则。
 # 非标准高度还须包含航向、倾角和全景数据，避免采用普通地图或倾斜的三维地图。
-_PANO_VIEW = r",(?:3a,\d+(?:\.\d+)?y(?:,|/|$)|\d+(?:\.\d+)?a,\d+(?:\.\d+)?y,-?\d+(?:\.\d+)?h,\d+(?:\.\d+)?t(?:,|/|$)[^?#]*!1e1!3m)"
+_PANO_VIEW = r",(?:3a,\d+(?:\.\d+)?y(?:,|/|$)|\d+(?:\.\d+)?a,\d+(?:\.\d+)?y,(?:-?\d+(?:\.\d+)?h,)?\d+(?:\.\d+)?t(?:,|/|$)[^?#]*!1e1!3m)"
 
 
 def _panorama_url(url):
@@ -518,20 +518,36 @@ async def _open_street_entry(page):
 
 
 def _building_query(address):
-    """楼层和套间只从地图重查参数中去掉，原始证据地址保持不变。"""
+    """仅简化地图查询，保留原始证据地址；避免把 Stevens 等街名当作 STE。"""
     parts = smarty.address_components(address["value"])
     parts.update({k: address[k] for k in parts if address.get(k)})
     if not smarty.complete(parts):
         return None
-    street = re.split(r"(?:\s+|,\s*)(?:APT|STE|SUITE|UNIT|FL|FLOOR|RM|ROOM|#)\s*[\w-]+\b",
+    street = re.split(r"(?:\s+|,\s*)(?:(?:APT|STE|SUITE|UNIT|FL|FLOOR|RM|ROOM)(?:\b|(?=\d))\.?\s*#?|#)\s*[\w-]+\b",
                       parts["street"], maxsplit=1, flags=re.I)[0].strip()
-    return f"{street}, {parts['city']}, {parts['state']} {parts['zipcode']}"
+    return f"{street}, {parts['city']}, {parts['state']} {parts['zipcode'].split('-')[0]}"
 
 
 async def _enter_place_panorama(page, place_url):
     """仅用已核对地点的标记坐标补查，拒绝用地图中心或路线终点猜测地点。"""
     if "/maps/dir/" in place_url:
         return False
+    # 点击地点卡有时打开游客全景。优先锁定地址预览提供的室外机位，仍须核对实拍位置。
+    target = street_camera.pin(place_url)
+    if target:
+        preview = page.locator('img[src*="streetviewpixels"][src*="panoid="]').first
+        try:
+            src = await preview.get_attribute("src", timeout=3500)
+        except Exception:
+            src = ""
+        pano = parse_qs(urlsplit(src or "").query).get("panoid", [""])[0]
+        if re.fullmatch(r"[\w-]{22}", pano):
+            view = await _navigate_camera(page, street_camera.url(target) + "&pano=" + pano)
+            if view and view.pano == pano and street_camera.aim(view, target):
+                return True
+            await page.goto(place_url, wait_until="domcontentloaded", timeout=18000)
+            await prepare_page(page)
+            await _check_challenge(page)
     if await _open_street_entry(page):
         return True
     pin = re.search(r"!3d(-?\d+\.\d+)!4d(-?\d+\.\d+)", place_url)
@@ -730,7 +746,7 @@ async def _panorama_screenshot(page, rect):
 
 
 def building_occupancy(image_bytes):
-    """用中央区域边缘密度近似判断建筑可见占比，低值触发重找视角。"""
+    """用中央区域边缘密度排除纯色画布，不能据此判定存在建筑。"""
     import cv2
     import numpy as np
     image = cv2.imdecode(np.frombuffer(image_bytes, dtype=np.uint8), cv2.IMREAD_GRAYSCALE)
@@ -742,37 +758,98 @@ def building_occupancy(image_bytes):
     return round(float((edges > 0).mean()), 4)
 
 
-async def qwen_building_choice(candidates, config):
-    """低阈值时让视觉模型只判断候选是否真有建筑并选方向。"""
-    if config is None or not candidates:
-        return None
-    from backend.app.agents import qwen_sorting
-    content = [{
-        "type": "text",
-        "text": ("Inspect these Street View candidates. Return JSON only: "
-                 '{"building":true|false,"index":number}. Choose the candidate with the most visible '
-                 "building facade. index is zero-based. building=false when all lack a real building. "
-                 "Ignore UI overlays and watermarks."),
-    }]
-    for _, _, image, _ in candidates[:4]:
-        content.append({"type": "image_url", "image_url": {
-            "url": "data:image/jpeg;base64," + b64encode(
-                Image.open(BytesIO(image)).convert("RGB").resize((960, 640))).decode()
-        }})
-    payload = {"model": config.model, "temperature": 0, "max_tokens": 80,
-               "messages": [{"role": "user", "content": content}]}
-    try:
-        response = await asyncio.to_thread(qwen_sorting.request_vendor, config, payload)
-    except Exception:
-        return None
-    try:
-        value = response["choices"][0]["message"]["content"].strip()
-        fence = re.fullmatch(r"```(?:json)?\s*(.*?)\s*```", value, re.I | re.S)
-        parsed = json.loads(fence.group(1) if fence else value)
-        index = int(parsed.get("index", 0))
-        return parsed.get("building") is True and 0 <= index < len(candidates)
-    except (KeyError, IndexError, TypeError, ValueError):
-        return None
+async def _navigate_camera(page, url):
+    """每次导航都重新检查站点限制，不能在验证码后继续换点。"""
+    await page.goto(url, wait_until="domcontentloaded", timeout=18000)
+    await prepare_page(page)
+    if await _wait_panorama(page):
+        await page.wait_for_timeout(1100)
+        await _check_challenge(page)
+        if "limited view of google maps" in (await page.locator("body").inner_text(timeout=3000)).casefold():
+            raise NeedsHuman("Google 地图访问受限")
+        return street_camera.camera(page.url)
+
+
+async def _target_shot(page, view, target, pitch):
+    await _navigate_camera(page, street_camera.url(view, target, pitch))
+    for delay in (1600, 2800, 3500):
+        await page.wait_for_timeout(delay)
+        await _check_challenge(page)
+        actual = street_camera.camera(page.url)
+        rect = await _street_canvas(page)
+        if not rect or not street_camera.aligned(actual, view):
+            continue
+        shot = await _panorama_screenshot(page, rect)
+        if (street_camera.aligned(street_camera.camera(page.url), view)
+                and _image_mean(shot) > 18 and building_occupancy(shot) > 0):
+            return shot, actual, page.url
+
+
+async def _facade_capture(page, address, place_url, canvas, vision, metadata):
+    """先拍正面，质量不足再从街道两侧回望；未通过定位和视觉双重核对的图仅供复核。"""
+    target = street_camera.pin(place_url)
+    front = street_camera.aim(street_camera.camera(page.url), target)
+    metadata.update(street_rule=street_quality.RULE, coordinates=target, candidates=[])
+    if not front:
+        return Capture("needs_review", await _panorama_screenshot(page, canvas), metadata,
+                       page.url, address["value"], "无法确认目标建筑或室外机位，需人工复核")
+    shots = []
+    candidates = metadata["candidates"]
+    deadline = time.monotonic() + 100
+
+    async def take(side):
+        view = front
+        pitch = 6
+        label = "正面"
+        if side:
+            point = street_camera.offset(front, target, side)
+            nearby = await _navigate_camera(page, street_camera.url(point))
+            view = street_camera.side_camera(front, target, side, nearby)
+            label = "左侧" if side < 0 else "右侧"
+            if not view or any(c["pano"] == view.pano for c in candidates):
+                view = front._replace(heading=(front.heading + side * 18) % 360)
+                label += "微调"
+                pitch = 12
+        result = await _target_shot(page, view, target, pitch)
+        if not result:
+            return
+        raw, actual, url = result
+        if raw in shots:
+            return
+        shots.append(raw)
+        candidates.append(dict(label=label, heading=actual.heading, pitch=pitch, pano=actual.pano,
+                               camera=list(actual[:2]), distance=round(street_camera.metres(actual, target), 1),
+                               url=url, eligible=False, reason="视觉复核不可用"))
+
+    for sides in ((0,), (-1, 1)):
+        start = len(shots)
+        for side in sides:
+            if time.monotonic() >= deadline:
+                break
+            try:
+                await take(side)
+            except (NeedsHuman, NeedsNetwork):
+                raise
+            except Exception as exc:
+                metadata.setdefault("camera_errors", []).append(type(exc).__name__)
+        if len(shots) > start:
+            reviews = await street_quality.review(shots[start:], vision, address.get("street") or address["value"])
+            for i, review in reviews.items():
+                item = candidates[start+i]
+                if review:
+                    item.update(review)
+                    if item["distance"] > 80 and item["number_check"] != "match":
+                        item.update(eligible=False, reason="远景未核实门牌")
+        if candidates and candidates[0]["eligible"] and candidates[0]["score"] >= 85:
+            break
+    if not candidates:
+        return Capture("needs_review", None, metadata, place_url, address["value"], "未取得对准目标的清晰全景")
+    best = max(range(len(shots)), key=lambda i: (candidates[i]["eligible"], candidates[i].get("score", 0)))
+    chosen = candidates[best]
+    metadata.update(selected_index=best, heading=chosen["heading"])
+    return Capture("succeeded" if chosen["eligible"] else "needs_review",
+                   shots[best] if chosen["eligible"] else None, metadata, chosen["url"],
+                   address["value"], chosen["reason"], shots)
 
 
 def parse_result_count(text):
@@ -1460,8 +1537,12 @@ async def capture_opencorporates(page, address, holder, company_meta=None):
 
 
 async def capture_street_view(page, address, vision=None):
+    original = address
+    building = _building_query(address)
+    if building:
+        address = {**address, "value": building, "street": building.split(",")[0]}
     try:
-        await page.goto(MAPS_SEARCH_URL + "?" + urlencode({"api": "1", "query": address["value"]}),
+        await page.goto(MAPS_SEARCH_URL + "?" + urlencode({"api": "1", "hl": "en", "query": address["value"]}),
                         wait_until="domcontentloaded", timeout=45000)
         await prepare_page(page)
         await _assert_loaded(page)
@@ -1472,6 +1553,7 @@ async def capture_street_view(page, address, vision=None):
     except Exception as error:
         return Capture("failed", None, {"panorama": False}, page.url, address["value"], str(error))
     coordinates, body = await _map_place(page, address)
+    address = original
     place_name = ""
     try:
         place_name = (await page.locator("h1").first.inner_text(timeout=1500)).strip()
@@ -1513,7 +1595,25 @@ async def capture_street_view(page, address, vision=None):
                         "place_matched": True, "street_entry": True, "panorama": False,
                         "street_diagnostics": diagnostics},
                        page.url, address["value"], "街景入口存在，但全景画布未加载")
-    await _activate_street_imagery(page, canvas)
+    # 已取得实拍机位时直接打开指定方位，不在初始未渲染的画布上点击或拖动改变机位。
+    target = street_camera.pin(place_url)
+    aimed = street_camera.aim(street_camera.camera(page.url), target)
+    if target and not aimed and "!2e10" in page.url:
+        # 地点卡有时优先打开游客全景。从建筑四周找室外机位，始终回望同一标记。
+        for angle in (0, 90, 180, 270):
+            radians = math.radians(angle)
+            point = (target[0] + 32 * math.cos(radians) / 111320,
+                     target[1] + 32 * math.sin(radians) / (111320 * math.cos(math.radians(target[0]))))
+            actual = await _navigate_camera(page, street_camera.url(point))
+            if actual and street_camera.metres(actual, point) <= 25:
+                aimed = street_camera.aim(actual, target)
+                if aimed:
+                    break
+        if not aimed:
+            return Capture("needs_review", None, {"panorama": False, "street_rule": street_quality.RULE},
+                           place_url, address["value"], "未找到可核实的室外街景机位")
+    if not aimed:
+        await _activate_street_imagery(page, canvas)
     street_body = await page.locator("body").inner_text(timeout=5000)
     canvas = await _street_canvas(page)
     if any(token in street_body.casefold() for token in (
@@ -1525,57 +1625,18 @@ async def capture_street_view(page, address, vision=None):
                         "street_entry": True, "panorama": False,
                         "page_text": street_body[:12000]},
                        page.url, address["value"], "该点无街景")
-    if not canvas or _image_mean(await _panorama_clip_screenshot(page, canvas)) <= 18:
+    if not aimed and (not canvas or _image_mean(await _panorama_clip_screenshot(page, canvas)) <= 18):
         return Capture("failed", None,
                        {"coordinates": list(coordinates), "fallback": False,
                         "place_name": place_name, "place_matched": True,
                         "street_entry": True, "panorama": False},
                        page.url, address["value"], "街景画面过暗或空画布")
-    if not await _canvas_changed(page, canvas):
+    if not aimed and not await _canvas_changed(page, canvas):
         return Capture("failed", None,
                        {"coordinates": list(coordinates), "fallback": False, "place_name": place_name,
                         "place_matched": True, "street_entry": True, "panorama": False,
                         "canvas_static": True},
                        page.url, address["value"], "全景画布中心像素无变化")
-    lat, lng = coordinates
-    choices = []
-    headings = (0, 55, 110, 165, 220, 275)
-    for index, heading in enumerate(headings):
-        canvas = await _street_canvas(page)
-        if not canvas:
-            break
-        shot = await _panorama_screenshot(page, canvas)
-        if not _panorama_url(page.url):
-            break
-        occupancy = building_occupancy(shot)
-        choices.append((occupancy, heading, shot, page.url))
-        if index < len(headings) - 1:
-            center_x, center_y = canvas["x"] + canvas["width"] / 2, canvas["y"] + canvas["height"] / 2
-            await page.mouse.move(center_x, center_y)
-            await page.mouse.down()
-            await page.mouse.move(center_x - canvas["width"] * .38, center_y, steps=12)
-            await page.mouse.up()
-            await page.wait_for_timeout(1000)
-    if not choices:
-        return Capture("failed", None,
-                       {"coordinates": [lat, lng], "fallback": False, "place_matched": True,
-                        "street_entry": True, "panorama": False},
-                       page.url, address["value"], "该点无街景")
-    occupancy, heading, best, best_url = max(choices, key=lambda item: item[0])
-    metadata = {"coordinates": [lat, lng], "heading": heading, "building_occupancy": occupancy,
-                "place_name": place_name, "place_matched": True, "street_entry": True,
-                "fallback": False, "panorama": True, "candidates": [
-                    {"heading": item[1], "occupancy": item[0]} for item in choices],
-                "page_text": body[:12000]}
-    if occupancy >= 0.055:
-        return Capture("succeeded", best, metadata, best_url, address["value"])
-    vision_index = await qwen_building_choice(choices, vision)
-    metadata["vision_review"] = "building" if vision_index is not None else (
-        "no_building" if vision is not None else "unavailable")
-    if vision_index is not None:
-        chosen = choices[vision_index]
-        metadata["heading"] = chosen[1]
-        metadata["building_occupancy"] = chosen[0]
-        return Capture("succeeded", chosen[2], metadata, chosen[3], address["value"])
-    return Capture("failed", best, metadata, best_url, address["value"],
-                   "未找到合格建筑视角")
+    return await _facade_capture(page, address, place_url, canvas, vision, {
+        "place_name": place_name, "place_matched": True, "street_entry": True,
+        "panorama": True, "fallback": False})

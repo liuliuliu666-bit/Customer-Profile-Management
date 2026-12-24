@@ -159,6 +159,7 @@
 验收见 [地址核验](address-evidence.md#google-街景专用隧道) 和 `backend/tests/test_maps_tunnel.py`。
 
 街景核验支持加州州道编号别名。地点未匹配与地点已匹配但未找到街景入口分开提示。
+建筑主图按目标坐标定向，正面不足时补拍两侧。旧版和不合格自动街景需复核或重采，人工主图受保护。详见[街景建筑主图](address-evidence.md#街景建筑主图)。
 验收见 `backend/tests/test_browser_session.py` 和 `frontend/tests/bond-address-review.test.mjs`。
 
 OpenCorporates 登录及验证码接管已接入地址核验待办与 Officers 卡片。

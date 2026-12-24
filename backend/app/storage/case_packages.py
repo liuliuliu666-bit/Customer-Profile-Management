@@ -167,7 +167,7 @@ def preview(store, number, user):
         docs = {doc["id"]: dict(doc) for doc in db.execute("SELECT * FROM documents WHERE case_no=?", (number,))}
         entries = [dict(entry) for entry in db.execute("SELECT * FROM intake_entries WHERE case_no=? ORDER BY id", (number,))]
         evidence = [dict(item) for item in db.execute(
-            """SELECT * FROM address_evidence_versions WHERE case_no=? AND document_id IS NOT NULL
+            """SELECT * FROM address_evidence_versions WHERE case_no=? AND (document_id IS NOT NULL OR kind='street_view')
                ORDER BY id""", (number,))]
         sheet_images = [dict(item) for item in db.execute(
             "SELECT position,kind,filename,sha256 FROM case_sheet_images WHERE case_no=? ORDER BY position",
@@ -176,10 +176,17 @@ def preview(store, number, user):
     sheet_images = [item for item in sheet_images if item["kind"] != "person_check"]
     current_evidence = {}
     for item in reversed(evidence):
+        if item["kind"] == "street_view" and not item["invalid"]:
+            # 未审核的旧版街景与候选图不随包导出，保留手工主图及历史文件。
+            if item["status"] != "succeeded" or not (item["manual"] or
+                    json.loads(item["metadata_json"]).get("street_rule")):
+                current_evidence.setdefault("street_view", None)
+                continue
         if item["document_id"] and not item["invalid"] and item["kind"] not in current_evidence:
             current_evidence[item["kind"]] = item["document_id"]
     current_evidence_ids = set(current_evidence.values())
     evidence_document_ids = {item["document_id"] for item in evidence}
+    evidence_document_ids.update(key for key, doc in docs.items() if doc["role"] == "evidence:street_view")
     typed = {doc["id"]: doc for doc in detail["documents"]}
     fields = {field["key"]: field for field in detail["fields"]}
     company = fields.get("company.name", {})

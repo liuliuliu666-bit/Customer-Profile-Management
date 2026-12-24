@@ -616,7 +616,8 @@ class BrowserChallengeTest(TestCase):
             result = asyncio.run(browser_evidence.capture_street_view(page, address))
         self.assertNotIn("STE", page.building_url)
         self.assertIn("34.1%2C-118.2", page.pin_url)
-        self.assertEqual(result.status, "succeeded")
+        # 旧模拟全景无室外 pano ID，不能仅凭纹理判定成功。
+        self.assertEqual(result.status, "needs_review")
         self.assertEqual(result.query, address["value"])
 
     def test_zero_officers_require_review(self):
@@ -814,23 +815,33 @@ class BrowserChallengeTest(TestCase):
     def test_low_building_panorama_keeps_real_panorama_for_review(self):
         address = {"value": "100 SAMPLE ST, SAMPLE CITY, CA 90000"}
         result = asyncio.run(browser_evidence.capture_street_view(PanoramaPage(), address))
-        self.assertEqual(result.status, "failed")
+        self.assertEqual(result.status, "needs_review")
         self.assertFalse(result.metadata["fallback"])
         self.assertTrue(result.metadata["panorama"])
-        self.assertTrue(result.metadata["candidates"])
-        self.assertIn("未找到合格", result.reason)
+        self.assertTrue(result.image)
+        self.assertIn("机位", result.reason)
 
     def test_vision_can_choose_low_scoring_building_direction(self):
         address = {"value": "100 SAMPLE ST, SAMPLE CITY, CA 90000"}
 
-        async def choose(_candidates, _vision):
-            return 1
+        from backend.app.services import street_quality
+        page = PanoramaPage()
+        page.url = "https://www.google.com/maps/@34.1001,-118.2,3a,75y,30h,90t/data=!1soutdoor!2e0"
+        async def snap(page, view, target, pitch):
+            return str(view.heading).encode(), view, page.url
 
-        with patch.object(browser_evidence, "qwen_building_choice", new=choose):
-            result = asyncio.run(browser_evidence.capture_street_view(
-                PanoramaPage(), address, vision=object()))
+        reviews = [{0: {"eligible": False, "score": 91, "reason": "道路为主"}},
+                   {0: {"eligible": True, "score": 78, "reason": ""},
+                    1: {"eligible": True, "score": 96, "reason": ""}}]
+        with patch.object(browser_evidence, "_target_shot", new=snap), \
+                patch.object(browser_evidence, "_navigate_camera", return_value=None), \
+                patch.object(street_quality, "review", side_effect=reviews):
+            result = asyncio.run(browser_evidence._facade_capture(
+                page, address, "/maps/place/Test/data=!3d34.1!4d-118.2", {}, object(), {}))
         self.assertEqual(result.status, "succeeded")
-        self.assertEqual(result.metadata["heading"], 55)
+        self.assertEqual(result.metadata["heading"], 198)
+        self.assertEqual(result.metadata["selected_index"], 2)
+        self.assertEqual(result.image, b"198")
 
     def test_officer_wrong_name_does_not_save_a_search_image(self):
         class WrongName(SearchPage):
@@ -911,7 +922,7 @@ class BrowserChallengeTest(TestCase):
         with patch.object(browser_evidence, "building_occupancy", return_value=.25):
             result = asyncio.run(browser_evidence.capture_street_view(
                 page, {"value": "100 SAMPLE ST, SAMPLE CITY, CA 90000"}))
-        self.assertEqual(result.status, "succeeded", result.reason)
+        self.assertEqual(result.status, "needs_review", result.reason)
         self.assertTrue(result.image)
         self.assertIn("293a,", result.url)
         self.assertTrue(browser_evidence._panorama_url(result.url.replace("293a,", "59a,")))

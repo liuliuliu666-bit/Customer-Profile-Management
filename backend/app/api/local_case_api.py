@@ -60,7 +60,7 @@ EVIDENCE_CHALLENGE_PATH = re.compile(
 EVIDENCE_SETTINGS_PATH = "/api/address-evidence/settings"
 EVIDENCE_CASE_PATH = re.compile(
     r"/api/address-evidence/cases/(" + cases.CASE_NO +
-    r")(?:/(collect(?:/auto)?|preflight)|/retry/([a-z_]+)|/versions/(\d+)/(invalid|note|summary)|/manual/([a-z_]+))?")
+    r")(?:/(collect(?:/auto)?|preflight)|/retry/([a-z_]+)|/versions/(\d+)/(invalid|note|summary|street-main)|/manual/([a-z_]+))?")
 EVIDENCE_BATCH_PATH = re.compile(r"/api/address-evidence/batches(?:/(\d+)(?:/(pause|resume|cancel))?)?")
 EVIDENCE_ACTIVITY_PATH = "/api/address-evidence/activity"
 EVIDENCE_CONTROL_STOP_PATH = "/api/address-evidence/batches/stop"
@@ -453,6 +453,16 @@ class Handler(BaseHTTPRequestHandler):
             require_permission(user, "address.collect")
             return self.json(address_evidence.stop_control_group(
                 store, user, self.read_json().get("launch_group")))
+        if path == "/api/address-evidence/batches/streets" and self.command == "POST":
+            require_permission(user, "address.retry")
+            require_permission(user, "address.collect")
+            return self.json(address_evidence.refresh_streets(store, user, self.read_json().get("case_nos")), 202)
+        if evidence_case and self.command == "POST" and evidence_case[5] == "street-main":
+            require_permission(user, "address.manual")
+            result = address_evidence.select_street(store, user, evidence_case[1], int(evidence_case[4]),
+                                                    self.read_json().get("index"))
+            self.audit_case(user, "address.manual", evidence_case[1], f"street-main:{evidence_case[4]}")
+            return self.json(result)
         if evidence_case and self.command == "POST" and evidence_case[3]:
             require_permission(user, "address.retry")
             result = address_evidence.retry(store, user, evidence_case[1], evidence_case[3])

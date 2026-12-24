@@ -59,6 +59,49 @@ class EvidenceStoreTest(TestCase):
             db.execute("UPDATE cases SET result=? WHERE case_no=?", (json.dumps(result), number))
         return store, owner, number
 
+    def test_street_candidates_private_until_confirmed_and_manual_protected(self):
+        from backend.app.storage.local_case_store import ApiError
+        from backend.app.services.street_quality import RULE
+        with temporary_directory() as directory:
+            store, owner, number = self.make(directory)
+            context = address_evidence._context(store, owner, number)
+            items = [dict(heading=90, number_check=check, url="") for check in ("unknown", "conflict")]
+            result = browser_evidence.Capture("needs_review", None, {
+                "street_rule": RULE, "candidates": items, "selected_index": 0,
+            }, "", context["address_value"], "需复核", [png("blue"), png("red")])
+            with patch.object(address_evidence, "_browser_capture", return_value=result), \
+                    patch.object(SESSION, "run", side_effect=asyncio.run):
+                status, version = address_evidence._capture_one(store, number, "street_view", context)
+            self.assertEqual(status, "needs_review")
+            ids = {item["document_id"] for item in items}
+            def exported():
+                plan, _ = case_packages.preview(store, number, owner)
+                return ids.intersection(item["document_id"] for item in plan["items"])
+            self.assertFalse(exported())
+            with self.assertRaises(ApiError):
+                address_evidence.select_street(store, owner, number, version, 1)
+            address_evidence.select_street(store, owner, number, version, 0)
+            with self.assertRaises(ApiError):
+                address_evidence.select_street(store, owner, number, version, 0)
+            with self.assertRaises(ApiError):
+                address_evidence.refresh_streets(store, owner, [number])
+            address_evidence._version(store, number, "street_view", "failed", "")
+            self.assertEqual(exported(), {items[0]["document_id"]})
+
+    def test_street_refresh_only_enqueues_old_street(self):
+        with temporary_directory() as directory:
+            store, owner, number = self.make(directory)
+            legacy, _ = address_evidence._save_document(store, number, "street_view", "TEST", png())
+            address_evidence._version(store, number, "street_view", "succeeded", "", document_id=legacy)
+            plan, _ = case_packages.preview(store, number, owner)
+            self.assertNotIn(legacy, [item["document_id"] for item in plan["items"]])
+            with patch.object(address_evidence, "_wake"):
+                batch = address_evidence.refresh_streets(store, owner, [number, number])
+            with store.db() as db:
+                rows = db.execute("SELECT kinds_json FROM address_evidence_items WHERE batch_id=?",
+                                  (batch["id"],)).fetchall()
+            self.assertEqual([json.loads(r[0]) for r in rows], [["street_view"]])
+
     def test_versions_stay_historical_and_only_latest_is_exported(self):
         with temporary_directory() as directory:
             store, owner, first_number = self.make(directory)
@@ -446,7 +489,8 @@ class EvidenceStoreTest(TestCase):
                 return browser_evidence.Capture("succeeded", png(), metadata, "https://oc.test", value)
 
             async def street(*_, **_kwargs):
-                return browser_evidence.Capture("succeeded", png(), {}, "https://maps.test", "q")
+                return browser_evidence.Capture("succeeded", png(), {"street_rule": "facade-v1"},
+                                                "https://maps.test", "q")
 
             with patch.object(SESSION, "page", page), patch.object(SESSION, "run", run), \
                     patch.object(browser_evidence, "capture_smarty", new=capture), \

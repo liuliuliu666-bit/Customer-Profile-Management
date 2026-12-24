@@ -5,7 +5,7 @@
  */
 import { computed, nextTick, onBeforeUnmount, reactive, ref } from "vue";
 import { useRoute, useRouter } from "vue-router";
-import { ElDropdown, ElDropdownItem, ElDropdownMenu, ElMessage } from "element-plus";
+import { ElDropdown, ElDropdownItem, ElDropdownMenu, ElMessage, ElMessageBox } from "element-plus";
 import {
   BondHttpError, type AddressEvidenceActivity, type AddressEvidenceActivityBatch,
   type AddressEvidenceBatch, type AddressControlPreview, type AddressControlReceipt,
@@ -452,6 +452,46 @@ async function collectEvidence(automatic = false) {
     }
   } finally {
     if (automatic) evidenceAutoStarting.value = false;
+  }
+}
+
+type StreetCandidate = {
+  document_id: number; label: string; distance: number; heading: number; score?: number;
+  number_check?: string; reason?: string; building?: boolean; blocked?: boolean;
+};
+function streetCandidates(version: AddressEvidenceVersion): StreetCandidate[] {
+  const items = version.metadata.candidates;
+  return version.metadata.street_rule && Array.isArray(items) ? items : [];
+}
+
+async function chooseStreet(version: AddressEvidenceVersion, index: number) {
+  const number = selected.value?.item.case_no;
+  if (!number) return;
+  try {
+    await ElMessageBox.confirm("请核对建筑位置和门牌。确认后该图将用于导出，自动采集将保留此图。", "设为街景主图");
+    const updated = await api.chooseStreetView(number, version.id, index);
+    if (selected.value?.item.case_no === number) evidence.value = updated;
+    ElMessage.success("已保存人工主图");
+  } catch (failure) {
+    if (failure instanceof Error) ElMessage.error(failure.message);
+  }
+}
+
+async function refreshStreets() {
+  const numbers = selectedRows.value.map(item => item.case_no);
+  if (!numbers.length || evidenceBatchBusy.value) return;
+  evidenceBatchBusy.value = true;
+  try {
+    await ElMessageBox.confirm("仅重采选中 " + numbers.length +
+      " 档中缺失、旧版或未通过的 Google 街景。跳过人工主图和采集中档案，保留 Excel 原图。", "重新采集街景");
+    const batch = await api.refreshStreetViews(numbers);
+    evidenceBatch.value = batch;
+    evidenceBatchOpen.value = true;
+    pollEvidenceBatch(batch.id);
+  } catch (failure) {
+    if (failure instanceof Error) ElMessage.error(failure.message);
+  } finally {
+    evidenceBatchBusy.value = false;
   }
 }
 
@@ -949,6 +989,8 @@ onBeforeUnmount(() => {
           <el-button :loading="cleaning">更多 ▾</el-button>
           <template #dropdown>
             <el-dropdown-menu>
+              <el-dropdown-item v-if="canCollect && canRetry" :disabled="!selectedRows.length || evidenceBatchBusy"
+                @click="refreshStreets">重采选中档案的旧版及不合格街景</el-dropdown-item>
               <el-dropdown-item v-if="canCollect" :disabled="!selectedRows.length" @click="prepareBatch(false)">Smarty API 核验选中档案</el-dropdown-item>
               <el-dropdown-item v-if="canCollect" @click="prepareBatch(true)">Smarty API 核验筛选结果</el-dropdown-item>
               <el-dropdown-item v-if="admin" @click="settingsOpen = true">Smarty 设置</el-dropdown-item>
@@ -1263,7 +1305,7 @@ onBeforeUnmount(() => {
                       evidenceDisplayStatus(group.latest) === "needs_review" ? "结果待人工复核" :
                       evidenceDisplayStatus(group.latest) === "needs_login" ? "站点要求人工验证" :
                       evidenceDisplayStatus(group.latest) === "needs_network" ? "服务器出口判定为 VPN" : "采集失败" }}
-                    · {{ group.latest.manual ? "人工补图" : "站点采集" }}
+                    · {{ group.latest.metadata.selected_from ? "人工选图" : group.latest.manual ? "人工补图" : "站点采集" }}
                   </p>
                   <p v-if="group.kind === 'street_view' && group.latest.metadata.place_matched === false"
                     class="address-missing">地图地点未匹配，请打开原文核对门牌、街道和邮编。</p>
@@ -1292,6 +1334,27 @@ onBeforeUnmount(() => {
                     该版本没有 Officers 搜索结果截图，请重新采集。
                   </p>
                 </template>
+                <template v-if="group.kind === 'street_view' && group.latest">
+                  <small v-if="!group.latest.manual && !group.latest.metadata.street_rule">旧版街景未经建筑复核，重采通过后可导出。</small>
+                  <details v-if="streetCandidates(group.latest).length" :open="group.latest.status !== 'succeeded'">
+                    <summary>查看候选图片（{{ streetCandidates(group.latest).length }}）</summary>
+                    <div class="street-options">
+                      <div v-for="(shot, index) in streetCandidates(group.latest)" :key="shot.document_id">
+                        <button type="button" @click="zoomEvidence(shot.document_id)">
+                          <img :src="documentFilePath(shot.document_id)" :alt="shot.label + '街景'" loading="lazy" />
+                        </button>
+                        <strong>{{ shot.label }} · {{ shot.distance }} 米 · {{ shot.score == null ? "未评分" : shot.score + " 分" }}</strong>
+                        <small>{{ shot.number_check === "match" ? "门牌一致" : shot.number_check === "conflict" ? "门牌冲突" : "门牌未确认" }}
+                          · {{ shot.heading }}°</small>
+                        <small v-if="shot.reason">{{ shot.reason }}</small>
+                        <el-button v-if="canManual && !group.latest.invalid" size="small"
+                          :disabled="shot.number_check === 'conflict' || (group.latest.manual && group.latest.document_id === shot.document_id)"
+                          @click="chooseStreet(group.latest, index)">{{ group.latest.document_id === shot.document_id ?
+                            (group.latest.manual ? "人工主图" : "确认当前主图") : "设为主图" }}</el-button>
+                      </div>
+                    </div>
+                  </details>
+                </template>
                 <template v-if="group.kind === 'smarty_evidence' && group.latest?.document_id && smartySummary">
                   <img class="smarty-delivery" :src="smartySummary" alt="Smarty 投递核验简图" />
                   <div class="evidence-actions">
@@ -1308,7 +1371,8 @@ onBeforeUnmount(() => {
                 <p v-else-if="group.kind === 'street_view' && group.latest && !group.latest.error && group.latest.status === 'succeeded'" class="address-missing">
                   暂无有效街景，可打开原文核对或重新采集。
                 </p>
-                <div v-else-if="group.kind !== 'opencorporates_company' && !group.latest?.document_id && !group.latest?.error" class="evidence-image-frame evidence-placeholder">
+                <div v-else-if="group.kind !== 'opencorporates_company' && !group.latest?.document_id && !group.latest?.error &&
+                  !(group.kind === 'street_view' && group.latest && streetCandidates(group.latest).length)" class="evidence-image-frame evidence-placeholder">
                   {{ group.latest ? "本版本无图片" : evidencePendingLabel }}
                 </div>
                 <template v-if="group.latest">
@@ -1316,7 +1380,7 @@ onBeforeUnmount(() => {
                   <p v-if="!group.latest.metadata.name_mismatch && typeof group.latest.metadata.result_count === 'number'" class="evidence-count">
                     命中 {{ group.latest.metadata.result_count }} 条
                   </p>
-                  <ul v-if="!group.latest.metadata.name_mismatch && Array.isArray(group.latest.metadata.candidates) && group.latest.metadata.candidates.length"
+                  <ul v-if="group.kind !== 'street_view' && !group.latest.metadata.name_mismatch && Array.isArray(group.latest.metadata.candidates) && group.latest.metadata.candidates.length"
                     class="evidence-candidates">
                     <li v-for="(candidate, index) in group.latest.metadata.candidates" :key="index">{{ candidate }}</li>
                   </ul>
@@ -1570,4 +1634,8 @@ onBeforeUnmount(() => {
 .live-status-primary,.live-status-counts{display:flex;align-items:center;gap:10px 18px;flex-wrap:wrap;min-width:0}.live-status-primary span{color:#3f4c5c;font-size:13px}.live-status-counts span{padding-right:14px;border-right:1px solid #dbe2ea;color:#637083;font-size:12px}.live-status-counts span:last-child{border-right:0}.live-status-counts strong{color:#1f2d3d;font-size:14px}
 .active-batches{padding:12px}.active-batches>header{display:flex;align-items:center;justify-content:space-between;gap:12px}.active-batches h2{margin:0;font-size:17px}.active-batches header small{display:block;color:#68717d}.active-batch-list{display:grid;grid-template-columns:repeat(auto-fit,minmax(300px,1fr));gap:10px;margin-top:10px}.active-batch-card{display:grid;gap:5px;min-width:0;padding:10px;border:1px solid #dfe6ee;border-radius:8px;background:#fff}.active-batch-card p{margin:0;color:#526071;font-size:13px}.active-batch-heading{display:flex;align-items:center;justify-content:space-between;gap:8px}.active-batch-time{color:#8491a1!important;font-size:11px!important}.active-batches-empty{margin:8px 0 0;color:#68717d}.station-row{display:flex;gap:5px;flex-wrap:wrap}.station-chip{padding:3px 7px;border-radius:999px;background:#eef1f5;color:#5d6978;font-size:11px}.station-chip.is-succeeded{background:#e7f6ec;color:#18773a}.station-chip.is-needs_review,.station-chip.is-needs_login{background:#fff3df;color:#996315}.station-chip.is-failed,.station-chip.is-needs_network{background:#fdeaea;color:#a32929}.row-task-label{color:#3f6f9f!important}.row-preflight-failure{color:#b4232c!important;margin-top:3px}
 @media(max-width:700px){.address-live-status{padding:9px}.live-status-primary,.live-status-counts{gap:6px 10px;overflow-wrap:anywhere}.live-status-counts span{padding-right:8px}.active-batch-list{grid-template-columns:1fr}.active-batches>header{align-items:flex-start;flex-direction:column}.address-filters .el-select{grid-column:1/-1}}
+.street-options{display:grid;grid-template-columns:repeat(auto-fit,minmax(165px,1fr));gap:12px;margin-top:10px}
+.street-options>div{display:flex;flex-direction:column;gap:6px;align-items:flex-start}
+.street-options button[type=button]:has(img){padding:0;border:none;background:none;cursor:zoom-in}
+.street-options img{display:block;width:100%;aspect-ratio:16/10;object-fit:contain;background:#eef2f6}
 </style>
