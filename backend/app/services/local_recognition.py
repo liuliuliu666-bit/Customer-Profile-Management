@@ -11,6 +11,7 @@ import re
 
 from backend.app.agents import recognition as agent
 from backend.app.services import case_core_fields, case_requirements, company_name, demo, field_confidence, field_evidence, intake_rules, sorting_attachments, sorting_identity, sorting_subject
+from backend.app.services import legal_person_name
 from backend.app.services.extractors import legacy_identity
 from backend.app.services.image_reading import ProcessingLimit, UnreadableOriginal
 from backend.app.services.office_reading import OFFICE_MIME, read_office_lines
@@ -176,32 +177,14 @@ def face_model_directory(originals):
 
 
 def _person_key(value):
-    """Return a normalized token key for comparing person evidence.
-
-    Role words such as ``MBR`` are metadata around a person's name, not part
-    of the name. Keep the token order-independent so given/surname ordering
-    does not matter, and let the compatibility check below tolerate a source
-    that omits a middle name.
-    """
-    ignored = {"SOLE", "MBR", "MEMBER"}
-    return tuple(sorted(token for token in re.findall(r"[A-Z0-9]+", intake_rules.body(value))
-                        if token not in ignored))
+    """保留原词序和单词不足的来源，后者不能作为首尾匹配的依据。"""
+    return legal_person_name.words(value)
 
 
 def _person_names_compatible(left, right):
-    """Compare two normalized person keys without accepting a different person."""
-    if not left or not right:
-        return False
-    left_tokens, right_tokens = set(left), set(right)
-    if left_tokens == right_tokens:
-        return True
-    if len(left_tokens) < 2 or len(right_tokens) < 2:
-        return False
-    shorter, longer = sorted((left_tokens, right_tokens), key=len)
-    # A source may omit a middle name or one part of a compound surname
-    # (for example ``DANZINE-EDWARDS``), but a different middle initial/name
-    # must still be reviewed as a potential different legal person.
-    return len(shorter) >= 2 and shorter.issubset(longer)
+    """公司名确认和同名档案检查共用法人姓名规则，不按无序子集放行。"""
+    key = legal_person_name.first_last(left)
+    return bool(key) and key == legal_person_name.first_last(right)
 
 
 def _person_groups_agree(groups):
@@ -229,8 +212,9 @@ def _person_sources_corroborate(hard_groups, support_groups):
     if not support_groups:
         return False
     candidates = set().union(*hard_groups)
+    # 同一首尾姓名的多种中间名写法只计一个获佐证的候选人。
     supported = {
-        candidate for candidate in candidates
+        legal_person_name.first_last(candidate) for candidate in candidates
         if sum(any(_person_names_compatible(candidate, other) for other in group)
                for group in support_groups) >= 2
     }

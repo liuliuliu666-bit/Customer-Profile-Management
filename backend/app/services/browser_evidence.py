@@ -1386,7 +1386,7 @@ async def capture_opencorporates_officer(page, holder, company_meta=None):
     officer_meta["circuit"] = _OC_GUARD.snapshot()
     company = (company_meta or {}).get("detail") or {}
     fallback_name = str(company.get("agent_name") or "").strip()
-    # 全名零匹配时可用首尾姓名查找候选，缩短的姓名不参与自动归属。
+    # 首尾补查也须核对结果行、唯一公司详情和任职关系，查询词本身不证明归属。
     alternatives = []
     if fallback_name and fallback_name.casefold() != holder.casefold() and subject_verification.same_name(holder, fallback_name):
         alternatives.append(fallback_name)
@@ -1408,9 +1408,7 @@ async def capture_opencorporates_officer(page, holder, company_meta=None):
         if alternative.get("result_count") and not alternative.get("name_mismatch"):
             officer_meta, officer_shot = alternative, image
             officer_meta.update(holder_query=holder, query_fallback=query, circuit=_OC_GUARD.snapshot())
-            if not subject_verification.same_name(holder, query):
-                return Capture("needs_review", image, officer_meta, officer_meta["url"], holder,
-                               "全名无匹配，以下为首尾姓名补查的候选任职记录，请人工核对")
+            break
     if officer_meta.get("result_count") == 0:
         return Capture("needs_review", officer_shot, officer_meta, officer_meta["url"], holder,
                        "Officers 未查到匹配的任职记录，请核对法人姓名")

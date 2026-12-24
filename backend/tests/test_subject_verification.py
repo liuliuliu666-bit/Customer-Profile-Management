@@ -34,6 +34,18 @@ class SubjectVerificationTest(TestCase):
         self.assertTrue(result["subject_consistent"])
         self.assertTrue(result["legal_representative"])
 
+    def test_first_and_last_words_match_across_holder_detail_and_officers(self):
+        result = self.decide("Ávery Ann Sample", officer_meta=officer(
+            name="AVERY TAYLOR SAMPLE", rows=[{"name": "AVERY K. L SAMPLE", "role": "Director"}]))
+        self.assertEqual(result["status"], "passed")
+        self.assertEqual(result["rule_version"], "subject-verification-v4")
+        self.assertTrue(subject.same_name("AVERY SAMPLE", "AVERY J SAMPLE"))
+        for other in ("AVERY SAMPLES", "AVERY", "SAMPLE AVERY", "OTHER ANN SAMPLE"):
+            self.assertFalse(subject.same_name("AVERY ANN SAMPLE", other))
+        rows = [{"name": "AVERY M SAMPLE", "role": "Director"},
+                {"name": "AVERY J SAMPLE", "role": "President"}]
+        self.assertEqual(self.decide(officer_meta=officer(rows=rows))["status"], "needs_review")
+
     def test_mrz_compact_name_matches_split_public_name(self):
         result = self.decide("IMANITYEANA BRAY", officer_meta=officer(name="Imani TYEANA Bray"))
         self.assertEqual(result["status"], "passed")

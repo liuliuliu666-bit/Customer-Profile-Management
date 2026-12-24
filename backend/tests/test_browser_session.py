@@ -586,7 +586,7 @@ class BrowserChallengeTest(TestCase):
         self.assertEqual(result["opencorporates_officer"].metadata["result_count"], 2)
         self.assertIn("SAMPLE RESULT", result["opencorporates_officer"].metadata["candidates"])
 
-    def test_middle_name_fallback_is_only_a_candidate(self):
+    def test_first_last_match_still_requires_company_details(self):
         class Partial(SearchPage):
             async def goto(self, url, **kwargs):
                 self.officer_body = "0 Officers" if "MIDDLE" in url else "1 Officer"

@@ -7,11 +7,10 @@ from __future__ import annotations
 
 from datetime import date, datetime
 import re
-import unicodedata
 
-from backend.app.services import role_policy
+from backend.app.services import legal_person_name, role_policy
 
-RULE_VERSION = "subject-verification-v3"
+RULE_VERSION = "subject-verification-v4"
 DISSOLVED_STATUSES = {"dissolved", "liquidated", "strike_off"}
 KNOWN_STATUSES = {"active", "inactive", "dissolved", "liquidated", "strike_off"}
 classify_role = role_policy.classify_role
@@ -35,15 +34,13 @@ def map_company_status(value):
     return "unknown"
 
 
-def name_tokens(value):
-    text = unicodedata.normalize("NFKD", str(value or "")).casefold()
-    return tuple(sorted(token for token in re.findall(r"[a-z0-9]+", text) if token))
-
-
 def same_name(left, right):
-    a, b = name_tokens(left), name_tokens(right)
-    # MRZ 常把复合名写成连续串，公开页面则可能按词分开。
-    return bool(a) and (a == b or "".join(a) == "".join(b))
+    """核对法人首尾词，另保留 MRZ 连写与公开页分词的全名一致判定。"""
+    a, b = legal_person_name.words(left), legal_person_name.words(right)
+    if min(len(a), len(b)) < 2:
+        return False
+    return (legal_person_name.first_last(a) == legal_person_name.first_last(b)
+            or (len(a) != len(b) and "".join(a) == "".join(b)))
 
 
 def _ended(value, today):

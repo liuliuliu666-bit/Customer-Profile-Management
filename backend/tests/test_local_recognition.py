@@ -223,6 +223,23 @@ class CompanySubjectTest(TestCase):
         self.assertTrue(recognition._company_identity_conflict(
             different, {}, "BLAKE DIFFERENT"))
 
+    def test_company_identity_uses_first_and_last_words_in_source_order(self):
+        core = {"responsible_party": [("tax", "AVERY ZED SAMPLE SOLE MBR")],
+                "holder": [("license", "Avery B. Lee Sample")]}
+        self.assertFalse(recognition._company_identity_conflict(core, {}, "AVERY Q SAMPLE"))
+        for other in ("BLAKE SAMPLE", "AVERY STONE", "AVERY ZED", "ZED SAMPLE",
+                      "SAMPLE AVERY", "SAMPLE", "X AVERY ZED SAMPLE", "AVERY ZED SAMPLE X"):
+            with self.subTest(other=other):
+                self.assertTrue(recognition._company_identity_conflict(core, {}, other))
+
+    def test_middle_variants_count_as_one_corroborated_person(self):
+        core = {"responsible_party": [("tax", "OTHER NAME")],
+                "holder": [("id", "AVERY ANNE SAMPLE")],
+                "organizer": [("filing", "AVERY M SAMPLE")],
+                "registered_agent_name": [("filing", "AVERY SAMPLE")]}
+        self.assertEqual(recognition._company_identity_resolution(core, {}, "AVERY B SAMPLE"),
+                         {"conflict": False, "corroborated": True})
+
     def test_company_identity_accepts_corroborated_outlier(self):
         core = {
             "responsible_party": [("tax", "WILLIAMS WILLIAMS MBR")],
@@ -289,6 +306,16 @@ class CompanySubjectTest(TestCase):
         for detail in details:
             self.assertEqual(detail["fields"][0]["value"], "AMAMELO LLC")
             self.assertEqual(detail["fields"][0]["status"], "extracted")
+
+    def test_duplicate_company_keeps_different_middle_names_and_original_values(self):
+        names = ["AVERY K SAMPLE", "AVERY LEE MORGAN SAMPLE", "AVERY SAMPLE"]
+        details = [{"case": {"case_no": str(index)}, "fields": [
+            {"key": "company.name", "value": "SAMPLE LLC", "status": "extracted"},
+            {"key": "officer.name", "value": name}]} for index, name in enumerate(names)]
+        cases.Store._annotate_duplicate_company_identity(details)
+        self.assertEqual([item["fields"][1]["value"] for item in details], names)
+        self.assertTrue(all(item["fields"][0]["value"] == "SAMPLE LLC" for item in details))
+
     def test_company_name_waits_for_legal_person_consistency(self):
         """章程/EIN给出的公司名不能越过法人证件与税务责任人的冲突。"""
         tax = ["INTERNAL REVENUE SERVICE", "EIN: 99-0012345", "EXAMPLE TERRACE SERVICES LLC",
@@ -311,6 +338,18 @@ class CompanySubjectTest(TestCase):
         self.assertEqual(found["company.name"]["status"], "conflict")
         self.assertTrue(any(item["code"] == "company_identity_conflict" for item in checks))
         self.assertEqual(found["company.name"]["conflict_scope"], "archive")
+
+        # 同一份材料改为首尾相同、中间词各异，核对实际公司名字段解除冲突。
+        texts[1]["rows"][3][0] = "AVERY ANN SAMPLE SOLE MBR"
+        texts[3]["rows"][1][0] = "FN AVERY MARIE"
+        texts[3]["rows"][2][0] = "LN SAMPLE"
+        fields, checks, _ = recognition.extract_case(
+            docs, texts, today=date(2026, 12, 4), sheet_officer="AVERY J SAMPLE")
+        found = {field["key"]: field for field in fields}
+        self.assertFalse(any(item["code"] == "company_identity_conflict" for item in checks))
+        self.assertEqual(found["company.name"]["value"], "EXAMPLE TERRACE SERVICES LLC")
+        self.assertEqual(found["officer.name"]["value"], "AVERY MARIE SAMPLE")
+
     def test_role_confusion_with_subject_name_waits_for_review(self):
         """收件人或代理栏与公司主体同名时转人工复核，并给出具体原因。"""
         tax = ["INTERNAL REVENUE SERVICE", "Date of this notice: October 17, 2023", "EIN: 99-0012345",

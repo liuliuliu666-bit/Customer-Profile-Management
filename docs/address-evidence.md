@@ -164,7 +164,10 @@ OpenCorporates 的 0 结果仍是成功证据。重试追加版本并把旧版�
 
 人员姓名搜索唯一命中后才打开人员详情，记录任职公司、角色和起止时间，再打开当前公司
 Officers 核对持证人。持证人搜索为 0 且公司页 Agent Name 归一化一致时，允许用 Agent
-Name 再查一次。姓名按大小写、标点和空白归一化，并兼容 MRZ 连续姓名与页面分词姓名；
+Name 再查一次。法人姓名经 `legal_person_name` 统一大小写、重音与标点，去掉角色标记。
+保留词序，双方至少两个词且首词、尾词分别一致即通过姓名检查。中间名可不同、缩写或省略。
+证件原文和查询全名不变。人员详情及 Officers 仍兼容 MRZ 连写与页面分词的完整姓名。
+首尾补查唯一命中后仍需核对公司、任职和角色；
 多公司、多角色、重名、任职结束、Officers 缺失或角色不等价都转复核。
 
 Officers 角色先归类为 `director`、`officer`、`president`、`ceo`、`managing_member`、
@@ -172,7 +175,7 @@ Officers 角色先归类为 `director`、`officer`、`president`、`ceo`、`mana
 Managing Member、Manager、法定代表和授权人是通用负责人；普通 Member 只在已登记州策略
 允许时通过。当前仅 California 的普通 Member 放开，其余州待业务确认。
 
-`subject-verification-v3` 版本字段固定包含 `company_status`、`holder_companies`、
+`subject-verification-v4` 沿用 v3 字段，历史结论不自动重写。版本字段固定包含 `company_status`、`holder_companies`、
 `company_officers`、`legal_representative`、`subject_consistent`、`dissolved`、
 `evidence_version`、`person_evidence_version`、`rule_version`、`decision` 和原因。
 公司、人员和 Officers 截图状态及三个来源 URL 同版本保存。`decision` 固定
