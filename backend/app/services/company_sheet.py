@@ -6,7 +6,7 @@ xl/cellimages.xml（ID → rId → xl/media/imageN.png）。这里不引入第�
 截图在导出材料包时随档导出。
 
 不同批次的地址表列布局不固定（截图列会漂移），因此列含义按表头
-关键词定位（HEADING_KEYWORDS），定位不到时回退到历史默认列位
+关键词定位（HEADING_KEYWORDS），完全没有匹配时才回退到历史默认列位
 M/N/O，并把判定来源与告警随行返回，供入档流程提示人工复核。
 """
 from dataclasses import dataclass, field
@@ -32,7 +32,7 @@ DEFAULT_COLUMNS = {"smarty": "M", "street_view": "N", "duplicate_check": "O"}
 # 同义词交叉（如列头写「地址查验/Smarty」时两边都命中）。
 HEADING_KEYWORDS = {
     "smarty": ("smarty", "地址查验", "地址核验", "usps", "dpv"),
-    "street_view": ("街景", "street view", "streetview", "google"),
+    "street_view": ("街景", "房源照片", "street view", "streetview", "google"),
     "duplicate_check": ("查重", "重名", "duplicate", "sunbiz", "opencorporates"),
 }
 # 表格里与截图无关的列头词；「法人公司查重」是停用的文字列，防止
@@ -62,8 +62,8 @@ class SheetRow:
     index: int                 # 0 起的行序，即档案编号排序依据
     company: str
     officer: str
-    images: dict               # kind -> (filename, bytes)
-    image_digests: dict        # kind -> sha256
+    images: dict               # 截图槽位（如 street_view_2） -> (filename, bytes)
+    image_digests: dict        # 同一槽位 -> sha256
     credit_score: str = ""     # 信誉分列原值（空串表示表格里没填）
     address: str = ""          # 地址列（进度表「地址」列）
     phone: str = ""            # 电话列
@@ -163,13 +163,13 @@ def _cell_value(cell, shared):
     return text or ""
 
 
-def _heading_columns(header_cells):
-    """表头行 → (列定位结果, 表头来源标记)。
+def image_kind(slot):
+    """批次清单用编号区分多张街景，入档和 OCR 仍使用标准类型。"""
+    return "street_view" if re.fullmatch(r"street_view_[0-9]+", slot) else slot
 
-    对每个截图 kind 在表头里找关键词命中的列；全部命中返回 ("header",)。
-    任一 kind 没命中则整体回退历史默认列位（M/N/O），返回 ("default",)，
-    保证旧表格（无表头或表头叫法不同）行为与历史版本一致。
-    """
+
+def _heading_columns(header_cells):
+    """按列独立定位。一旦识别到截图表头，禁止把其他列猜成缺失的类型。"""
     columns, matched = {}, {}
     for column, text in header_cells.items():
         normalized = _norm(text)
@@ -181,10 +181,11 @@ def _heading_columns(header_cells):
                 # 「地址查验(Smarty)」里的 street 误匹配 street view。
                 matched.setdefault(kind, []).append(column)
                 break
-    for kind, hits in matched.items():
-        # 同一 kind 命中多列时取最左列（表格常见合并/重复表头）。
-        columns[kind] = min(hits)
-    if set(columns) == set(HEADING_KEYWORDS):
+    for kind in HEADING_KEYWORDS:
+        hits = sorted(matched.get(kind, []), key=lambda col: (len(col), col))
+        for index, column in enumerate(hits if kind == "street_view" else hits[:1], 1):
+            columns[kind if index == 1 else f"{kind}_{index}"] = column
+    if columns:
         return columns, "header"
     return dict(DEFAULT_COLUMNS), "default"
 
@@ -300,14 +301,15 @@ def _parse_sheet(root, images, media, shared):
             if kind in ("company", "officer"):
                 continue
             member = images.get(image_id)
-            if member and kind in KIND_LABELS and member in media:
+            if member and image_kind(kind) in KIND_LABELS and member in media:
                 blobs[kind] = (member.rsplit("/", 1)[-1], media[member])
         row.images = blobs
         if column_source == "default":
             # 无表头的旧版表格是常态，整批只提示一次（挂在首行），不算异常。
             if not rows:
                 row.warnings.append("地址表未识别出截图列头，按历史默认列位 M/N/O 解析")
-        missing = [KIND_LABELS[k] for k in KIND_LABELS if k not in blobs]
+        present = {image_kind(slot) for slot in blobs}
+        missing = [KIND_LABELS[k] for k in KIND_LABELS if k not in present]
         if missing and column_source == "header":
             row.warnings.append("缺少截图：" + "、".join(missing))
         rows.append(row)

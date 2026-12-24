@@ -75,6 +75,8 @@ def verify_rows(ocr, rows, cache=None):
       - OCR 高置信但与表头矛盾 → 告警「疑似错位」，附 OCR 建议类别
       - OCR 低置信 → 不判，保持表头结果（待第二期后的确认 UI 收口）
     """
+    from backend.app.services.company_sheet import image_kind
+
     for row in rows:
         for kind, (member, blob) in list(row.images.items()):
             digest = row.image_digests.get(kind) or sha256(blob).hexdigest()
@@ -84,6 +86,6 @@ def verify_rows(ocr, rows, cache=None):
                 seen_kind, confidence = classify(ocr, blob)
                 if cache is not None:
                     cache[digest] = (seen_kind, confidence)
-            if seen_kind and seen_kind != kind:
+            if seen_kind and seen_kind != image_kind(kind):
                 row.warnings.append(
                     f"{kind} 截图疑似为 {seen_kind} 内容（OCR 交叉验证），请人工核对")

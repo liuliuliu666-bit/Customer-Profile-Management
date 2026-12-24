@@ -1882,11 +1882,13 @@ class UploadBatchStore:
         stage = self._sheet_directory(batch["token"]) / ("stage-" + group_token)
         stage.mkdir(parents=True, exist_ok=True)
         if sheet_entry is not None:
-            for kind, image in sheet_entry["images"].items():
+            for slot, image in sheet_entry["images"].items():
+                kind = company_sheet.image_kind(slot)
                 data = (self._sheet_directory(batch["token"]) / "media" / image["file"]).read_bytes()
                 if sha256(data).hexdigest() != image["sha256"]:
                     raise ApiError(409, "公司地址表截图「" + image["file"] + "」摘要不一致，请重新上传地址表")
-                name = SHEET_IMAGE_LABELS[kind] + PurePosixPath(image["file"]).suffix.lower()
+                ordinal = slot[len(kind):].lstrip("_")
+                name = SHEET_IMAGE_LABELS[kind] + ordinal + PurePosixPath(image["file"]).suffix.lower()
                 atomic_bytes(stage / name, data)
                 sheet_images.append((kind, name, image["sha256"]))
         if is_container or is_collection or is_mixed:

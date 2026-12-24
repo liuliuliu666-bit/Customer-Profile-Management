@@ -431,6 +431,33 @@ class UploadBatchTest(TestCase):
         self.assertEqual([w for w in rows[0].warnings if "M/N/O" in w],
                          ["地址表未识别出截图列头，按历史默认列位 M/N/O 解析"])
 
+    def test_property_photos_survive_upload_and_export_with_gaps(self):
+        from unittest.mock import patch
+        from backend.app.storage import case_packages
+        header = {"A": "公司名", "L": "smarty截图1", "M": "房源照片1", "N": "房源照片2",
+                  "O": "房源照片3", "P": "房源照片4", "Q": "查重截图1", "T": "法人公司查重"}
+        data = sheet_xlsx(("One", "OFFICER ONE"), header=header, images_in=(tuple("LMOPQT"),))
+        with patch.dict(globals(), SHEET=data, SHEET_ENTRY={**SHEET_ENTRY, "size": len(data)}):
+            batch = self.create(manifest(("Batch/One", "One")))
+        group = batch["cases"][0]
+        self.upload(batch, group)
+        number = self.store.finalize(batch["token"], group["token"], self.user)["case_no"]
+        plan, _ = case_packages.preview(self.cases, number, self.user)
+        images = plan["sheet_images"]
+        self.assertEqual([item["kind"] for item in images],
+                         ["smarty", "street_view", "street_view", "street_view", "duplicate_check"])
+        self.assertEqual(len({item["export_name"] for item in images}), 5)
+        for item in images:
+            self.assertTrue((self.cases.sheet_image_dir(number) / item["filename"]).is_file())
+
+    def test_partial_headers_never_replace_known_columns(self):
+        from backend.app.services import company_sheet
+        header = {"A": "公司名", "L": "smarty截图1", "M": "其他照片", "Q": "查重截图1"}
+        data = sheet_xlsx(("One", "OFFICER ONE"), header=header, images_in=(tuple("LMQ"),))
+        row, = company_sheet.parse(data)
+        self.assertEqual(list(row.images), ["smarty", "duplicate_check"])
+        self.assertIn("缺少截图：街景截图", row.warnings)
+
     def test_company_sheet_multi_worksheet_picks_data_sheet(self):
         # 真实 1129 表格形态：第一个工作表是「费用确认单」，地址表在第二个。
         # 解析器应跳过无截图公式的表，命中地址表并按表头定位三列截图。
