@@ -5,6 +5,12 @@ import { createBondApi, evidenceTime, evidenceDisplayStatus, menuFor, routeAfter
 
 const addressSource = readFileSync(new URL("../src/bond/AddressReview.vue", import.meta.url), "utf8");
 
+test("Smarty keeps the original evidence separately from the downloadable delivery card", () => {
+  assert.match(addressSource, /metadata\.summary_available/);
+  assert.match(addressSource, /download="Smarty.png"/);
+  assert.match(addressSource, /查看完整核验图/);
+});
+
 test("street view distinguishes unmatched places before missing street entry", () => {
   assert.match(addressSource, /metadata\.place_matched === false[\s\S]*地图地点未匹配[\s\S]*v-else-if="[^"]*metadata\.street_entry === false/);
 });

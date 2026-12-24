@@ -239,6 +239,12 @@ function showEvidenceImage(version: AddressEvidenceVersion) {
   return !!version.url && /^https:\/\/opencorporates\.com\/officers\/?\?/.test(version.url)
     && version.metadata.result_boundary === true && !version.metadata.detail_url;
 }
+// 简图取自对应版本，原合并图仍可单独打开，手工补图和无回执的旧记录沿用原图。
+const smartySummary = computed(() => {
+  const row = evidence.value?.groups.find(group => group.kind === "smarty_evidence")?.latest;
+  if (!row?.metadata.summary_available || !evidence.value?.case_no || !showEvidenceImage(row)) return "";
+  return "/api/address-evidence/cases/" + encodeURIComponent(evidence.value.case_no) + "/versions/" + row.id + "/summary";
+});
 const companyDetailUrl = computed(() => String(subjectMeta.value.company_url ||
   companyDetailGroup.value?.latest?.metadata.detail_url || companyDetailGroup.value?.latest?.url || ""));
 const officerDetailUrl = computed(() => String(subjectMeta.value.officer_url ||
@@ -1286,7 +1292,15 @@ onBeforeUnmount(() => {
                     该版本没有 Officers 搜索结果截图，请重新采集。
                   </p>
                 </template>
-                <button v-if="group.latest?.document_id && showEvidenceImage(group.latest)" type="button" class="evidence-image-frame"
+                <template v-if="group.kind === 'smarty_evidence' && group.latest?.document_id && smartySummary">
+                  <img class="smarty-delivery" :src="smartySummary" alt="Smarty 投递核验简图" />
+                  <div class="evidence-actions">
+                    <a :href="smartySummary" download="Smarty.png">下载简图</a>
+                    <el-button link type="primary" @click="zoomEvidence(group.latest.document_id)">查看完整核验图</el-button>
+                    <small v-if="group.latest.metadata.rdi">RDI · {{ group.latest.metadata.rdi }}</small>
+                  </div>
+                </template>
+                <button v-else-if="group.latest?.document_id && showEvidenceImage(group.latest)" type="button" class="evidence-image-frame"
                   :aria-label="'放大' + group.label" @click="zoomEvidence(group.latest.document_id)">
                   <img :src="documentFilePath(group.latest.document_id)" :alt="group.label + '证据大图'"
                     loading="eager" decoding="async" fetchpriority="high" />
@@ -1526,6 +1540,7 @@ onBeforeUnmount(() => {
 </template>
 
 <style scoped>
+.smarty-delivery { display:block; width:100%; max-width:820px; height:auto; background:white; }
 .address-pagination { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-top: 8px; }
 .address-page { display:grid; gap:12px; min-width:0 }
 .address-head,.address-title,.address-head-actions,.collection-summary,.address-counts {

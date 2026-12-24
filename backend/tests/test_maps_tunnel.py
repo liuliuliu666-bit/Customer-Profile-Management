@@ -41,6 +41,26 @@ class MapsTunnelTests(IsolatedAsyncioTestCase):
                 session._context_closed(session._context)
                 self.assertIsNone(session._maps_context)
 
+    async def test_oc_opt_in_persists_session_but_main_site_is_direct(self):
+        from unittest.mock import Mock
+        session = BrowserSession()
+        session._playwright = Mock()
+        launch = session._playwright.chromium.launch_persistent_context = AsyncMock()
+        launch.return_value.on = Mock()
+        with TemporaryDirectory() as folder:
+            path = Path(folder) / "token"
+            path.write_text("x" * 64)
+            with patch.dict(os.environ, BOND_MAPS_TUNNEL_TOKEN_FILE=str(path),
+                            BOND_OC_GOOGLE_RESOURCES="1", BOND_BROWSER_PROFILE=folder), \
+                    patch("backend.app.services.browser_session.chrome_binary", return_value="chrome"):
+                await session._new_page("opencorporates")
+                await session._new_page("opencorporates")
+                launch.assert_awaited_once()
+                self.assertEqual(Path(launch.call_args.args[0]).name, "oc-verification")
+                self.assertIn("opencorporates.com", launch.call_args.kwargs["proxy"]["bypass"])
+                await session._close_oc()
+                self.assertIsNone(session._oc_context)
+
     async def test_default_uses_original_context(self):
         session = BrowserSession()
         session._context = AsyncMock()

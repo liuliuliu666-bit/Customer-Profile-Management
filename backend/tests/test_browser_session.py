@@ -428,9 +428,12 @@ class VerifyPage:
 
 
 class OpenCorporatesVerifyTest(TestCase):
-    def test_verify_page_is_clicked_and_search_continues(self):
+    def test_verify_page_waits_for_operator_before_search_continues(self):
         page = VerifyPage()
-        self.assertTrue(asyncio.run(browser_evidence._pass_opencorporates_verify(page)))
+        with self.assertRaises(browser_evidence.NeedsHuman):
+            asyncio.run(browser_evidence._wait_opencorporates_result(page, timeout=1000))
+        self.assertFalse(page.verified)
+        page.verified = True
         body = asyncio.run(browser_evidence._wait_opencorporates_result(page, timeout=1000))
         self.assertTrue(page.verified)
         self.assertIn("0 companies", body)

@@ -27,6 +27,15 @@ class ViewTest(IsolatedAsyncioTestCase):
         self.assertIn("error", await view.interact(self.session, 7, "3:4", click))
         self.assertEqual(self.page.mouse.click.await_count, 1)
 
+    async def test_only_recaptcha_challenge_can_be_shown_off_site(self):
+        self.page.url = "https://www.google.com/recaptcha/challengepage?example=1"
+        result = await view.interact(self.session, 7, "3:4", {"type": "frame"})
+        self.assertEqual(result["host"], "www.google.com")
+        for site in ("https://www.google.com/", "https://www.google.com/recaptcha/challengepage2",
+                     "http://www.google.com/recaptcha/challengepage"):
+            self.page.url = site
+            self.assertIn("error", await view.interact(self.session, 7, "3:4", {"type": "frame"}))
+
     async def test_drop_frame_after_navigation(self):
         async def redirect(**kwargs):
             self.page.url = "https://example.org"

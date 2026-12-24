@@ -291,7 +291,7 @@ Linux 使用 `deploy/bond-address-evidence-worker.service`，安装到
 
 仅在 Worker 环境设置 `BOND_MAPS_TUNNEL_TOKEN_FILE` 为私有令牌文件的绝对路径。
 `BrowserSession._new_page` 为 google_maps 单独创建浏览器上下文，使用回环地址
-127.0.0.1 的 18973 端口。Smarty 和 OpenCorporates 继续使用原上下文。
+127.0.0.1 的 18973 端口。Smarty 保持原上下文。OpenCorporates 默认保持原上下文，开启下述 Google 验证资源支持时使用独立目录。
 未配置此项时沿用原有行为。配置后隧道中断时街景请求失败，不回退直连。
 健康接口 network_mode 表示共用浏览器的出口，不能代替街景验证。
 
@@ -333,3 +333,20 @@ Linux 独立 Worker 在数据目录创建权限 0600 的 .oc-verification.sock�
 与同一服务账号的 API 通信。画面与输入不进入队列、审计正文或磁盘。
 关闭连接后不自动重放操作。Windows 本地 Worker 继续使用本机的 Chrome 窗口。
 在合成环境验收权限拒绝、站点切换、人工点击键入、验证码未通过时阻断和通过后恢复。
+
+## OpenCorporates 验证资源与 Smarty 投递简图
+
+Linux Worker 通过 `BOND_OC_GOOGLE_RESOURCES=1` 和原有 `BOND_MAPS_TUNNEL_TOKEN_FILE`
+启用独立的 oc-verification 持久浏览器目录。OpenCorporates 主域和子域直连，
+Google 验证资源使用专用回环代理，非白名单外站由专用中继拒绝。
+出现浏览器检查或登录时保持人工接管，不构造验证参数或自动点击。
+除原站外只允许显示 HTTPS 的 www.google.com/recaptcha/challengepage 顶层页面，
+返回原站并通过检查后方可继续。旧窗口须重新打开，首次启用独立目录可能需重新登录。
+
+API 与 Worker 的 `BOND_EVIDENCE_FONT_DIR` 可指向项目内 NotoSansCJK 的
+Regular 和 Bold TTC 所在目录。简图由已保存结构回执生成，路由为
+`GET /api/address-evidence/cases/{case_no}/versions/{version}/summary`。
+沿用 address.view 和档案可见范围，仅支持对应档案未作废的自动 Smarty 证据。
+显示原查询、DPV 与脚注、城市州邮编和 USPS 地址，Vacant 等风险单列。
+不补造 ZIP+4，不改写商业地址结论、原图或历史回执，不重复调用外站。
+验收覆盖正常、空置、失败、无结构数据、简图下载和打开原图。

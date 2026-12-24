@@ -40,9 +40,12 @@ def valid_event(event):
 
 def _allowed(session, command, target, page):
     site = urlsplit(page.url)
+    # 站点的人工验证链接可能在同一页打开 Google challengepage，禁止扩展到通用 Google 页面。
+    permitted = (site.netloc.lower() == "opencorporates.com" or
+                 (site.netloc.lower() == "www.google.com" and site.path == "/recaptcha/challengepage"))
     return (session.view_command == command and not page.is_closed()
             and session.challenge_target == (target, "opencorporates", page)
-            and site.scheme == "https" and site.netloc.lower() == "opencorporates.com")
+            and site.scheme == "https" and permitted)
 
 
 async def interact(session, command, target, event):
@@ -67,7 +70,7 @@ async def interact(session, command, target, event):
         frame = await page.screenshot(type="jpeg", quality=78, timeout=4000)
         if not _allowed(session, command, target, page):
             return {"error": CLOSED}
-        return {"image": base64.b64encode(frame).decode("ascii")}
+        return {"image": base64.b64encode(frame).decode("ascii"), "host": urlsplit(page.url).hostname}
 
 
 class _Handler(socketserver.StreamRequestHandler):

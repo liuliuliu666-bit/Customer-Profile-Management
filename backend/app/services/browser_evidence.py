@@ -146,6 +146,11 @@ def score_visible_text(raw, candidate):
 
 
 def font(size, bold=False):
+    directory = os.environ.get("BOND_EVIDENCE_FONT_DIR")
+    if directory:
+        # Noto CJK 合集第三项为简体中文。缺失时明确报告，避免生成无法阅读的方块字。
+        face = "Bold" if bold else "Regular"
+        return ImageFont.truetype(str(Path(directory) / f"NotoSansCJK-{face}.ttc"), size, index=2)
     path = FONT_BOLD if bold and FONT_BOLD.is_file() else FONT_REGULAR
     try:
         return ImageFont.truetype(str(path), size)
@@ -166,6 +171,78 @@ def wrap(draw, text, text_font, width):
                 current = char
         lines.append(current)
     return lines
+
+
+def smarty_summary_rows(metadata):
+    """从原回执取值，不重算业务结论。空置是独立提示，不能覆盖 DPV 的实际结果。"""
+    raw = metadata.get("raw_json")
+    candidate = extract_smarty_payload(raw) if isinstance(raw, str) else None
+    candidate = candidate or {}
+    analysis = candidate.get("analysis") or {}
+    checks = {item["key"]: item for item in metadata.get("checks", []) if isinstance(item, dict) and "key" in item}
+    def value(key, field):
+        return str(analysis.get(field) or checks.get(key, {}).get("value") or "").strip()
+    dpv = value("dpv", "dpv_match_code")
+    notes = value("footnotes", "dpv_footnotes")
+    vacant = value("vacant", "dpv_vacant")
+    lines = (metadata.get("standard_address") or "").splitlines()
+    street = candidate.get("delivery_line_1") or (lines[0] if len(lines) > 1 else "")
+    last = candidate.get("last_line") or (lines[-1] if lines else "")
+    if not (candidate or metadata.get("standard_address")):
+        return []
+    rows = [
+        ("DPV 送验匹配", f"dpv_match = {dpv or '未返回'}（footnotes: {notes or '未返回'}）", dpv == "Y"),
+        ("ZIP / 城市-州", last or "未返回", bool(last and checks.get("city_state_zip", {}).get("pass"))),
+        ("USPS 标准化地址", " ".join(filter(None, (street, last))) or "未返回", bool(street and last)),
+    ]
+    warnings = ["Vacant 空置标记"] if vacant.upper() == "Y" else []
+    if not vacant:
+        warnings.append("Vacant 未返回")
+    for key, item in checks.items():
+        if key not in {"dpv", "city_state_zip", "standardized", "vacant"} and item.get("pass") is False:
+            warnings.append(str(item.get("reason") or item.get("label") or key))
+    if metadata.get("structure_screenshot_mismatch"):
+        warnings.append("页面与回执不一致")
+    if metadata.get("decision") == "valid_noncommercial":
+        warnings.append("RDI 非商业")
+    if warnings:
+        rows.append(("投递提示", "；".join(warnings), None))
+    return rows
+
+
+def compose_smarty_summary(query, rows):
+    """生成可单独下载的白底投递简图，保留原完整证据图。图标用线条绘制以兼容中文字体。"""
+    regular, bold = font(29), font(29, True)
+    draw = ImageDraw.Draw(Image.new("RGB", (1, 1)))
+    header = wrap(draw, query, bold, 1120)
+    content = [(label, wrap(draw, text, regular, 860), ok) for label, text, ok in rows]
+    top = 26 + len(header) * 40 + 10
+    height = top + sum(52 + 40 * len(lines) for _, lines, _ in content) + 8
+    canvas = Image.new("RGB", (1360, height), "white")
+    draw = ImageDraw.Draw(canvas)
+    draw.text((40, 26), "查询地址：", font=regular, fill="#242424")
+    for i, line in enumerate(header):
+        draw.text((190, 26 + 40*i), line, font=bold, fill="#242424")
+    for label, lines, ok in content:
+        y = top + 46
+        if ok is None:
+            draw.polygon([(64, y-19), (43, y+17), (85, y+17)], fill="#ef982e")
+            draw.line((64, y-7, 64, y+4), fill="white", width=4)
+            draw.ellipse((62, y+8, 66, y+12), fill="white")
+        else:
+            draw.rounded_rectangle((44, y-19, 82, y+19), radius=4, fill="#50c98c" if ok else "#d8524c")
+            if ok:
+                draw.line([(51,y), (60,y+9), (75,y-10)], fill="white", width=5)
+            else:
+                for sign in (-1, 1):
+                    draw.line((53,y-sign*10,73,y+sign*10), fill="white", width=5)
+        draw.text((160, y-22), label, font=bold, fill="#121212")
+        for i, line in enumerate(lines):
+            draw.text((480, y-22 + 40*i), line, font=regular, fill="#4a4a4a")
+        top += 52 + 40 * len(lines)
+    out = BytesIO()
+    canvas.save(out, "PNG")
+    return out.getvalue()
 
 
 def compose_smarty(address, decision, screenshot=None, rdi_screenshot=None, *, api_mode=False):
@@ -960,7 +1037,6 @@ async def _open_corporates_search(page, url, query):
     await page.goto(url, wait_until="domcontentloaded", timeout=45000)
     await prepare_page(page)
     await _assert_loaded(page)
-    await _pass_opencorporates_verify(page)
     await _check_challenge(page)
     # Officers 已通过 URL 提交姓名。页首通用搜索框默认 Companies，不能再次回车。
     officer_search = urlsplit(url).path == "/officers"
@@ -1053,7 +1129,6 @@ async def _open_unique_result(page, metadata):
     await page.goto(link["url"], wait_until="domcontentloaded", timeout=45000)
     await prepare_page(page)
     await _assert_loaded(page)
-    await _pass_opencorporates_verify(page)
     await _check_challenge(page)
     return page.url
 
@@ -1159,7 +1234,6 @@ async def _officers_page(page, company):
     await page.goto(url, wait_until="domcontentloaded", timeout=45000)
     await prepare_page(page)
     await _assert_loaded(page)
-    await _pass_opencorporates_verify(page)
     await _check_challenge(page)
     company_number = str(company.get("company_number") or "").strip()
     if company_number and company_number not in page.url:
@@ -1214,34 +1288,11 @@ async def _person_detail(page):
             "url": page.url, "page_text": body[:16000], "rect": data.get("rect")}
 
 
-async def _pass_opencorporates_verify(page, attempts=3):
-    """点掉 OpenCorporates 的浏览器确认闸门，验证 cookie 会留在持久配置。"""
-    for _ in range(attempts):
-        body = (await page.locator("body").inner_text(timeout=3000)).casefold()
-        title = (await page.title()).casefold()
-        if "couldn't confirm your browser" not in body and "verify your browser" not in title \
-                and "browser hasn't been verified" not in body:
-            return True
-        link = page.locator("a[href*='oc_verify'], a:has-text('Verify and continue')").first
-        try:
-            if await link.is_visible(timeout=1500):
-                await link.click(timeout=5000)
-                await page.wait_for_timeout(1800)
-                continue
-            separator = "&" if "?" in page.url else "?"
-            await page.goto(page.url + separator + "oc_verify=1",
-                            wait_until="domcontentloaded", timeout=45000)
-            await page.wait_for_timeout(1800)
-        except Exception:
-            await page.wait_for_timeout(1200)
-    return False
-
-
 async def _wait_opencorporates_result(page, timeout=35000):
-    """等待结果正文；期间自动过验证页，不把验证页误判成普通挑战。"""
+    """等待结果正文。站点要求验证时交由操作人处理，不能当作零命中。"""
     deadline = time.monotonic() + timeout / 1000
     while time.monotonic() < deadline:
-        await _pass_opencorporates_verify(page, attempts=1)
+        await _check_challenge(page)
         body = (await page.locator("body").inner_text(timeout=3000)).casefold()
         if any(token in body for token in (
                 "company", "companies", "officer", "officers", "no results", "did not match any")):

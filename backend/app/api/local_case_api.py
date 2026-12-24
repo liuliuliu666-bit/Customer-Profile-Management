@@ -60,7 +60,7 @@ EVIDENCE_CHALLENGE_PATH = re.compile(
 EVIDENCE_SETTINGS_PATH = "/api/address-evidence/settings"
 EVIDENCE_CASE_PATH = re.compile(
     r"/api/address-evidence/cases/(" + cases.CASE_NO +
-    r")(?:/(collect(?:/auto)?|preflight)|/retry/([a-z_]+)|/versions/(\d+)/(invalid|note)|/manual/([a-z_]+))?")
+    r")(?:/(collect(?:/auto)?|preflight)|/retry/([a-z_]+)|/versions/(\d+)/(invalid|note|summary)|/manual/([a-z_]+))?")
 EVIDENCE_BATCH_PATH = re.compile(r"/api/address-evidence/batches(?:/(\d+)(?:/(pause|resume|cancel))?)?")
 EVIDENCE_ACTIVITY_PATH = "/api/address-evidence/activity"
 EVIDENCE_CONTROL_STOP_PATH = "/api/address-evidence/batches/stop"
@@ -404,6 +404,10 @@ class Handler(BaseHTTPRequestHandler):
             with store.db(write=True) as db:
                 audit.record(db, user, "address.takeover_resume", resource="browser_session", ip=user.get("ip", ""))
             return self.json(result)
+        if evidence_case and self.command == "GET" and evidence_case[5] == "summary":
+            require_permission(user, "address.view")
+            return self.bytes(address_evidence.smarty_summary(
+                store, user, evidence_case[1], int(evidence_case[4])), "image/png")
         if evidence_case and self.command == "GET" and not evidence_case[2]:
             require_permission(user, "address.view")
             return self.json(address_evidence.detail(store, user, evidence_case[1]))

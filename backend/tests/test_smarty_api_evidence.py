@@ -32,6 +32,24 @@ class SmartyApiEvidenceTest(TestCase):
             },
         }
 
+    def test_delivery_card_uses_receipt_and_keeps_vacancy_separate(self):
+        candidate = self.candidate()
+        candidate["analysis"].update(dpv_footnotes="AABB", dpv_vacant="Y")
+        candidate["last_line"] += "-0012"
+        meta = {"raw_json": json.dumps(candidate), "checks": [{"key": "city_state_zip", "pass": True}]}
+        rows = browser_evidence.smarty_summary_rows(meta)
+        self.assertEqual([r[2] for r in rows], [True, True, True, None])
+        self.assertIn("AABB", rows[0][1])
+        self.assertIn("90000-0012", rows[1][1])
+        self.assertEqual(rows[2][1], "100 SAMPLE ST SAMPLE CITY, CA 90000-0012")
+        self.assertIn("Vacant", rows[3][1])
+        self.assertTrue(browser_evidence.compose_smarty_summary("Sample", rows).startswith(b"\x89PNG"))
+        candidate["analysis"].update(dpv_vacant="N", dpv_match_code="N")
+        meta["raw_json"] = json.dumps(candidate)
+        rows = browser_evidence.smarty_summary_rows(meta)
+        self.assertEqual([r[2] for r in rows], [False, True, True])
+        self.assertFalse(browser_evidence.smarty_summary_rows({"raw_json": "missing"}))
+
     def execute(self, result):
         with patch.object(smarty, "check", return_value=result):
             return asyncio.run(browser_evidence.capture_smarty_api({

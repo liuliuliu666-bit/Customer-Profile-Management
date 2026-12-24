@@ -1670,6 +1670,19 @@ def _evidence_row(row):
     return item
 
 
+def smarty_summary(store, user, number, version):
+    """按档案和版本回读已授权的结构回执，不访问外站、不改写原图或历史判定。"""
+    with store.db() as db:
+        store.require_case(db, number, user)
+        row = db.execute("""SELECT query,metadata_json FROM address_evidence_versions
+            WHERE case_no=? AND id=? AND kind='smarty_evidence' AND manual=0 AND invalid=0
+            AND document_id IS NOT NULL""", (number, version)).fetchone()
+    rows = browser_evidence.smarty_summary_rows(json.loads(row["metadata_json"])) if row else []
+    if not rows:
+        raise ApiError(404, "该版本没有可展示的 Smarty 结构回执")
+    return browser_evidence.compose_smarty_summary(row["query"], rows)
+
+
 def detail(store, user, number):
     with store.db() as db:
         store.require_case(db, number, user)
@@ -1687,6 +1700,9 @@ def detail(store, user, number):
         item = _evidence_row(row)
         history.setdefault(item["kind"], []).append(item)
         if item["kind"] not in latest:
+            if (item["kind"] == "smarty_evidence" and not item["manual"] and not item["invalid"]
+                    and item["document_id"] and browser_evidence.smarty_summary_rows(item["metadata"])):
+                item["metadata"]["summary_available"] = True
             latest[item["kind"]] = item
     groups = []
     for kind in KINDS:

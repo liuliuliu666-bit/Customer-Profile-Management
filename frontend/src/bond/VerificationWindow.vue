@@ -10,6 +10,7 @@ const props = defineProps<{
 const emit = defineEmits<{ close: []; resume: [] }>();
 const screen = ref<HTMLImageElement>();
 const frame = ref("");
+const host = ref("opencorporates.com");
 const failure = ref("");
 const pending = ref(false);
 const controller = new AbortController();
@@ -46,6 +47,7 @@ async function send() {
       const event = events.shift() || { type: "frame" };
       const result = await transmit(event);
       if (stopped) return;
+      if (result.host) host.value = result.host;
       if (result.image) frame.value = "data:image/jpeg;base64," + result.image;
       if (!events.length && event.type !== "frame") events.push({ type: "frame" });
     } while (events.length);
@@ -96,8 +98,8 @@ onBeforeUnmount(stop);
   <el-dialog :model-value="true" append-to-body width="min(96vw, 1220px)" top="3vh"
     title="OpenCorporates 人工验证" :close-on-click-modal="false" :close-on-press-escape="false"
     @close="emit('close')">
-    <div class="oc-line"><strong>{{ caseNo }}</strong><span>服务器浏览器 · opencorporates.com</span></div>
-    <p class="oc-help">点击下方画面完成验证。如需登录，请先点击站点输入框再键入。窗口有效期 10 分钟。</p>
+    <div class="oc-line"><strong>{{ caseNo }}</strong><span>服务器浏览器 · {{ host }}</span></div>
+    <p class="oc-help">如出现 Verify and continue，请在画面内点击。检查页未跳转时可点 here。验证后请等页面返回 OpenCorporates 再继续。窗口有效期 10 分钟。</p>
     <el-alert v-if="failure" type="warning" :closable="false" :title="failure" />
     <img v-else-if="frame" ref="screen" :src="frame" class="oc-screen" tabindex="0"
       alt="OpenCorporates 验证页面，点击画面后可键入" draggable="false"

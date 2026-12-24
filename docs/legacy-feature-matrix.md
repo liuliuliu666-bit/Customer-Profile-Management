@@ -162,3 +162,7 @@
 OpenCorporates 登录及验证码接管已接入地址核验待办与 Officers 卡片。
 权限、过期及隔离验收见 `backend/tests/test_verification_view.py`、
 `backend/tests/test_address_evidence.py` 和 `frontend/tests/bond-address-review.test.mjs`。
+
+OpenCorporates 的 Google 验证组件支持独立网络通道，主站直连并由人工验证。
+Smarty 增加按历史回执生成和下载的投递简图，完整核验图保留。
+见 [接管与简图说明](address-evidence.md#opencorporates-验证资源与-smarty-投递简图)。

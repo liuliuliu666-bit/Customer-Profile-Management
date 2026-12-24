@@ -1501,7 +1501,7 @@ export function createBondApi(fetcher: typeof fetch = fetch, onUnauthorized = ()
       request<{ id: number; viewer?: string }>(`/api/address-evidence/session/challenges/${task}/${challenge}/${action}`,
         { ...post(undefined, { viewer: action === "open" }), signal: AbortSignal.timeout(10000) }),
     addressChallengeView: (task: number, challenge: number, token: string, event: Record<string, unknown>, signal?: AbortSignal) =>
-      request<{ image?: string; ok?: boolean }>(`/api/address-evidence/session/challenges/${task}/${challenge}/view`,
+      request<{ image?: string; ok?: boolean; host?: string }>(`/api/address-evidence/session/challenges/${task}/${challenge}/view`,
         post(signal, { token, event })),
     addressChallengeStatus: (task: number, challenge: number, command: number) =>
       request<{ status: string; result: { status: string; reason: string } | null }>(

@@ -105,6 +105,8 @@ async def challenge_state(page):
             "vpn", "virtual private network", "high-risk", "high risk",
             "blocked network", "proxy detected", "代理", "高风险")):
         return "needs_network", "服务器出口被判定为 VPN"
+    if urlsplit(url).hostname == "opencorporates.com" and "checking your browser" in title + body:
+        return "needs_login", "站点正在检查浏览器，等待跳转后按页面提示验证"
     if any(token in url + title + body for token in (
             "captcha", "verify you are human", "are you a robot", "unusual traffic",
             "too many requests", "rate limit", "couldn't confirm your browser",
@@ -180,6 +182,7 @@ class BrowserSession:
         self._browser = None
         self._context = None
         self._maps_context = None
+        self._oc_context = None
         self._pages = {}
         self._domain_locks = {}
         self._launch = RLock()
@@ -303,6 +306,21 @@ class BrowserSession:
     async def _new_page(self, domain):
         """街景使用隔离的代理上下文。隧道断开时不回退到直连或影响其他站点。"""
         token_file = os.environ.get("BOND_MAPS_TUNNEL_TOKEN_FILE", "").strip()
+        if domain == "opencorporates" and token_file and os.environ.get("BOND_OC_GOOGLE_RESOURCES") == "1":
+            # 主站直连，Google 验证资源由现有认证隧道转发。独立持久目录保留站点允许的会话。
+            if self._oc_context is None:
+                token = Path(token_file).read_text(encoding="ascii").strip()
+                if len(token) < 32:
+                    raise BrowserUnavailable("Google 验证资源隧道未配置")
+                context = await self._playwright.chromium.launch_persistent_context(
+                    str(profile_path() / "oc-verification"), executable_path=chrome_binary(),
+                    headless=self.headless, viewport={"width": 1440, "height": 1000}, locale="en-US",
+                    proxy={"server": "http://127.0.0.1:18973", "username": "maps", "password": token,
+                           "bypass": "opencorporates.com,.opencorporates.com"},
+                    args=["--disable-dev-shm-usage", "--no-first-run"])
+                self._oc_context = context
+                context.on("close", lambda: self._oc_closed(context))
+            return await self._oc_context.new_page()
         if domain != "google_maps" or not token_file:
             return await self._context.new_page()
         if self._maps_context is None:
@@ -365,7 +383,8 @@ class BrowserSession:
                 self._pages[domain] = page
             self.view_command = None
             self.challenge_target = None
-            if page.url != url:
+            if page.url != url or (domain == "opencorporates" and
+                                   "checking your browser" in (await page.title()).casefold()):
                 try:
                     await page.goto(url, wait_until="domcontentloaded", timeout=45000)
                 except Exception as error:
@@ -393,7 +412,8 @@ class BrowserSession:
         if not opened or opened[0] != target or opened[2].is_closed():
             return {"status": "blocked", "reason": "请先打开该档案的验证窗口"}
         _, domain, page = opened
-        if urlsplit(page.url).netloc.lower() != urlsplit(DOMAINS[domain]).netloc.lower():
+        if (urlsplit(page.url).scheme != "https" or
+                urlsplit(page.url).netloc.lower() != urlsplit(DOMAINS[domain]).netloc.lower()):
             return {"status": "blocked", "reason": "请在验证窗口完成登录并返回原站点"}
         state, reason = await challenge_state(page)
         if state in ("needs_login", "needs_network"):
@@ -443,7 +463,23 @@ class BrowserSession:
         await self._dispose_context()
         await self._start_context()
 
+    def _oc_closed(self, context):
+        if self._oc_context is context:
+            self._oc_context = None
+            self._pages.pop("opencorporates", None)
+            if self.challenge_target and self.challenge_target[1] == "opencorporates":
+                self.release_challenge()
+
+    async def _close_oc(self):
+        if self._oc_context is not None:
+            context = self._oc_context
+            try:
+                await context.close()
+            finally:
+                self._oc_closed(context)
+
     async def _dispose_context(self):
+        await self._close_oc()
         self._maps_context = None
         context, browser = self._context, self._browser
         self._context, self._browser = None, None
@@ -476,6 +512,7 @@ class BrowserSession:
 
     async def _close(self):
         try:
+            await self._close_oc()
             if self._context:
                 await self._context.close()
         finally:
