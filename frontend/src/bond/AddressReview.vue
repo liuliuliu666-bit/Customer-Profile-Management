@@ -12,7 +12,7 @@ import {
   type AddressEvidenceControlScope, type AddressEvidenceVersion,
   type AddressEvidenceDetail, type AddressEvidenceKind, type AddressEvidencePreflight,
   type AddressReviewDetail, type AddressReviewEvidence, type AddressReviewItem, type SmartyBatch,
-  type SmartyBatchPreview, caseDetailPath, documentFilePath, formatDateTime, can
+  type SmartyBatchPreview, caseDetailPath, documentFilePath, formatDateTime, evidenceTime, evidenceDisplayStatus, can
 } from "./contract";
 import { api, session } from "./session";
 import SmartySettingsDialog from "./SmartySettingsDialog.vue";
@@ -184,7 +184,7 @@ const evidenceOverall = computed<{ label: string; tone: "primary" | "success" | 
   if (groups.some(group => group.latest?.status === "failed")) return { label: "采集失败", tone: "danger" };
   if (groups.some(group => group.latest?.status === "needs_login")) return { label: "等待人工验证", tone: "warning" };
   if (groups.some(group => group.latest?.status === "needs_network")) return { label: "服务器网络待处理", tone: "danger" };
-  if (subjectDecision.value === "needs_review" || groups.some(group => group.latest?.status === "needs_review")) {
+  if (subjectDecision.value === "needs_review" || groups.some(group => group.latest && evidenceDisplayStatus(group.latest) === "needs_review")) {
     return { label: "证据或主体待复核", tone: "warning" };
   }
   if (groups.length && groups.every(group => group.latest?.status === "succeeded" && !group.latest.invalid)) {
@@ -193,7 +193,7 @@ const evidenceOverall = computed<{ label: string; tone: "primary" | "success" | 
   return { label: evidencePendingLabel.value, tone: "primary" };
 });
 const evidenceCapturedAt = computed(() => {
-  const values = (evidence.value?.groups || []).flatMap(group => group.latest?.captured_at || []);
+  const values = (evidence.value?.groups || []).map(group => evidenceTime(group.latest?.captured_at));
   return values.sort().at(-1) || "";
 });
 const subjectGroup = computed(() => evidence.value?.groups.find(group => group.kind === "subject_verification"));
@@ -1233,10 +1233,10 @@ onBeforeUnmount(() => {
                 <header>
                   <strong>{{ group.kind === "opencorporates_officer" ? "OpenCorporates Officers · 法人关联公司" : group.label }}</strong>
                   <el-tag v-if="group.latest" :type="group.latest.invalid ? 'danger' :
-                    group.latest.status === 'succeeded' ? 'success' :
-                    ['failed', 'needs_network'].includes(group.latest.status) ? 'danger' : 'warning'"
+                    evidenceDisplayStatus(group.latest) === 'succeeded' ? 'success' :
+                    ['failed', 'needs_network'].includes(evidenceDisplayStatus(group.latest)) ? 'danger' : 'warning'"
                     effect="plain">
-                    {{ group.latest.invalid ? "已标无效" : batchStatusLabel(group.latest.status) }}
+                    {{ group.latest.invalid ? "已标无效" : batchStatusLabel(evidenceDisplayStatus(group.latest)) }}
                   </el-tag>
                   <el-tag v-else-if="evidence?.active_status"
                     :type="evidence.active_status === 'needs_network' ? 'danger' : 'warning'" effect="plain">
@@ -1246,14 +1246,19 @@ onBeforeUnmount(() => {
                 </header>
                 <template v-if="group.latest">
                   <p class="evidence-result">
-                    {{ group.latest.status === "succeeded" ? "结果通过" :
-                      group.latest.status === "needs_review" ? "结果待人工复核" :
-                      group.latest.status === "needs_login" ? "站点要求人工验证" :
-                      group.latest.status === "needs_network" ? "服务器出口判定为 VPN" : "采集失败" }}
+                    {{ evidenceDisplayStatus(group.latest) === "succeeded" ? "结果通过" :
+                      evidenceDisplayStatus(group.latest) === "needs_review" ? "结果待人工复核" :
+                      evidenceDisplayStatus(group.latest) === "needs_login" ? "站点要求人工验证" :
+                      evidenceDisplayStatus(group.latest) === "needs_network" ? "服务器出口判定为 VPN" : "采集失败" }}
                     · {{ group.latest.manual ? "人工补图" : "站点采集" }}
                   </p>
-                  <p v-if="group.latest.status === 'needs_review'" class="address-missing">证据需要人工复核，请查看下方证据与原因。</p>
-                  <p v-if="group.latest.error" class="address-missing">{{ group.latest.error }}</p>
+                  <p v-if="group.kind === 'street_view' && group.latest.metadata.street_entry === false"
+                    class="address-missing">未能打开街景入口，请重试街景或打开原文核对。</p>
+                  <p v-else-if="group.latest.error" class="address-missing">{{ group.latest.error }}</p>
+                  <p v-else-if="evidenceDisplayStatus(group.latest) === 'needs_review'" class="address-missing">
+                    {{ group.kind === "opencorporates_officer" && group.latest.metadata.result_count === 0
+                      ? "未查到匹配的任职记录，请核对法人姓名或重新采集。" : "证据需要人工复核。" }}
+                  </p>
                 </template>
                 <template v-else>
                   <p v-if="evidence?.active_reason || ['needs_login', 'needs_network'].includes(evidence?.active_status || '')" class="address-missing">
@@ -1262,6 +1267,7 @@ onBeforeUnmount(() => {
                 </template>
                 <template v-if="group.kind === 'opencorporates_officer'">
                   <p v-if="group.latest?.query">查询姓名 · {{ group.latest.query }}</p>
+                  <p v-if="group.latest?.metadata.query_fallback">补查姓名 · {{ group.latest.metadata.query_fallback }}</p>
                   <small>同名任职记录仅供核对，不代表持股或已确认归属。</small>
                   <p v-if="group.latest?.document_id && !showEvidenceImage(group.latest)" class="address-missing">
                     该版本没有 Officers 搜索结果截图，请重新采集。
@@ -1272,7 +1278,7 @@ onBeforeUnmount(() => {
                   <img :src="documentFilePath(group.latest.document_id)" :alt="group.label + '证据大图'"
                     loading="eager" decoding="async" fetchpriority="high" />
                 </button>
-                <p v-else-if="group.kind === 'street_view' && group.latest" class="address-missing">
+                <p v-else-if="group.kind === 'street_view' && group.latest && !group.latest.error && group.latest.status === 'succeeded'" class="address-missing">
                   暂无有效街景，可打开原文核对或重新采集。
                 </p>
                 <div v-else-if="group.kind !== 'opencorporates_company' && !group.latest?.document_id && !group.latest?.error" class="evidence-image-frame evidence-placeholder">
@@ -1289,7 +1295,7 @@ onBeforeUnmount(() => {
                   </ul>
                   <small v-if="group.kind !== 'opencorporates_officer'">来源 {{ group.latest.query || "—" }}</small>
                   <small>版本 #{{ group.latest.id }} · {{ group.latest.captured_at ?
-                    formatDateTime(group.latest.captured_at) : "采集未完成" }} · 第 {{ group.latest.attempts }} 次</small>
+                    formatDateTime(evidenceTime(group.latest.captured_at)) : "采集未完成" }} · 第 {{ group.latest.attempts }} 次</small>
                   <div class="evidence-links">
                     <a v-if="group.latest.url" :href="group.latest.url" target="_blank" rel="noopener">打开原文 URL</a>
                     <a v-if="group.latest.document_id" :href="documentFilePath(group.latest.document_id)"
@@ -1315,8 +1321,8 @@ onBeforeUnmount(() => {
                   </div>
                   <ol v-if="evidenceHistory.has(group.kind)" class="evidence-history">
                     <li v-for="version in group.history" :key="version.id">
-                      #{{ version.id }} · {{ batchStatusLabel(version.status) }} ·
-                      {{ version.captured_at ? formatDateTime(version.captured_at) : "—" }}
+                      #{{ version.id }} · {{ batchStatusLabel(evidenceDisplayStatus(version)) }} ·
+                      {{ version.captured_at ? formatDateTime(evidenceTime(version.captured_at)) : "—" }}
                       <a v-if="version.url" :href="version.url" target="_blank" rel="noopener">URL</a>
                       <a v-if="version.document_id" :href="documentFilePath(version.document_id)"
                         target="_blank" rel="noopener">证据</a>

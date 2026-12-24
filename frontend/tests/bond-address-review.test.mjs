@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { readFileSync } from "node:fs";
-import { createBondApi, menuFor, routeAfterLogin } from "../src/bond/contract.ts";
+import { createBondApi, evidenceTime, evidenceDisplayStatus, menuFor, routeAfterLogin } from "../src/bond/contract.ts";
 
 const addressSource = readFileSync(new URL("../src/bond/AddressReview.vue", import.meta.url), "utf8");
 
@@ -219,4 +219,14 @@ test("address proof uses original image geometry and excludes map fallbacks", ()
   assert.ok(addressSource.includes('version.metadata.panorama === true && version.metadata.fallback !== "map"'));
   assert.match(addressSource, /暂无有效街景/);
   assert.match(addressSource, /!group.latest.metadata.name_mismatch/);
+});
+
+test("evidence seconds and old zero-officer versions render accurately", () => {
+  const iso = "2026-12-23T09:00:00.000Z";
+  assert.equal(evidenceTime(Date.parse(iso) / 1000), iso);
+  assert.equal(evidenceTime(iso), iso);
+  const zero = { kind: "opencorporates_officer", metadata: { result_count: 0 }, status: "succeeded" };
+  assert.equal(evidenceDisplayStatus(zero), "needs_review");
+  assert.equal(evidenceDisplayStatus({ ...zero, manual: true }), "succeeded");
+  assert.equal(evidenceDisplayStatus({ ...zero, kind: "opencorporates_company" }), "succeeded");
 });

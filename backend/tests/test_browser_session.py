@@ -583,13 +583,46 @@ class BrowserChallengeTest(TestCase):
         self.assertEqual(result["opencorporates_officer"].metadata["result_count"], 2)
         self.assertIn("SAMPLE RESULT", result["opencorporates_officer"].metadata["candidates"])
 
-    def test_zero_company_and_officer_results_are_valid_evidence(self):
+    def test_middle_name_fallback_is_only_a_candidate(self):
+        class Partial(SearchPage):
+            async def goto(self, url, **kwargs):
+                self.officer_body = "0 Officers" if "MIDDLE" in url else "1 Officer"
+                await super().goto(url, **kwargs)
+        result = asyncio.run(browser_evidence.capture_opencorporates_officer(Partial(), "AVERY MIDDLE SAMPLE"))
+        self.assertEqual(result.status, "needs_review")
+        self.assertEqual(result.metadata["query_fallback"], "AVERY SAMPLE")
+        self.assertTrue(result.image)
+        self.assertNotIn("person", result.metadata)
+
+    def test_maps_directions_retry_building_then_use_pin_not_map_center(self):
+        class Route(PanoramaPage):
+            async def goto(self, url, **kwargs):
+                if "map_action=pano" in url:
+                    self.pin_url = url
+                    self.url = "https://www.google.com/maps/@34.1001,-118.2,3a,75y,30h,90t"
+                elif "STE" in url:
+                    self.url = "https://www.google.com/maps/dir/@34.0,-118.0,17z"
+                else:
+                    self.building_url = url
+                    self.url = "https://www.google.com/maps/place/Test/@34.0,-118.0,17z/data=!3d34.1!4d-118.2"
+        page = Route()
+        page.entry_visible = False
+        address = {"street": "100 SAMPLE ST STE 2 FL 3", "city": "SAMPLE CITY", "state": "CA",
+                   "zipcode": "90000", "value": "100 SAMPLE ST STE 2 FL 3, SAMPLE CITY, CA 90000"}
+        with patch.object(browser_evidence, "building_occupancy", return_value=.2):
+            result = asyncio.run(browser_evidence.capture_street_view(page, address))
+        self.assertNotIn("STE", page.building_url)
+        self.assertIn("34.1%2C-118.2", page.pin_url)
+        self.assertEqual(result.status, "succeeded")
+        self.assertEqual(result.query, address["value"])
+
+    def test_zero_officers_require_review(self):
         address = {"value": "100 SAMPLE ST, SAMPLE CITY, CA 90000"}
         result = asyncio.run(browser_evidence.capture_opencorporates(
             SearchPage("0 Companies found", "0 Officers found"), address, "AVERY SAMPLE"))
         self.assertEqual(result["opencorporates_company"].status, "succeeded")
         self.assertEqual(result["opencorporates_company"].metadata["result_count"], 0)
-        self.assertEqual(result["opencorporates_officer"].status, "succeeded")
+        self.assertEqual(result["opencorporates_officer"].status, "needs_review")
         self.assertTrue(result["opencorporates_officer"].metadata["zero_result"])
 
     def test_missing_opencorporates_result_boundary_is_failed(self):
@@ -747,7 +780,7 @@ class BrowserChallengeTest(TestCase):
         no_entry.entry_visible = False
         missing = asyncio.run(browser_evidence.capture_street_view(no_entry, address))
         self.assertEqual(missing.status, "failed")
-        self.assertEqual(missing.reason, "该点无街景")
+        self.assertEqual(missing.reason, "未能打开街景入口")
         self.assertIsNone(missing.image)
         static = PanoramaPage()
         static.static = True

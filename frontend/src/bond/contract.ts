@@ -377,7 +377,7 @@ export interface AddressEvidenceVersion {
   url?: string | null;
   query?: string | null;
   document_id?: number | null;
-  captured_at?: string | null;
+  captured_at?: number | string | null;
   captured_by?: string | null;
   started_at?: string | null;
   finished_at?: string | null;
@@ -388,6 +388,19 @@ export interface AddressEvidenceVersion {
   superseded: boolean;
   manual: boolean;
   metadata: Record<string, unknown>;
+}
+
+/** 采集接口使用 Unix 秒，兼容已有的 ISO 时间字符串，避免按毫秒显示为 1970 年。 */
+export function evidenceTime(value: AddressEvidenceVersion["captured_at"]) {
+  if (!value) return "";
+  const time = typeof value === "number" ? new Date(value * 1000) : new Date(value);
+  return Number.isFinite(time.getTime()) ? time.toISOString() : "";
+}
+
+/** 旧版把 Officers 零命中记为成功。仅修正展示，不改写历史证据。 */
+export function evidenceDisplayStatus(version: AddressEvidenceVersion) {
+  return version.kind === "opencorporates_officer" && !version.manual &&
+    version.status === "succeeded" && version.metadata.result_count === 0 ? "needs_review" : version.status;
 }
 
 export interface AddressEvidenceGroup {

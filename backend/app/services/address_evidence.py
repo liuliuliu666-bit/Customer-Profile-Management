@@ -60,7 +60,7 @@ _TAKEOVER = None
 LEASE_SECONDS = 90
 WORKER_STALE_SECONDS = 20
 NETWORK_RETRY_DELAY = float(os.environ.get("BOND_EVIDENCE_NETWORK_RETRY_DELAY", "5"))
-STREET_VIEW_REVIEW_REASONS = {"该点无街景", "地点未命中或页面落到默认地图"}
+STREET_VIEW_REVIEW_REASONS = {"该点无街景", "未能打开街景入口", "地点未命中或页面落到默认地图"}
 
 
 def external_worker_mode():

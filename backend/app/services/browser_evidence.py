@@ -13,6 +13,7 @@ from urllib.parse import quote_plus, urlencode, urlsplit
 from base64 import b64encode
 import asyncio
 import json
+import math
 import os
 import re
 import time
@@ -394,58 +395,71 @@ async def _map_place(page, address):
     return coordinates, body
 
 
-async def _open_street_entry(page):
-    """只从地点面板的街景缩略图/按钮进入全景。"""
-    locators = [
-        page.locator('button[aria-label="Street View"]'),
-        page.locator('button[aria-label*="浏览街景图像"]'),
-        page.locator('button[aria-label*="Street View"]'),
-        page.locator('button[aria-label*="ストリートビュー"]'),
-        page.locator('button[aria-label*="街景"]'),
-    ]
-    clicked = False
-    for locators_for_selector in locators:
-        for index in range(min(await locators_for_selector.count(), 8)):
-            locator = locators_for_selector.nth(index)
-            try:
-                if await locator.is_visible(timeout=500):
-                    await locator.click(timeout=4000)
-                    clicked = True
-                    break
-            except Exception:
-                continue
-        if clicked:
-            break
-    if not clicked:
-        return False
-    # 地图自身也有一个“Street View”按钮。URL 出现街景航向段才是真进入，不能只看 canvas。
+async def _wait_panorama(page):
+    """只有全景航向段就绪才允许截图，路线页和地图的图层按钮均不算进入。"""
     try:
-        await page.wait_for_function(
-            """() => /3a,\\d+(?:\\.\\d+)?y|!1e1!3m/.test(location.href)""", timeout=8000)
+        await page.wait_for_function(r"""() => /,3a,\d+(?:\.\d+)?y(?:,|\/|$)/.test(location.href)""",
+                                     timeout=6500)
     except Exception:
         pass
-    if re.search(r"3a,\d+(?:\.\d+)?y|!1e1!3m", page.url or ""):
-        return True
-    await page.wait_for_timeout(500)
+    await _check_challenge(page)
+    return _panorama_url(page.url)
+
+
+async def _open_street_entry(page):
+    """优先地点缩略图。普通地图控件即使可点击，也不能阻断后续入口。"""
     for selector in (
-        '[aria-label*="画像を表示"]', '[aria-label*="Open Street View"]',
-        '[aria-label*="View image"]', 'button[aria-label*="ストリートビュー"]',
+        'img[src*="streetviewpixels"], [style*="streetviewpixels"]',
+        'button[aria-label*="Street View" i], [role="button"][aria-label*="街景"], '
+        'button[aria-label*="街景"], button[aria-label*="ストリートビュー"]',
+        '[aria-label*="画像を表示"], [aria-label*="View image"], [aria-label*="查看图片"]',
     ):
-        try:
-            open_button = page.locator(selector).last
-            if await open_button.is_visible(timeout=900):
-                await open_button.click(timeout=4000)
-                try:
-                    await page.wait_for_function(
-                        """() => /3a,\\d+(?:\\.\\d+)?y|!1e1!3m/.test(location.href)""",
-                        timeout=6000)
-                except Exception:
-                    pass
-                if re.search(r"3a,\d+(?:\.\d+)?y|!1e1!3m", page.url or ""):
-                    return True
-        except Exception:
-            continue
+        entries = page.locator(selector)
+        for index in range(min(await entries.count(), 2)):
+            entry = entries.nth(index)
+            try:
+                if not await entry.is_visible(timeout=500):
+                    continue
+                await entry.click(timeout=2500)
+            except Exception:
+                continue
+            if await _wait_panorama(page):
+                return True
+            if "/maps/dir/" in page.url:
+                return False
     return False
+
+
+def _building_query(address):
+    """楼层和套间只从地图重查参数中去掉，原始证据地址保持不变。"""
+    parts = smarty.address_components(address["value"])
+    parts.update({k: address[k] for k in parts if address.get(k)})
+    if not smarty.complete(parts):
+        return None
+    street = re.split(r"(?:\s+|,\s*)(?:APT|STE|SUITE|UNIT|FL|FLOOR|RM|ROOM|#)\s*[\w-]+\b",
+                      parts["street"], maxsplit=1, flags=re.I)[0].strip()
+    return f"{street}, {parts['city']}, {parts['state']} {parts['zipcode']}"
+
+
+async def _enter_place_panorama(page, place_url):
+    """仅用已核对地点的标记坐标补查，拒绝用地图中心或路线终点猜测地点。"""
+    if "/maps/dir/" in place_url:
+        return False
+    if await _open_street_entry(page):
+        return True
+    pin = re.search(r"!3d(-?\d+\.\d+)!4d(-?\d+\.\d+)", place_url)
+    if not pin or "/maps/place/" not in place_url:
+        return False
+    lat, lng = map(float, pin.groups())
+    await page.goto("https://www.google.com/maps/@?" + urlencode({
+        "api": 1, "map_action": "pano", "viewpoint": f"{lat},{lng}"}),
+        wait_until="domcontentloaded", timeout=45000)
+    await prepare_page(page)
+    if not await _wait_panorama(page):
+        return False
+    pos = extract_coordinates(page.url)
+    # 最近的街景可能在另一条街。超过 100 米不自动采用。
+    return bool(pos and math.hypot(pos[0] - lat, (pos[1] - lng) * math.cos(math.radians(lat))) * 111320 <= 100)
 
 
 async def _street_diagnostics(page):
@@ -755,12 +769,17 @@ async def _opencorporates_results_rect(page, query):
           .filter(el => visible(el) && (heading.compareDocumentPosition(el) & Node.DOCUMENT_POSITION_FOLLOWING)
             && el.getBoundingClientRect().left < input.getBoundingClientRect().right)
         if (!rows.length && !/\\b(no|0)\\s+(officers?|results?)\\b/i.test(heading.innerText)) return null
-        const boxes = [heading,input,...rows].map(el => el.getBoundingClientRect())
+        const empty = [...document.querySelectorAll('p,section,div,li')].filter(el =>
+          visible(el) && el.innerText.length < 600 && /did not match|no results|no matches/i.test(el.innerText))
+        const form = input.closest('form')
+        const boxes = [heading, input, ...(form ? [form] : []), ...rows,
+          ...(rows.length ? [] : empty)].map(el => el.getBoundingClientRect())
         const x = Math.max(0,Math.min(...boxes.map(b => b.left)) + scrollX - 12)
         const y = Math.max(0,Math.min(...boxes.map(b => b.top)) + scrollY - 12)
         const right = Math.min(document.documentElement.scrollWidth,Math.max(...boxes.map(b => b.right))+scrollX+12)
         const bottom = Math.min(document.documentElement.scrollHeight,Math.max(...boxes.map(b => b.bottom))+scrollY+20)
-        return {x,y,width:right-x,height:bottom-y}
+        const end = rows.length ? bottom : Math.min(document.documentElement.scrollHeight, Math.max(bottom, y+360))
+        return {x,y,width:right-x,height:end-y}
       }
       const matches = [...document.querySelectorAll('div,section,p,span')].filter(element => {
         if (!visible(element) || element.children.length > 6) return false
@@ -1290,19 +1309,34 @@ async def capture_opencorporates_officer(page, holder, company_meta=None):
     officer_meta["circuit"] = _OC_GUARD.snapshot()
     company = (company_meta or {}).get("detail") or {}
     fallback_name = str(company.get("agent_name") or "").strip()
-    if officer_meta.get("result_count") == 0 and fallback_name and \
-            subject_verification.same_name(holder, fallback_name):
+    # 全名零匹配时可用首尾姓名查找候选，缩短的姓名不参与自动归属。
+    alternatives = []
+    if fallback_name and fallback_name.casefold() != holder.casefold() and subject_verification.same_name(holder, fallback_name):
+        alternatives.append(fallback_name)
+    tokens = holder.split()
+    if len(tokens) > 2:
+        alternatives.append(f"{tokens[0]} {tokens[-1]}")
+    for query in dict.fromkeys(alternatives):
+        if officer_meta.get("result_count") != 0:
+            break
         try:
-            officer_meta, officer_shot = await _open_corporates_search(
-                page, OC_OFFICER_URL + "?q=" + quote_plus(fallback_name), fallback_name)
+            alternative, image = await _open_corporates_search(
+                page, OC_OFFICER_URL + "?q=" + quote_plus(query), query)
         except (NeedsHuman, NeedsNetwork):
             _OC_GUARD.failure("challenge")
             raise
         except Exception as error:
             _OC_GUARD.failure(str(error))
             return await _page_failure(page, str(error))
-        officer_meta.update(holder_query=holder, query_fallback=fallback_name,
-                            circuit=_OC_GUARD.snapshot())
+        if alternative.get("result_count") and not alternative.get("name_mismatch"):
+            officer_meta, officer_shot = alternative, image
+            officer_meta.update(holder_query=holder, query_fallback=query, circuit=_OC_GUARD.snapshot())
+            if not subject_verification.same_name(holder, query):
+                return Capture("needs_review", image, officer_meta, officer_meta["url"], holder,
+                               "全名无匹配，以下为首尾姓名补查的候选任职记录，请人工核对")
+    if officer_meta.get("result_count") == 0:
+        return Capture("needs_review", officer_shot, officer_meta, officer_meta["url"], holder,
+                       "Officers 未查到匹配的任职记录，请核对法人姓名")
     if officer_meta.get("name_mismatch"):
         return Capture("needs_review", None, officer_meta, officer_meta["url"], holder,
                        "Officers 返回姓名与法人不符，未保存截图，请核对姓名")
@@ -1368,16 +1402,27 @@ async def capture_street_view(page, address, vision=None):
         place_name = (await page.locator("h1").first.inner_text(timeout=1500)).strip()
     except Exception:
         pass
-    if not coordinates:
+    place_url = page.url
+    entered = bool(coordinates and await _enter_place_panorama(page, place_url))
+    if not entered:
+        building = _building_query(address)
+        if building and (building.casefold() != address["value"].casefold() or "/maps/dir/" in page.url):
+            await page.goto(MAPS_SEARCH_URL + "?" + urlencode({"api": "1", "query": building}),
+                            wait_until="domcontentloaded", timeout=45000)
+            await prepare_page(page)
+            await _assert_loaded(page)
+            await _check_challenge(page)
+            coordinates, body = await _map_place(page, {**address, "value": building})
+            place_url = page.url
+            if coordinates:
+                entered = await _enter_place_panorama(page, place_url)
+    if not entered:
+        matched = bool(coordinates and "/maps/dir/" not in place_url)
         return Capture("failed", None,
-                       {"coordinates": None, "fallback": False, "place_name": place_name,
-                        "place_matched": False, "page_text": body[:12000]},
-                       page.url, address["value"], "地点未命中或页面落到默认地图")
-    if not await _open_street_entry(page):
-        return Capture("failed", None,
-                       {"coordinates": list(coordinates), "fallback": False, "place_name": place_name,
-                        "place_matched": True, "street_entry": False, "page_text": body[:12000]},
-                       page.url, address["value"], "该点无街景")
+                       {"coordinates": list(coordinates) if coordinates else None, "fallback": False,
+                        "place_matched": matched, "street_entry": False, "panorama": False,
+                        "page_text": body[:12000]},
+                       place_url, address["value"], "未能打开街景入口" if matched else "地点未命中或页面落到默认地图")
     await page.wait_for_timeout(1200)
     street_body = await page.locator("body").inner_text(timeout=5000)
     canvas = None
