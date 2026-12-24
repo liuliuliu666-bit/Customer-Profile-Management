@@ -350,6 +350,11 @@ _PASSPORT_NON_NAME_TOKENS = {
 }
 
 
+def contains_passport_motto(text):
+    """识别美国护照格言及常见断行残片，供姓名提取与历史进度表共用。"""
+    return bool(re.search(r"\b(?:E\s*PLURIBUS(?:\s*UNUM)?|PLURIBUS|UNUM)\b", text, re.I))
+
+
 def _passport_name_tokens(text):
     """Return a clean printed-name line; labels and country lines are rejected."""
     value = re.sub(r"\s+", " ", str(text or "").strip().upper())
@@ -360,7 +365,7 @@ def _passport_name_tokens(text):
         return ()
     if len(tokens) == 1 and tokens[0] in {"M", "F", "P"}:
         return ()
-    if any(token in _PASSPORT_NON_NAME_TOKENS for token in tokens):
+    if contains_passport_motto(value) or any(token in _PASSPORT_NON_NAME_TOKENS for token in tokens):
         return ()
     if any(not re.fullmatch(r"[A-Z][A-Z'\-]*", token) for token in tokens):
         return ()
@@ -382,10 +387,11 @@ def _visible_passport_holder(rows, mrz_index, mrz_token):
             given = _passport_name_tokens(getattr(rows[value_index], "text", ""))
             if not given:
                 continue
+            # 两个名都命中不能证明上一行是姓，姓与名须各自有机读区支持。
+            if not all(any(word in mrz_letters for word in part) for part in (surname, given)):
+                continue
             tokens = surname + given
             overlap = sum(1 for token in tokens if token in mrz_letters)
-            if overlap < 2:
-                continue
             candidates.append(((overlap, -gap, len(tokens)), " ".join(given + surname)))
     return max(candidates, default=(None, None))[1]
 
@@ -399,7 +405,7 @@ def mrz_holder(rows):
         match = re.search(r"P<[A-Z]{3}([A-Z<]{5,})", token)
         if not match:
             continue
-        printed = _visible_passport_holder(rows, index, token)
+        printed = _visible_passport_holder(rows, index, match[1][:39])
         if printed:
             return printed, [row]
         field = match[1][:39]
@@ -415,7 +421,7 @@ def mrz_holder(rows):
                 continue
             surname = field[:first].replace("<", " ").strip()
             given = field[first + 1:].replace("<", " ").strip()
-        if surname and given:
+        if surname and given and not contains_passport_motto(given + " " + surname):
             return given + " " + surname, [row]
     return None
 
@@ -467,7 +473,7 @@ def identity_candidates(kind, marker, rows):
     pattern = r"[A-Z][A-Z'’-]*(?: +[A-Z][A-Z'’-]*){0,4}"
     surname = labeled(r"\b(?:SURNAME|LAST NAME|LN)\b|^\s*1[ .]+", pattern, rows, whole=True)
     given = labeled(r"\b(?:GIVEN NAMES?|FIRST NAME|FN)\b|^\s*2[ .]+", pattern, rows, whole=True)
-    if surname and given:
+    if surname and given and not (kind == "passport" and contains_passport_motto(given[0] + " " + surname[0])):
         values["holder"] = (given[0] + " " + surname[0], given[1] + surname[1])
     elif holder := mrz_holder(rows):
         values["holder"] = holder

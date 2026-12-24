@@ -19,6 +19,7 @@ from datetime import date, datetime
 from typing import Any
 
 from backend.app.permissions import case_scope
+from backend.app.services.demo import contains_passport_motto
 
 CASE_NO_RE = re.compile(r"^(\d{8})(\d{2,4})$")
 
@@ -354,10 +355,17 @@ def row_for_case(case: dict[str, Any], doc_rows: dict[int, list] | None = None) 
     officer_value = str(values.get("officer.name") or
                         " ".join(part for part in (values.get("person.last_name") or "",
                                                    values.get("person.first_name") or "") if part)).strip()
+    # 历史 OCR 可能把护照格言当成姓。仅导出时走已有兜底，不回写档案或覆盖人工值。
+    manual = any(field["key"] in {"officer.name", "person.first_name", "person.last_name"}
+                 and field.get("status") == "manual" and field.get("value")
+                 for field in case.get("fields") or [])
+    if not manual and contains_passport_motto(officer_value):
+        officer_value = ""
+        problems["officer.name"] = "法人姓名含护照格言，请核对原件"
     if not officer_value:
         # 识别未出法人（未完成/未提取）时逐层兜底：建档时匹配命中的表行法人名，
         # 其次来源文件夹名（编号与文件夹按法人名对齐，同源可靠）。
-        # 识别有值时不覆盖。
+        # 其余识别值保持原样供对照。
         officer_value = str(summary.get("sheet_officer") or "").strip()
     if not officer_value:
         folder = ""

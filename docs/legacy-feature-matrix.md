@@ -6,6 +6,8 @@
 
 ## 权限、档案、上传与识别
 
+护照姓名与进度表验收见 `test_local_recognition.py`、`test_progress_sheet.py`。印刷行配对时姓、名须分别命中机读区姓名，排除护照格言。历史自动姓名含格言时，进度表 E 列依次回退到原始表、来源文件夹，无可用值提示核对。保留人工值与 F 列原始表，不回写档案。
+
 | 旧功能与入口 | 源码与测试依据 | 适用角色与业务行为 | 新版入口与迁移状态 | 验收用例 |
 | --- | --- | --- | --- | --- |
 | 登录、退出、会话恢复 /login | LoginView.vue、store/auth.js、auth.py、routes.py 的 /auth/login、/me、/logout；test_auth.py、test_security_p0a.py | 登录使用 HttpOnly Cookie，保留限速、禁用、会话失效和退出撤销 | **已接入** /login；bond-contract.test.mjs、bond-proxy.test.mjs 通过合成验证，真实代理前轮仅验证无 Cookie 返回 401 | 两类账号登录、刷新、退出、失效和重复使用已撤销 Cookie |

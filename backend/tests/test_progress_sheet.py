@@ -128,6 +128,15 @@ class RowMapping(TestCase):
         self.assertEqual(row[19], "无")
         self.assertEqual(row[21], "无")
 
+    def test_historical_passport_motto_in_officer(self):
+        case = case_detail("20261124005", officer_name="AVERY ROSE E PLURIBUS",
+                           sheet_officer="AVERY ROSE SAMPLE")
+        self.assertEqual(sheet.row_for_case(case)[4:6], ["AVERY ROSE SAMPLE"] * 2)
+        case["case"]["sheet_officer"] = ""
+        self.assertIn("核对原件", sheet.row_for_case(case)[4])
+        next(f for f in case["fields"] if f["key"] == "officer.name")["status"] = "manual"
+        self.assertEqual(sheet.row_for_case(case)[4], "AVERY ROSE E PLURIBUS")
+
     def test_officer_falls_back_to_sheet_name(self):
         """识别未出法人时法人列用表行法人名兜底，再退到来源文件夹名；
         识别有值时不被覆盖。"""

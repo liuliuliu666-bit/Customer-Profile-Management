@@ -251,6 +251,13 @@ class CompanySubjectTest(TestCase):
         self.assertFalse(resolution["conflict"])
         self.assertTrue(resolution["corroborated"])
 
+    def test_passport_given_names_alone_cannot_confirm_surname(self):
+        for noise in ("E PLURIBUS", "UNUM", "RANDOM TEXT"):
+            with self.subTest(noise=noise):
+                rows = [recognition.demo.Region(text, 1, i) for i, text in enumerate(
+                    [noise, "AVERY ROSE", "P<USASAMPLE<<AVERY<ROSE<<<<"])]
+                self.assertEqual(recognition.demo.mrz_holder(rows)[0], "AVERY ROSE SAMPLE")
+
     def test_passport_mrz_recovers_damaged_name_separator(self):
         cases = [
             ("BURKE", "LAWRENCE REED",
