@@ -179,6 +179,7 @@ class BrowserSession:
         self._playwright = None
         self._browser = None
         self._context = None
+        self._maps_context = None
         self._pages = {}
         self._domain_locks = {}
         self._launch = RLock()
@@ -252,6 +253,7 @@ class BrowserSession:
 
     def _context_closed(self, context):
         if self._context is context:
+            self._maps_context = None
             self._context = None
             self._browser = None
             self._pages = {}
@@ -297,6 +299,20 @@ class BrowserSession:
             detail = "会话已启动但未取得浏览器上下文" if not started_here else "浏览器上下文缺失"
             raise BrowserUnavailable(detail)
 
+    async def _new_page(self, domain):
+        """街景使用隔离的代理上下文。隧道断开时不回退到直连或影响其他站点。"""
+        token_file = os.environ.get("BOND_MAPS_TUNNEL_TOKEN_FILE", "").strip()
+        if domain != "google_maps" or not token_file:
+            return await self._context.new_page()
+        if self._maps_context is None:
+            token = Path(token_file).read_text(encoding='ascii').strip()
+            if len(token) < 32:
+                raise ValueError('invalid maps tunnel token')
+            self._maps_context = await self._browser.new_context(
+                proxy={"server": "http://127.0.0.1:18973", "username": "maps", "password": token},
+                viewport={"width": 1440, "height": 1000}, locale="en-US")
+        return await self._maps_context.new_page()
+
     @asynccontextmanager
     async def page(self, domain):
         if domain not in DOMAINS:
@@ -305,7 +321,7 @@ class BrowserSession:
             self.last_domain = domain
             page = self._pages.get(domain)
             if page is None or page.is_closed():
-                page = await self._context.new_page()
+                page = await self._new_page(domain)
                 self._pages[domain] = page
             await page.bring_to_front()
             self._set("running")
@@ -344,7 +360,7 @@ class BrowserSession:
         async with self._domain_locks[domain]:
             page = self._pages.get(domain)
             if page is None or page.is_closed():
-                page = await self._context.new_page()
+                page = await self._new_page(domain)
                 self._pages[domain] = page
             self.challenge_target = None
             if page.url != url:
@@ -411,7 +427,7 @@ class BrowserSession:
     async def _show_challenge(self, url):
         try:
             await self._ensure_visible()
-            page = await self._context.new_page()
+            page = await self._new_page(self.last_domain)
             if url:
                 await page.goto(url, wait_until="domcontentloaded", timeout=45000)
         except Exception:
@@ -425,6 +441,7 @@ class BrowserSession:
         await self._start_context()
 
     async def _dispose_context(self):
+        self._maps_context = None
         context, browser = self._context, self._browser
         self._context, self._browser = None, None
         if context:
