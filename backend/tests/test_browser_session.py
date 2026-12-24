@@ -830,6 +830,60 @@ class BrowserChallengeTest(TestCase):
         self.assertIsNone(result.image)
         self.assertFalse(page.shot_urls)
 
+    def test_street_capture_excludes_overlays_and_restores_controls(self):
+        """离线用真实浏览器验证 PNG 像素，包含多画布、小地图和延迟出现的反馈框。"""
+        from backend.app.services.browser_session import BrowserUnavailable, chrome_binary
+        try:
+            chrome = chrome_binary()
+        except BrowserUnavailable:
+            self.skipTest("需要本机 Chrome 做离线截图验收")
+        from playwright.async_api import async_playwright
+
+        async def check():
+            async with async_playwright() as pw:
+                browser = await pw.chromium.launch(executable_path=chrome, headless=True)
+                try:
+                    page = await browser.new_page(viewport={"width": 960, "height": 640})
+                    await page.route("**/*", lambda route: route.fulfill(content_type="text/html", body="""
+                      <style>
+                        body {margin:0} canvas,aside,div,button,footer {position:absolute;background:red}
+                        main::after {content:'UI';position:absolute;left:50%;top:0;background:red}
+                        aside {width:300px;height:100%} footer {bottom:0;width:100%;height:25px}
+                        button {right:0;bottom:40px;width:50px;height:90px}
+                      </style>
+                      <main><canvas width="960" height="640"></canvas>
+                        <canvas width="960" height="640" style="background:transparent"></canvas></main>
+                      <aside><input value="SAMPLE ADDRESS"></aside>
+                      <canvas width="150" height="90" style="bottom:32px;left:320px"></canvas>
+                      <footer>Map toolbar</footer><button aria-label="Street View">Zoom</button>
+                      <script>
+                        const [base,layer] = document.querySelectorAll('main canvas')
+                        for (const [c,color,w] of [[base,'#225588',960],[layer,'#117744',80]]) {
+                          const ctx = c.getContext('2d')
+                          ctx.fillStyle = color
+                          ctx.fillRect(0,0,w,640)
+                        }
+                      </script>"""))
+                    await page.goto("https://maps.test/maps/@0,0,3a,75y,90h,90t")
+                    rect = await browser_evidence._street_canvas(page)
+                    await page.evaluate("""() => setTimeout(() => {
+                      const dialog = document.createElement('div')
+                      dialog.style.cssText='bottom:12px;right:0;width:280px;height:190px'
+                      dialog.textContent='Feedback'
+                      document.body.append(dialog)
+                    }, 80)""")
+                    shot = await browser_evidence._panorama_screenshot(page, rect)
+                    with Image.open(BytesIO(shot)) as image:
+                        self.assertEqual(image.size, (960, 640))
+                        self.assertEqual(set(image.convert("RGB").getcolors(3) or []),
+                                         {(80 * 640, (17, 119, 68)), (880 * 640, (34, 85, 136))})
+                    for selector in ("aside", "button", "footer", "div", "body > canvas"):
+                        self.assertTrue(await page.locator(selector).is_visible())
+                finally:
+                    await browser.close()
+
+        asyncio.run(check())
+
     def test_variable_altitude_panorama_after_place_navigation(self):
         class PlacePanorama(PanoramaPage):
             async def wait_for_timeout(self, timeout):

@@ -535,21 +535,38 @@ async def _street_canvas(page):
           (e.getAttribute('aria-label') || '') + ' ' + (e.getAttribute('title') || '')).join(' ')
       const controls = /(rotate|rotation|zoom|compass|street view|panorama|旋转|旋轉|缩放|縮放|指南针|指南針|街景|回転|ズーム|ストリートビュー)/i.test(text)
       if (!controls) return null
-      candidates[0].canvas.setAttribute('data-bond-panorama', '1')
       const rect = candidates[0].rect
+      // 全景可能分多层合成。只保留与主画布重合的图层，不包括角落里的小地图。
+      for (const item of candidates) {
+        if (['left','top','right','bottom'].every(k => Math.abs(item.rect[k] - rect[k]) <= 1))
+          item.canvas.setAttribute('data-bond-panorama', '1')
+      }
       return {x:rect.x,y:rect.y,width:rect.width,height:rect.height}
     }""")
 
 
-async def _panorama_element_screenshot(page):
-    return await page.locator('[data-bond-panorama="1"]').screenshot(type="png", timeout=10000)
+# Playwright 只在截图期间应用样式。保留主画布与布局祖先，整棵隐藏其他分支，
+# 避免侧栏、嵌套小地图、底栏或延迟弹窗进入截图。画布内的原始影像不作处理。
+_PANORAMA_STYLE = """
+body *:not(canvas[data-bond-panorama]):not(:has(canvas[data-bond-panorama])) {
+  transition: none !important;
+  animation: none !important;
+  opacity: 0 !important;
+  visibility: hidden !important;
+}
+body::before, body::after,
+body *:has(canvas[data-bond-panorama])::before,
+body *:has(canvas[data-bond-panorama])::after,
+::backdrop { visibility: hidden !important; }
+"""
 
 
 async def _panorama_clip_screenshot(page, rect):
+    """画面就绪探测、视角评分和最终图片都使用同一无控件视图。"""
     return await page.screenshot(type="png", clip={
         "x": max(0, rect["x"]), "y": max(0, rect["y"]),
         "width": max(1, rect["width"]), "height": max(1, rect["height"]),
-    }, timeout=10000)
+    }, style=_PANORAMA_STYLE, timeout=10000)
 
 
 async def _canvas_changed(page, rect):
@@ -607,20 +624,6 @@ async def _activate_street_imagery(page, rect):
 
 
 async def _panorama_screenshot(page, rect):
-    # 仅收起覆盖街景的交互浮层。保留影像中的来源署名，不修改画布像素。
-    await page.evaluate(r"""() => {
-      const panel = /Google\s*(?:街景服务|街景服務|Street View|ストリートビュー)|查看更多日期|See more dates/i
-      const controls = /^(分享|共享|关闭|關閉|退出街景|share|close|exit street view|zoom in|zoom out|放大|缩小)$/i
-      for (const el of document.querySelectorAll('button,[role=button],div,section,aside')) {
-        const box = el.getBoundingClientRect()
-        if (!box.width || !box.height || box.width > innerWidth * .48 || box.height > innerHeight * .38 ||
-            el.querySelector('canvas') || box.bottom < 0 || box.top > innerHeight * .25) continue
-        const label = el.getAttribute('aria-label') || el.title || el.innerText || ''
-        if (controls.test(label.trim()) || panel.test(el.innerText || '')) {
-          el.style.setProperty('visibility','hidden','important')
-        }
-      }
-    }""")
     stable = None
     for _ in range(8):
         current = await _panorama_clip_screenshot(page, rect)
