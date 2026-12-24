@@ -254,6 +254,32 @@ def _now():
     return datetime.now(timezone.utc).timestamp()
 
 
+def _holder_context(detail):
+    """按档案别名和证件分栏选取姓名。进度表只用于检索，不能单独证明证件归属。"""
+    fields = {field["key"]: field for field in detail["fields"]}
+
+    def value(key):
+        return (fields.get(key, {}).get("value") or "").strip()
+
+    def confirmed(key):
+        field = fields.get(key, {})
+        return field.get("status") == "verified" or field.get("method") == "manual"
+
+    names = [(confirmed(key), value(key)) for key in ("person.full_name", "officer.name")
+             if value(key)]
+    parts = ("person.first_name", "person.middle_name", "person.last_name")
+    if value(parts[0]) and value(parts[-1]):
+        names.append((all(confirmed(key) for key in parts if value(key)),
+                      " ".join(value(key) for key in parts if value(key))))
+    sheet = (detail["case"].get("sheet_officer") or "").strip()
+    holder = max(names, key=lambda item: item[0])[1] if names else ""
+    query = holder or sheet
+    for other in [name for _, name in names] + [sheet]:
+        if other and other.casefold() != query.casefold() and not subject_verification.same_name(query, other):
+            return {"holder": "", "holder_issue": "法人姓名来源不一致，请核对档案、证件和进度表"}
+    return {"holder": query, "sheet_only": bool(sheet and not holder)}
+
+
 def _context(store, user, number, *, ignore_active_item_id=None, allow_valid_evidence=False):
     checked = preflight(store, user, number, ignore_active_item_id=ignore_active_item_id,
                         allow_valid_evidence=allow_valid_evidence)
@@ -266,11 +292,7 @@ def _context(store, user, number, *, ignore_active_item_id=None, allow_valid_evi
         detail = store.detail_from(db, row)
     fields = {field["key"]: field.get("value") for field in detail["fields"]}
     company = fields.get("company.name") or ""
-    holder = (fields.get("officer.name") or "").strip()
-    if not holder:
-        holder = " ".join(fields[key].strip() for key in (
-            "person.first_name", "person.middle_name", "person.last_name") if fields.get(key))
-    return {"case_no": number, "company": company, "holder": holder,
+    return {"case_no": number, "company": company, **_holder_context(detail),
             "address_field": selected["field"], "address_value": selected["value"],
             "address_components": {**selected["components"], "value": selected["value"]},
             "address_sources": selected["sources"]}
@@ -809,6 +831,9 @@ def _version(store, number, kind, status, query, *, metadata=None, url="", docum
 
 
 async def _browser_capture(kind, context):
+    if kind == "opencorporates_officer" and context.get("holder_issue"):
+        return browser_evidence.Capture("needs_review", None, {"query": "", "zero_result": False},
+                                        "", "", context["holder_issue"])
     # Optional API mode; the existing browser evidence path remains the default.
     if (kind == "smarty_evidence"
             and os.environ.get("BOND_SMARTY_EVIDENCE_MODE", "browser").lower() == "api"):
@@ -874,7 +899,7 @@ def _subject_capture(store, number, context):
     policy = role_policy.resolve(
         store, company_detail.get("jurisdiction"), company_detail.get("company_type"))
     decision = subject_verification.decide(
-        context["holder"], company_meta, officer_meta,
+        "" if context.get("sheet_only") else context["holder"], company_meta, officer_meta,
         [value for value in (company_id, officer_id) if value], policy=policy)
     status = {"passed": "succeeded", "blocked": "needs_review",
               "needs_review": "needs_review", "failed": "failed"}[decision["status"]]

@@ -259,6 +259,40 @@ class EvidenceStoreTest(TestCase):
             self.assertEqual(set(detail["subject_linkage"]), {
                 "same_address_companies", "company_status", "address_commercial", "address_rdi"})
 
+    def test_officer_archive_alias_manual_priority_and_conflict(self):
+        fields = [{"key": "person.full_name", "value": " AVERY SAMPLE "}]
+        detail = {"fields": fields, "case": {}}
+        self.assertEqual(address_evidence._holder_context(detail)["holder"], "AVERY SAMPLE")
+        fields.append({"key": "officer.name", "value": "Avery Q Sample", "status": "verified"})
+        self.assertEqual(address_evidence._holder_context(detail)["holder"], "Avery Q Sample")
+        detail["case"]["sheet_officer"] = "OTHER SAMPLE"
+        context = address_evidence._holder_context(detail)
+        self.assertEqual(context["holder"], "")
+        with patch.object(SESSION, "page") as page:
+            capture = asyncio.run(address_evidence._browser_capture("opencorporates_officer", context))
+            page.assert_not_called()
+        self.assertEqual(capture.status, "needs_review")
+        self.assertIn("来源不一致", capture.reason)
+
+    def test_sheet_name_only_supplies_officer_query(self):
+        with temporary_directory() as directory:
+            store, owner, number = self.make(directory)
+            with store.db(write=True) as db:
+                result = json.loads(db.execute("SELECT result FROM cases WHERE case_no=?", (number,)).fetchone()[0])
+                for field in result["fields"]:
+                    if field["key"] == "officer.name":
+                        field["value"] = ""
+                    if field["key"] == "person.first_name":
+                        field["value"] = "AVERY"
+                db.execute("UPDATE cases SET result=?,sheet_officer=? WHERE case_no=?",
+                           (json.dumps(result), " AVERY SAMPLE ", number))
+            context = address_evidence._context(store, owner, number)
+            self.assertEqual(context["holder"], "AVERY SAMPLE")
+            self.assertTrue(context["sheet_only"])
+            decision = address_evidence._subject_capture(store, number, context)
+            self.assertIn("证件持证人缺失", decision.reason)
+            self.assertNotEqual(decision.status, "succeeded")
+
     def test_officer_name_falls_back_to_name_components_and_fixed_order(self):
         with temporary_directory() as directory:
             store, owner, number = self.make(directory)

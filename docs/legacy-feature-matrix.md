@@ -162,6 +162,7 @@
 验收见 `backend/tests/test_browser_session.py` 和 `frontend/tests/bond-address-review.test.mjs`。
 
 OpenCorporates 登录及验证码接管已接入地址核验待办与 Officers 卡片。
+Officers 采集从档案详情优先取人工确认姓名，同级依次取个人完整姓名、持证人姓名、名与姓（含可选中间名）。进度表法人仅可补充检索，不能单独通过主体核验。来源冲突时暂停人员查询并提示复核，核对后可重新采集。回归入口为 backend/tests/test_address_evidence.py。
 权限、过期及隔离验收见 `backend/tests/test_verification_view.py`、
 `backend/tests/test_address_evidence.py` 和 `frontend/tests/bond-address-review.test.mjs`。
 
