@@ -756,6 +756,19 @@ class BrowserChallengeTest(TestCase):
         self.assertEqual(mismatch.status, "failed")
         self.assertIn("主体名不匹配", mismatch.reason)
 
+    def test_california_highway_requires_one_complete_place(self):
+        address = {"street": "123 HIGHWAY 987 STE 9 FL 2", "city": "SAMPLE CITY",
+                   "state": "CA", "zipcode": "90000"}
+        line = "123 CA-987, Sample City, CA 90000美國"
+        matches = browser_evidence.map_body_matches
+        self.assertTrue(matches("Map\n" + line, address))
+        self.assertTrue(matches(line, dict(address, street="123 HWY 987")))
+        for old, new in (("123", "9123"), ("987", "9871"), ("Sample", "Other"),
+                         ("CA 90000", "NV 90000"), ("90000", "900001"), (", Sample", "\nSample")):
+            self.assertFalse(matches(line.replace(old, new), address))
+        self.assertFalse(matches(line, dict(address, state="NV")))
+        self.assertFalse(matches(line, dict(address, street="123 US HIGHWAY 987")))
+
     def test_missing_street_view_coordinates_never_saves_map(self):
         address = {"value": "100 SAMPLE ST, SAMPLE CITY, CA 90000"}
         result = asyncio.run(browser_evidence.capture_street_view(DefaultMapPage(), address))

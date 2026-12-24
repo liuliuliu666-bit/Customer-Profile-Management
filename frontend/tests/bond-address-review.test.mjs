@@ -5,6 +5,10 @@ import { createBondApi, evidenceTime, evidenceDisplayStatus, menuFor, routeAfter
 
 const addressSource = readFileSync(new URL("../src/bond/AddressReview.vue", import.meta.url), "utf8");
 
+test("street view distinguishes unmatched places before missing street entry", () => {
+  assert.match(addressSource, /metadata\.place_matched === false[\s\S]*地图地点未匹配[\s\S]*v-else-if="[^"]*metadata\.street_entry === false/);
+});
+
 test("address review is in the shared menu for every signed-in role", () => {
   assert.ok(menuFor({ id: 1, username: "staff", role: "user" }).some(item => item.path === "/address-reviews"));
   assert.ok(menuFor({ id: 2, username: "admin", role: "admin" }).some(item => item.path === "/address-reviews"));

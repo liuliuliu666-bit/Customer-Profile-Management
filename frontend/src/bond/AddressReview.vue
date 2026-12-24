@@ -1252,7 +1252,9 @@ onBeforeUnmount(() => {
                       evidenceDisplayStatus(group.latest) === "needs_network" ? "服务器出口判定为 VPN" : "采集失败" }}
                     · {{ group.latest.manual ? "人工补图" : "站点采集" }}
                   </p>
-                  <p v-if="group.kind === 'street_view' && group.latest.metadata.street_entry === false"
+                  <p v-if="group.kind === 'street_view' && group.latest.metadata.place_matched === false"
+                    class="address-missing">地图地点未匹配，请打开原文核对门牌、街道和邮编。</p>
+                  <p v-else-if="group.kind === 'street_view' && group.latest.metadata.street_entry === false"
                     class="address-missing">未能打开街景入口，请重试街景或打开原文核对。</p>
                   <p v-else-if="group.latest.error" class="address-missing">{{ group.latest.error }}</p>
                   <p v-else-if="evidenceDisplayStatus(group.latest) === 'needs_review'" class="address-missing">

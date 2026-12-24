@@ -501,7 +501,25 @@ def _base_street_key(value):
         "", key).strip()
 
 
+def _california_highway_matches(body, address):
+    """地图将加州 HIGHWAY/HWY 写作 CA-编号时，仅接受同一行完整地点，避免跨候选拼接。"""
+    street = _base_street_key(address.get("street"))
+    route = re.fullmatch(r"(\d+) (?:highway|hwy) (\d+)", street)
+    city = _text_key(address.get("city"))
+    zipcode = _text_key(address.get("zipcode"))
+    if (not route or _text_key(address.get("state")) != "ca" or not city
+            or not re.fullmatch(r"\d{5}", zipcode)):
+        return False
+    number, highway = route.groups()
+    expected = f"{number} ca {highway} {city} ca {zipcode}"
+    # 地图可能在邮编后直接附加本地化国家名称。
+    return any(re.match(re.escape(expected) + r"(?![a-z0-9])", _text_key(line))
+               for line in (body or "").splitlines())
+
+
 def map_body_matches(body, address):
+    if _california_highway_matches(body, address):
+        return True
     body = _text_key(body)
     full = _text_key(address.get("value"))
     street = _base_street_key(address.get("street"))

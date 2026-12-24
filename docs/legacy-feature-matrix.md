@@ -155,3 +155,6 @@
 
 街景采集可使用独立浏览器上下文与认证隧道。其他核验站点沿用原出口。
 验收见 [地址核验](address-evidence.md#google-街景专用隧道) 和 `backend/tests/test_maps_tunnel.py`。
+
+街景核验支持加州州道编号别名。地点未匹配与地点已匹配但未找到街景入口分开提示。
+验收见 `backend/tests/test_browser_session.py` 和 `frontend/tests/bond-address-review.test.mjs`。
