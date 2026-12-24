@@ -395,11 +395,21 @@ async def _map_place(page, address):
     return coordinates, body
 
 
+# 地点页的全景参数可从 3a 变为 59a、293a 等值。入口等待与逐帧检查共用规则。
+# 非标准高度还须包含航向、倾角和全景数据，避免采用普通地图或倾斜的三维地图。
+_PANO_VIEW = r",(?:3a,\d+(?:\.\d+)?y(?:,|/|$)|\d+(?:\.\d+)?a,\d+(?:\.\d+)?y,-?\d+(?:\.\d+)?h,\d+(?:\.\d+)?t(?:,|/|$)[^?#]*!1e1!3m)"
+
+
+def _panorama_url(url):
+    """检查地图是否已进入街景，不能只依赖画布或街景入口按钮。"""
+    return bool(re.search(_PANO_VIEW, url or ""))
+
+
 async def _wait_panorama(page):
     """只有全景航向段就绪才允许截图，路线页和地图的图层按钮均不算进入。"""
     try:
-        await page.wait_for_function(r"""() => /,3a,\d+(?:\.\d+)?y(?:,|\/|$)/.test(location.href)""",
-                                     timeout=6500)
+        await page.wait_for_function(
+            f"() => new RegExp({json.dumps(_PANO_VIEW)}).test(location.href)", timeout=6500)
     except Exception:
         pass
     await _check_challenge(page)
@@ -500,11 +510,6 @@ def map_body_matches(body, address):
                 (street and street in body and zipcode and zipcode in body))
 
 
-def _panorama_url(url):
-    """平面地图同样有画布、缩放按钮和街景入口，仅接受已进入全景的航向 URL。"""
-    return bool(re.search(r",3a,\d+(?:\.\d+)?y(?:,|/|$)", url or ""))
-
-
 async def _street_canvas(page):
     """返回满足视口占比、控制标志的可见全景 canvas 边界。"""
     if not _panorama_url(page.url):
@@ -528,7 +533,7 @@ async def _street_canvas(page):
       const text = (document.body?.innerText || '') + ' ' +
         [...document.querySelectorAll('[aria-label],[title]')].map(e =>
           (e.getAttribute('aria-label') || '') + ' ' + (e.getAttribute('title') || '')).join(' ')
-      const controls = /(rotate|rotation|zoom|compass|street view|panorama|旋转|缩放|指南针|街景|回転|ズーム|ストリートビュー)/i.test(text)
+      const controls = /(rotate|rotation|zoom|compass|street view|panorama|旋转|旋轉|缩放|縮放|指南针|指南針|街景|回転|ズーム|ストリートビュー)/i.test(text)
       if (!controls) return null
       candidates[0].canvas.setAttribute('data-bond-panorama', '1')
       const rect = candidates[0].rect

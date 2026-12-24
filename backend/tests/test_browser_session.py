@@ -830,6 +830,24 @@ class BrowserChallengeTest(TestCase):
         self.assertIsNone(result.image)
         self.assertFalse(page.shot_urls)
 
+    def test_variable_altitude_panorama_after_place_navigation(self):
+        class PlacePanorama(PanoramaPage):
+            async def wait_for_timeout(self, timeout):
+                if timeout == 1200:
+                    self.url = ("https://www.google.com/maps/place/Test/@34.1,-118.2,"
+                                "293a,75y,341.46h,90t/data=!3m7!1e1!3m5!1stest")
+
+        page = PlacePanorama()
+        with patch.object(browser_evidence, "building_occupancy", return_value=.25):
+            result = asyncio.run(browser_evidence.capture_street_view(
+                page, {"value": "100 SAMPLE ST, SAMPLE CITY, CA 90000"}))
+        self.assertEqual(result.status, "succeeded", result.reason)
+        self.assertTrue(result.image)
+        self.assertIn("293a,", result.url)
+        self.assertTrue(browser_evidence._panorama_url(result.url.replace("293a,", "59a,")))
+        self.assertFalse(browser_evidence._panorama_url(result.url.split("/data=")[0]))
+        self.assertFalse(browser_evidence._panorama_url(result.url.replace("293a,", "17z,")))
+
     def test_flat_map_with_street_view_button_is_not_a_panorama(self):
         self.assertFalse(browser_evidence._panorama_url("https://www.google.com/maps/@34.1,-118.2,17z/data=!1e1!3m"))
         self.assertTrue(browser_evidence._panorama_url("https://www.google.com/maps/@34.1,-118.2,3a,75y,90h,80t"))
