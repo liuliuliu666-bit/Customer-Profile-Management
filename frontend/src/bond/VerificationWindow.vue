@@ -99,7 +99,7 @@ onBeforeUnmount(stop);
     title="OpenCorporates 人工验证" :close-on-click-modal="false" :close-on-press-escape="false"
     @close="emit('close')">
     <div class="oc-line"><strong>{{ caseNo }}</strong><span>服务器浏览器 · {{ host }}</span></div>
-    <p class="oc-help">如出现 Verify and continue，请在画面内点击。检查页未跳转时可点 here。验证后请等页面返回 OpenCorporates 再继续。窗口有效期 10 分钟。</p>
+    <p v-if="!failure" class="oc-help">如出现 Verify and continue，请在画面内点击。检查页未跳转时可点 here。验证后请等页面返回 OpenCorporates 再继续。窗口有效期 10 分钟。</p>
     <el-alert v-if="failure" type="warning" :closable="false" :title="failure" />
     <img v-else-if="frame" ref="screen" :src="frame" class="oc-screen" tabindex="0"
       alt="OpenCorporates 验证页面，点击画面后可键入" draggable="false"
@@ -107,7 +107,7 @@ onBeforeUnmount(stop);
     <p v-else role="status">正在连接服务器浏览器…</p>
     <template #footer>
       <div class="oc-line">
-        <span role="status">{{ receipt }}</span>
+        <span role="status">{{ failure ? "" : receipt }}</span>
         <div>
           <el-button @click="emit('close')">关闭窗口</el-button>
           <el-button type="primary" :loading="busy" :disabled="pending || !frame" @click="emit('resume')">已完成验证，继续此档</el-button>

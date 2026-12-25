@@ -492,6 +492,21 @@ class BrowserChallengeTest(TestCase):
         ):
             self.assertEqual(asyncio.run(challenge_state(page))[0], "needs_login")
 
+    def test_queue_full_cannot_verify_or_trigger_login(self):
+        page = FakePage("https://opencorporates.com/", "Checking your browser",
+                        "This website is under heavy load (queue full)")
+        page.is_closed = lambda: False
+        async def focus():
+            pass
+        page.bring_to_front = focus
+        with self.assertRaises(browser_evidence.SiteBusy):
+            asyncio.run(browser_evidence._check_challenge(page))
+        session = BrowserSession()
+        session.challenge_target = ("1:2", "opencorporates", page)
+        result = asyncio.run(session._verify_challenge("1:2"))
+        self.assertEqual(result["status"], "blocked")
+        self.assertIn("繁忙", result["reason"])
+
     def test_smarty_vpn_page_is_network_not_login(self):
         page = FakePage("https://www.smarty.com/products/single-address",
                         body="Your network looks like a VPN. Verify you are human")
@@ -842,6 +857,24 @@ class BrowserChallengeTest(TestCase):
         self.assertEqual(result.metadata["heading"], 198)
         self.assertEqual(result.metadata["selected_index"], 2)
         self.assertEqual(result.image, b"198")
+
+    def test_sweep_requires_house_number(self):
+        page = PanoramaPage()
+        page.url = "https://www.google.com/maps/@34.1001,-118.2,3a,75y,30h,90t/data=!1soutdoor!2e0"
+        async def snap(page, view, target, pitch):
+            return str(view.heading).encode(), view, page.url
+        for match in ("unknown", "match"):
+            async def review(images, *_):
+                return {i: dict(eligible=raw == b"90", number_check=match, score=92 if raw == b"90" else 10,
+                                reason="") for i, raw in enumerate(images)}
+            with patch.object(browser_evidence, "_target_shot", new=snap), \
+                    patch.object(browser_evidence, "_navigate_camera", return_value=None), \
+                    patch.object(browser_evidence.street_quality, "review", new=review):
+                result = asyncio.run(browser_evidence._facade_capture(
+                    page, {"value": "100 SAMPLE ST"}, "/maps/place/Test/data=!3d34.1!4d-118.2", {}, object(), {}))
+            self.assertEqual(result.metadata["heading"], 90)
+            self.assertEqual(result.status, "succeeded" if match == "match" else "needs_review")
+            self.assertEqual(len(result.street_images), 5 if match == "match" else 10)
 
     def test_officer_wrong_name_does_not_save_a_search_image(self):
         class WrongName(SearchPage):

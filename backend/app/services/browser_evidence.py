@@ -23,7 +23,7 @@ from backend.app.services import smarty, street_camera, street_quality
 from backend.app.services import subject_verification
 from backend.app.services.provider_guard import CircuitOpen, ThrottleCircuit
 from backend.app.services.browser_session import (
-    NeedsHuman, NeedsNetwork, challenge_state, human_pause, prepare_page, type_like_user,
+    NeedsHuman, NeedsNetwork, SiteBusy, challenge_state, human_pause, prepare_page, type_like_user,
 )
 
 SMARTY_URL = "https://www.smarty.com/products/single-address"
@@ -56,6 +56,8 @@ def _now():
 
 async def _check_challenge(page):
     state, reason = await challenge_state(page)
+    if state == "site_busy":
+        raise SiteBusy(reason)
     if state == "needs_login":
         raise NeedsHuman(reason)
 
@@ -770,19 +772,27 @@ async def _navigate_camera(page, url):
         return street_camera.camera(page.url)
 
 
+class UnusablePanorama(Exception):
+    """只携带可安全写入候选元数据的画面失败原因。"""
+
+
 async def _target_shot(page, view, target, pitch):
     await _navigate_camera(page, street_camera.url(view, target, pitch))
+    failure = "全景未加载"
     for delay in (1600, 2800, 3500):
         await page.wait_for_timeout(delay)
         await _check_challenge(page)
         actual = street_camera.camera(page.url)
         rect = await _street_canvas(page)
         if not rect or not street_camera.aligned(actual, view):
+            failure = "全景画布缺失" if not rect else "全景机位或方向不符"
             continue
         shot = await _panorama_screenshot(page, rect)
+        failure = "截图时方向变化或画面空白"
         if (street_camera.aligned(street_camera.camera(page.url), view)
                 and _image_mean(shot) > 18 and building_occupancy(shot) > 0):
             return shot, actual, page.url
+    raise UnusablePanorama(failure)
 
 
 async def _facade_capture(page, address, place_url, canvas, vision, metadata):
@@ -795,13 +805,16 @@ async def _facade_capture(page, address, place_url, canvas, vision, metadata):
                        page.url, address["value"], "无法确认目标建筑或室外机位，需人工复核")
     shots = []
     candidates = metadata["candidates"]
-    deadline = time.monotonic() + 100
+    deadline = time.monotonic() + 105
 
-    async def take(side):
+    async def take(side, turn=None):
         view = front
         pitch = 6
         label = "正面"
-        if side:
+        if turn is not None:
+            view = front._replace(heading=(front.heading + turn) % 360)
+            label = f"环拍 {turn:+}°"
+        elif side:
             point = street_camera.offset(front, target, side)
             nearby = await _navigate_camera(page, street_camera.url(point))
             view = street_camera.side_camera(front, target, side, nearby)
@@ -810,35 +823,54 @@ async def _facade_capture(page, address, place_url, canvas, vision, metadata):
                 view = front._replace(heading=(front.heading + side * 18) % 360)
                 label += "微调"
                 pitch = 12
-        result = await _target_shot(page, view, target, pitch)
+        try:
+            result = await _target_shot(page, view, target, pitch)
+        except UnusablePanorama as exc:
+            if side or turn is not None or time.monotonic() >= deadline:
+                raise
+            metadata.setdefault("camera_errors", []).append(str(exc))
+            result = await _target_shot(page, view, target, pitch)
         if not result:
+            metadata.setdefault("camera_errors", []).append("未取得全景")
             return
         raw, actual, url = result
         if raw in shots:
+            metadata.setdefault("camera_errors", []).append("重复画面")
             return
         shots.append(raw)
         candidates.append(dict(label=label, heading=actual.heading, pitch=pitch, pano=actual.pano,
                                camera=list(actual[:2]), distance=round(street_camera.metres(actual, target), 1),
                                url=url, eligible=False, reason="视觉复核不可用"))
 
-    for sides in ((0,), (-1, 1)):
+    # 落点在路面时沿街拍摄容易错过建筑。先看道路两边，再补齐八个方位。
+    rounds = ((0,), (-1, 1), (-90, 90), (-45, 45, 180), (-135, 135))
+    for index, sides in enumerate(rounds):
+        if index >= 2 and (not vision or any(c["eligible"] for c in candidates)
+                           or (shots and not any("score" in c for c in candidates))):
+            break
         start = len(shots)
         for side in sides:
             if time.monotonic() >= deadline:
                 break
             try:
-                await take(side)
+                if index < 2:
+                    await take(side)
+                else:
+                    await take(0, side)
             except (NeedsHuman, NeedsNetwork):
                 raise
             except Exception as exc:
-                metadata.setdefault("camera_errors", []).append(type(exc).__name__)
+                error = str(exc) if isinstance(exc, UnusablePanorama) else type(exc).__name__
+                metadata.setdefault("camera_errors", []).append(error)
         if len(shots) > start:
             reviews = await street_quality.review(shots[start:], vision, address.get("street") or address["value"])
             for i, review in reviews.items():
                 item = candidates[start+i]
                 if review:
                     item.update(review)
-                    if item["distance"] > 80 and item["number_check"] != "match":
+                    if index >= 2 and item["eligible"] and item.get("number_check") != "match":
+                        item.update(eligible=False, reason="环拍建筑未核实门牌，请核对楼栋")
+                    elif item["distance"] > 80 and item["eligible"] and item.get("number_check") != "match":
                         item.update(eligible=False, reason="远景未核实门牌")
         if candidates and candidates[0]["eligible"] and candidates[0]["score"] >= 85:
             break
@@ -1388,6 +1420,8 @@ async def capture_opencorporates_company(page, address, company_name=None):
     try:
         company_meta, company_shot = await _open_corporates_search(
             page, OC_COMPANY_URL + "?q=" + quote_plus(query), query)
+    except SiteBusy:
+        raise
     except (NeedsHuman, NeedsNetwork):
         _OC_GUARD.failure("challenge")
         raise
@@ -1453,6 +1487,8 @@ async def capture_opencorporates_officer(page, holder, company_meta=None):
     try:
         officer_meta, officer_shot = await _open_corporates_search(
             page, OC_OFFICER_URL + "?q=" + quote_plus(holder), holder)
+    except SiteBusy:
+        raise
     except (NeedsHuman, NeedsNetwork):
         _OC_GUARD.failure("challenge")
         raise
@@ -1476,6 +1512,8 @@ async def capture_opencorporates_officer(page, holder, company_meta=None):
         try:
             alternative, image = await _open_corporates_search(
                 page, OC_OFFICER_URL + "?q=" + quote_plus(query), query)
+        except SiteBusy:
+            raise
         except (NeedsHuman, NeedsNetwork):
             _OC_GUARD.failure("challenge")
             raise

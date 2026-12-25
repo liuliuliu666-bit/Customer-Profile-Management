@@ -84,5 +84,8 @@ def url(point, target=None, pitch=6):
     params = dict(api=1, hl="en", map_action="pano", viewpoint=f"{point[0]},{point[1]}")
     if target:
         fov = round(math.degrees(2*math.atan2(35, metres(point, target))))
+        # 标记贴近机位时通常落在路面，广角会让远处的立面过小。
+        if metres(point, target) < 10:
+            fov = 48
         params.update(pano=point.pano, heading=point.heading, pitch=pitch, fov=max(48, min(90, fov)))
     return "https://www.google.com/maps/@?" + urlencode(params)

@@ -239,8 +239,12 @@ def takeover_domain():
     return SESSION.last_domain if SESSION.takeover.is_set() else None
 
 
+class SiteOccupied(RuntimeError):
+    """同站点正在由另一任务接管，独立 Worker 应归还未开始的任务。"""
+
+
 @contextmanager
-def site_permit(store, kind):
+def site_permit(store, kind, *, defer_takeover=False):
     site = SITE_FOR_KIND.get(kind)
     if not site:
         yield
@@ -251,6 +255,8 @@ def site_permit(store, kind):
         item = {**_site_defaults(data, site), **state.get(site, {})}
         domain = takeover_domain()
         mapped_domain = "google_maps" if site == "maps" else site
+        if defer_takeover and domain == mapped_domain:
+            raise SiteOccupied
         with _CONDITION:
             now = time.time()
             cooldown = float(item.get("cooldown_until", 0))

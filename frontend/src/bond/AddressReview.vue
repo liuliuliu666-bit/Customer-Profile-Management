@@ -120,7 +120,7 @@ const workerMaintenance = computed(() => evidenceActivity.value?.worker.maintena
 const challengeWaits = computed(() => (evidenceActivity.value?.batches || []).flatMap(batch =>
   batch.status === "needs_login" ? batch.items.flatMap(item =>
     item.status === "queued" ? Object.values(item.stations).filter(station => station.status === "needs_login")
-      .map(station => ({ ...station, case_no: item.case_no, itemId: item.id, batchId: batch.id,
+      .map(station => ({ ...station, case_no: item.case_no, itemId: item.id, batchId: batch.id, ownerId: batch.owner_id,
         key: `${item.id}:${station.kind}:${station.challenge_id ?? ""}` })) : []) : []));
 type WaitingTask = (typeof challengeWaits.value)[number];
 const viewer = ref<{ task: WaitingTask; token: string } | null>(null);
@@ -288,6 +288,7 @@ async function loadEvidenceActivity() {
     const revision = autoRevision;
     evidenceActivity.value = await api.addressEvidenceActivity(
       AbortSignal.any([activityActive.signal, AbortSignal.timeout(10000)]));
+    openWaitingChallenge();
     if (caseNo && selected.value?.item.case_no === caseNo && previousTask && evidence.value) {
       const currentTask = taskFor(caseNo);
       if (previousTask.batch_status !== currentTask?.batch_status ||
@@ -499,6 +500,7 @@ async function retryEvidence(kind: AddressEvidenceKind) {
   if (!selected.value) return;
   try {
     evidenceBatch.value = await api.retryAddressEvidence(selected.value.item.case_no, kind);
+    void loadEvidenceActivity();
     evidenceBatchOpen.value = true;
     pollEvidenceBatch(evidenceBatch.value.id);
   } catch (failure) {
@@ -572,6 +574,7 @@ async function createEvidenceBatch() {
   evidenceBatchBusy.value = true;
   try {
     const receipt = await api.confirmAddressControl(evidencePreview.value.token);
+    for (const id of receipt.batch_ids) launchedBatches.add(id);
     controlReceipt.value = receipt;
     for (const result of receipt.results) {
       const previous = rowPreflight[result.case_no];
@@ -696,8 +699,21 @@ async function evidenceBatchCommand(action: "pause" | "resume" | "cancel") {
   }
 }
 
+// Worker 只有一个接管窗口。只弹本人当前任务一次，关闭后保留手动入口。
+const promptedChallenges = new Set<string>();
+const launchedBatches = new Set<number>();
+function openWaitingChallenge() {
+  if (!canTakeover.value || workerMaintenance.value || viewer.value || challengeBusy.size || document.hidden) return;
+  const task = challengeWaits.value.find(item => item.challenge_id && item.kind.startsWith("opencorporates_")
+    && item.ownerId === session.state.user?.id && !promptedChallenges.has(item.key)
+    && (item.case_no === selected.value?.item.case_no || item.batchId === evidenceBatch.value?.id
+      || launchedBatches.has(item.batchId)));
+  if (task) void runChallenge(task, "open");
+}
+
 async function runChallenge(task: (typeof challengeWaits.value)[number], action: "open" | "resume") {
   if (!task.challenge_id || workerMaintenance.value || challengeBusy.has(task.key)) return;
+  promptedChallenges.add(task.key);
   const challenge = task.challenge_id;
   challengeBusy.add(task.key);
   challengeReceipts[task.key] = "等待 Worker 执行验证命令";
@@ -707,10 +723,12 @@ async function runChallenge(task: (typeof challengeWaits.value)[number], action:
       const { result } = await api.addressChallengeStatus(task.itemId, challenge, command.id);
       if (result) {
         challengeReceipts[task.key] = result.reason;
+        if (action === "open") challengeOpened.clear();
         if (result.status === "opened") {
-          challengeOpened.clear();
           challengeOpened.add(task.key);
           viewer.value = command.viewer ? { task, token: command.viewer } : null;
+        } else if (action === "open") {
+          ElMessage.warning(result.reason);
         } else if (result.status === "resumed") {
           viewer.value = null;
           challengeOpened.delete(task.key);
@@ -1096,7 +1114,8 @@ onBeforeUnmount(() => {
           <div v-if="batch.items[0]" class="station-row">
             <span v-for="station in Object.values(batch.items[0].stations || {})" :key="station.kind"
               :class="['station-chip', 'is-' + station.status]">
-              {{ station.label }} · {{ station.status === "needs_review" ? "证据需要人工复核" : batchStatusLabel(station.status) }}
+              {{ station.label }} · {{ station.status === "queued" && station.reason ? station.reason :
+                station.status === "needs_review" ? "证据需要人工复核" : batchStatusLabel(station.status) }}
             </span>
           </div>
         </article>
@@ -1327,7 +1346,7 @@ onBeforeUnmount(() => {
                     :disabled="workerMaintenance" :loading="challengeBusy.has(officerWait.key)"
                     @click="runChallenge(officerWait, 'open')">打开验证窗口</el-button>
                   <p v-if="officerWait && challengeReceipts[officerWait.key]" role="status">{{ challengeReceipts[officerWait.key] }}</p>
-                  <p v-if="group.latest?.query">查询姓名 · {{ group.latest.query }}</p>
+                  <p v-if="group.latest?.query && !/^\s*\d/.test(group.latest.query)">查询姓名 · {{ group.latest.query }}</p>
                   <p v-if="group.latest?.metadata.query_fallback">补查姓名 · {{ group.latest.metadata.query_fallback }}</p>
                   <small>同名任职记录仅供核对，不代表持股或已确认归属。</small>
                   <p v-if="group.latest?.document_id && !showEvidenceImage(group.latest)" class="address-missing">
@@ -1339,7 +1358,8 @@ onBeforeUnmount(() => {
                   <details v-if="streetCandidates(group.latest).length" :open="group.latest.status !== 'succeeded'">
                     <summary>查看候选图片（{{ streetCandidates(group.latest).length }}）</summary>
                     <div class="street-options">
-                      <div v-for="(shot, index) in streetCandidates(group.latest)" :key="shot.document_id">
+                      <div v-for="(shot, index) in streetCandidates(group.latest)" :key="shot.document_id"
+                        :style="{ order: shot.number_check === 'conflict' ? 1 : -(shot.score ?? 0) }">
                         <button type="button" @click="zoomEvidence(shot.document_id)">
                           <img :src="documentFilePath(shot.document_id)" :alt="shot.label + '街景'" loading="lazy" />
                         </button>

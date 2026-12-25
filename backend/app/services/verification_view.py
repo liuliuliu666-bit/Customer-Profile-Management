@@ -68,8 +68,13 @@ async def interact(session, command, target, event):
         if kind != "frame":
             return {"ok": True}
         frame = await page.screenshot(type="jpeg", quality=78, timeout=4000)
+        # 验证点击后同一页面也可能直接切到排队错误页。
+        from .browser_session import challenge_state
+        state, reason = await challenge_state(page)
         if not _allowed(session, command, target, page):
             return {"error": CLOSED}
+        if state == "site_busy":
+            return {"error": reason + "。关闭窗口后可重新打开。"}
         return {"image": base64.b64encode(frame).decode("ascii"), "host": urlsplit(page.url).hostname}
 
 

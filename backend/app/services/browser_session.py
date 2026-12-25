@@ -40,6 +40,10 @@ class NeedsHuman(RuntimeError):
     features = None
 
 
+class SiteBusy(NeedsHuman):
+    """穿过采集器的通用异常处理，由任务层限次退避，无需人工接管。"""
+
+
 class NeedsNetwork(RuntimeError):
     """Smarty 将服务器出口判定为高风险网络。"""
     url = None
@@ -105,6 +109,10 @@ async def challenge_state(page):
             "vpn", "virtual private network", "high-risk", "high risk",
             "blocked network", "proxy detected", "代理", "高风险")):
         return "needs_network", "服务器出口被判定为 VPN"
+    if urlsplit(url).hostname in ("opencorporates.com", "www.opencorporates.com") and any(
+            token in title + body for token in ("queue full", "website is under heavy load",
+                                                "too many people are accessing this website")):
+        return "site_busy", "OpenCorporates 站点繁忙，队列已满，请稍后重试"
     if urlsplit(url).hostname == "opencorporates.com" and "checking your browser" in title + body:
         return "needs_login", "站点正在检查浏览器，等待跳转后按页面提示验证"
     if any(token in url + title + body for token in (
@@ -352,6 +360,8 @@ class BrowserSession:
                     self.require_human(reason, page.url)
                 elif state == "needs_network":
                     self.require_network(reason, page.url)
+                elif state == "site_busy":
+                    self._set("failed", reason)
                 elif not self.takeover.is_set():
                     self._set("succeeded")
 
@@ -361,7 +371,9 @@ class BrowserSession:
             await page.goto(DOMAINS[domain], wait_until="domcontentloaded", timeout=45000)
             await prepare_page(page)
             state, reason = await challenge_state(page)
-            if state == "needs_login":
+            if state == "site_busy":
+                self._set("failed", reason)
+            elif state == "needs_login":
                 self.require_human(reason)
             elif state == "needs_network":
                 self.require_network(reason)
@@ -384,7 +396,8 @@ class BrowserSession:
             self.view_command = None
             self.challenge_target = None
             if page.url != url or (domain == "opencorporates" and
-                                   "checking your browser" in (await page.title()).casefold()):
+                                   ("checking your browser" in (await page.title()).casefold()
+                                    or (await challenge_state(page))[0] == "site_busy")):
                 try:
                     await page.goto(url, wait_until="domcontentloaded", timeout=45000)
                 except Exception as error:
@@ -395,6 +408,8 @@ class BrowserSession:
             await page.bring_to_front()
             self.challenge_target = (target, domain, page)
             state, reason = await challenge_state(page)
+            if state == "site_busy":
+                return {"status": "blocked", "reason": reason}
             self.require_human(reason or "验证窗口已打开，请检查站点后继续")
             message = "验证窗口已打开，请在采集电脑的 Chrome 检查站点。"
             return {"status": "opened", "reason": message + (reason or ""), "challenge_state": state}
@@ -416,7 +431,7 @@ class BrowserSession:
                 urlsplit(page.url).netloc.lower() != urlsplit(DOMAINS[domain]).netloc.lower()):
             return {"status": "blocked", "reason": "请在验证窗口完成登录并返回原站点"}
         state, reason = await challenge_state(page)
-        if state in ("needs_login", "needs_network"):
+        if state != "running":
             await page.bring_to_front()
             return {"status": "blocked", "reason": reason or "站点仍在等待人工验证"}
         return {"status": "verified"}

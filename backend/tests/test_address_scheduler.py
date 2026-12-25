@@ -26,6 +26,16 @@ class AddressSchedulerTest(TestCase):
                           VALUES (?,?,?,?)""",
                        (number, owner["id"], "2026-12-02T00:00:00+00:00", json.dumps(result)))
 
+    def test_defer_same_site_during_takeover(self):
+        with temporary_directory() as directory, patch.object(
+                address_scheduler, "takeover_domain", return_value="opencorporates"):
+            store = Store(Path(directory))
+            with self.assertRaises(address_scheduler.SiteOccupied):
+                with address_scheduler.site_permit(store, "opencorporates_officer", defer_takeover=True):
+                    self.fail("不能占用人工验证中的站点")
+            with address_scheduler.site_permit(store, "street_view", defer_takeover=True):
+                self.assertEqual(address_scheduler.settings(store)["sites"]["maps"]["active"], 1)
+
     def test_defaults_ranges_failure_cooldown_and_success_recovery(self):
         with temporary_directory() as directory:
             store = Store(Path(directory))

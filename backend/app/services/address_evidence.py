@@ -27,7 +27,7 @@ from backend.app.services import (
     sorting_attachments, sorting_subject, subject_verification, verification_view,
 )
 from backend.app.services.browser_session import (
-    NeedsHuman, NeedsNetwork, SESSION, BrowserUnavailable, browser_temp_path, profile_path,
+    NeedsHuman, NeedsNetwork, SiteBusy, SESSION, BrowserUnavailable, browser_temp_path, profile_path,
 )
 from backend.app.permissions import batch_scope
 from backend.app.storage.local_case_store import ApiError
@@ -370,6 +370,7 @@ def activity(store, user):
     """Return active batches through the same ownership scope as batch detail."""
     scope, params = batch_scope(user, "owner_id", "owner")
     active_states = ("queued", "running", "paused", "needs_login", "needs_network")
+    sites = address_scheduler.settings(store)["sites"]
     marks = ",".join("?" for _ in active_states)
     with store.db() as db:
         rows = [dict(row) for row in db.execute(
@@ -411,6 +412,14 @@ def activity(store, user):
                     elif kind in item["completed_kinds"]:
                         station = "succeeded"
                     challenge = None
+                    # 恢复任务后旧挑战仍保留在历史里，不能再标成待接管。
+                    if station == "needs_login" and row["status"] in ("running", "queued"):
+                        station = "queued"
+                        site = sites.get(address_scheduler.SITE_FOR_KIND.get(kind), {})
+                        delay = site.get("cooldown_remaining", 0)
+                        detail = f"站点冷却中，约 {int(delay)+1} 秒后重试" if delay else "等待重新采集"
+                    if station == "queued" and item["status"] == "queued" and item["reason"] == "等待其他档案释放验证窗口":
+                        detail = item["reason"]
                     if station == "needs_login" and row["status"] == "needs_login" and item["status"] == "queued":
                         challenge = db.execute("""SELECT id,reason FROM address_evidence_challenges
                             WHERE case_no=? AND kind=? AND status='needs_login' AND captured_at>=?
@@ -859,6 +868,8 @@ async def _browser_capture(kind, context):
                     page, context["address_components"], context.get("company"))
             return await browser_evidence.capture_opencorporates_officer(
                 page, context["holder"], context.get("company_metadata"))
+        except SiteBusy:
+            raise
         except (NeedsHuman, NeedsNetwork) as error:
             error.url = getattr(page, "url", None)
             try:
@@ -944,6 +955,7 @@ def _capture_one(store, number, kind, context):
             if latest and latest["manual"] and not latest["invalid"]:
                 return "succeeded", latest["id"]
     network_retried = False
+    query = context.get("holder", "") if kind == "opencorporates_officer" else context["address_value"]
     for attempt in range(1, MAX_ATTEMPTS + 1):
         if _capture_stopped(store, context):
             return "cancelled", None
@@ -951,6 +963,19 @@ def _capture_one(store, number, kind, context):
         try:
             result = _subject_capture(store, number, context) if kind == "subject_verification" \
                 else SESSION.run(_browser_capture(kind, context))
+        except SiteBusy as error:
+            # 繁忙页没有可供接管的操作。保留当前站点配额，退避期间允许停止。
+            if _capture_stopped(store, context):
+                return "cancelled", None
+            if attempt < MAX_ATTEMPTS:
+                for _ in range(15 * attempt):
+                    time.sleep(1)
+                    if _capture_stopped(store, context):
+                        return "cancelled", None
+                continue
+            version = _version(store, number, kind, "needs_review", query, error=str(error),
+                               metadata={"site_busy": True}, started=started, attempts=attempt)
+            return "needs_review", version
         except NeedsHuman as error:
             if _capture_stopped(store, context):
                 return "cancelled", None
@@ -958,7 +983,7 @@ def _capture_one(store, number, kind, context):
             SESSION.last_domain = {"smarty_evidence": "smarty", "street_view": "google_maps"}.get(
                 kind, "opencorporates")
             SESSION.require_human("登录或验证码需要人工接管")
-            version = _version(store, number, kind, "needs_login", context["address_value"],
+            version = _version(store, number, kind, "needs_login", query,
                                error="登录或验证码需要人工接管", started=started, attempts=attempt - 1)
             raise NeedsHuman(version)
         except NeedsNetwork as error:
@@ -972,14 +997,14 @@ def _capture_one(store, number, kind, context):
                 continue
             SESSION.last_domain = "smarty"
             SESSION.require_network("服务器出口被判定为 VPN")
-            version = _version(store, number, kind, "needs_network", context["address_value"],
+            version = _version(store, number, kind, "needs_network", query,
                                error="服务器出口被判定为 VPN", started=started, attempts=attempt)
             raise NeedsNetwork(version)
         except Exception as error:
             if _capture_stopped(store, context):
                 return "cancelled", None
             version = _version(
-                store, number, kind, "failed", context["address_value"],
+                store, number, kind, "failed", query,
                 metadata={"error_type": type(error).__name__}, error=str(error)[:1000],
                 started=started, attempts=attempt)
             if kind == "subject_verification":
@@ -1100,7 +1125,7 @@ def _run_item(store, user, item_id):
                     store, item["case_no"], "opencorporates_company")
                 current_context = {**context, "company_metadata": company_meta}
             try:
-                with address_scheduler.site_permit(store, kind):
+                with address_scheduler.site_permit(store, kind, defer_takeover=external_worker_mode() and not waiting):
                     with store.db(write=True) as db:
                         started_kind = db.execute("""UPDATE address_evidence_items SET running_kind=?
                             WHERE id=? AND status='running' AND lease_owner IS ?""",
@@ -1115,6 +1140,14 @@ def _run_item(store, user, item_id):
                         with store.db(write=True) as db:
                             db.execute("""UPDATE address_evidence_items SET running_kind=NULL
                                 WHERE id=? AND lease_owner IS ?""", (item_id, item["lease_owner"]))
+            except address_scheduler.SiteOccupied:
+                # 独立 Worker 在接管期间暂停认领。归还租约，避免一直续租空闲任务。
+                with store.db(write=True) as db:
+                    db.execute("""UPDATE address_evidence_items SET status='queued',lease_owner=NULL,
+                                  lease_until=NULL,reason='等待其他档案释放验证窗口'
+                                  WHERE id=? AND status='running' AND lease_owner IS ?""",
+                               (item_id, item["lease_owner"]))
+                return
             except NeedsHuman:
                 address_scheduler.failure(store, kind, "登录或验证码需要人工接管")
                 waiting[domain] = "needs_login"

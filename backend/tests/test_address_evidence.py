@@ -533,6 +533,21 @@ class EvidenceStoreTest(TestCase):
                              tuple(kind for kind in address_evidence.KINDS
                                    if kind != "subject_verification"))
 
+    def test_busy_officer_retries_without_takeover_and_keeps_name(self):
+        with temporary_directory() as directory:
+            store, _, number = self.make(directory)
+            context = dict(holder="SAMPLE PERSON", address_value="100 SAMPLE STREET")
+            with patch.object(address_evidence, "_browser_capture", side_effect=browser_evidence.SiteBusy("繁忙")), \
+                    patch.object(SESSION, "run", asyncio.run), patch.object(SESSION, "require_human") as human, \
+                    patch.object(address_evidence.time, "sleep") as delay:
+                status, version = address_evidence._capture_one(store, number, "opencorporates_officer", context)
+            self.assertEqual(status, "needs_review")
+            human.assert_not_called()
+            self.assertEqual(delay.call_count, 45)
+            with store.db() as db:
+                row = db.execute("SELECT query,attempts FROM address_evidence_versions WHERE id=?", (version,)).fetchone()
+            self.assertEqual(tuple(row), ("SAMPLE PERSON", 3))
+
     def test_needs_login_preserves_queued_source(self):
         with temporary_directory() as directory:
             store, owner, number = self.make(directory)

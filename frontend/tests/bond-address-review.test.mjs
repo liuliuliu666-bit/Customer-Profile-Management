@@ -62,6 +62,15 @@ test("address auto collection has one prominent page-level start and stop contro
   assert.doesNotMatch(addressSource, /class="evidence-auto-toggle"/);
 });
 
+test("only a matching operator task prompts once and preserves candidate indexes", () => {
+  assert.match(addressSource, /openWaitingChallenge\(\);/);
+  assert.match(addressSource, /item.ownerId === session.state.user\?\.id/);
+  assert.match(addressSource, /!promptedChallenges.has\(item.key\)/);
+  assert.match(addressSource, /promptedChallenges.add\(task.key\)/);
+  assert.match(addressSource, /launchedBatches.has\(item.batchId\)/);
+  assert.match(addressSource, /chooseStreet\(group.latest, index\)/);
+});
+
 test("address review exposes live worker, active batch, row preflight and scoped controls", () => {
   assert.match(addressSource, /class="address-live-status"/);
   assert.match(addressSource, /当前批次/);

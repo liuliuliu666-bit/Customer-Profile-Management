@@ -10,7 +10,7 @@ from PIL import Image
 
 from backend.app.agents import qwen_sorting
 
-RULE = "facade-v1"
+RULE = "facade-v2"
 WEIGHTS = {"facade": 30, "center": 20, "size": 20, "alignment": 15, "visibility": 10, "clarity": 5}
 
 

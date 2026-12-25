@@ -179,3 +179,10 @@ Smarty 增加按历史回执生成和下载的投递简图，完整核验图保�
 `local_recognition` 在识别时检查档案内冲突，`local_case_store` 在读取时复核同名公司，
 `subject_verification` 沿用独立的公司编号、任职与重名审核。SSN 和证件配对规则保持原样。
 验收见 `test_local_recognition.py` 与 `test_subject_verification.py`。
+
+### 地址核验接管与街景补拍
+
+新版区分 OpenCorporates 队列满载、人工验证和恢复后冷却。有接管权限的用户可在当前任务
+自动打开一次验证窗口。Officers 错误回执保留姓名。街景支持近距离变焦和多方向补拍，
+环拍无法核实门牌时仅供人工选图。验收见 `test_browser_session.py`、`test_address_scheduler.py`、
+`test_address_evidence.py`、`test_street_camera.py` 和 `bond-address-review.test.mjs`。

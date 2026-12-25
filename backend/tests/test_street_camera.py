@@ -39,6 +39,7 @@ class StreetTests(TestCase):
         self.assertIsNone(camera.aim(actual, actual[:2]))
         self.assertIsNone(camera.aim(actual, (35, -118.2)))
         self.assertIn("pitch=6", camera.url(front, target))
+        self.assertIn("fov=48", camera.url(front, (34.09985, -118.2)))
         point = camera.offset(front, target, -1)
         self.assertTrue(camera.side_camera(front, target, -1, camera.Camera(*point, 0, "new")))
         self.assertIsNone(camera.side_camera(front, target, -1, front))
