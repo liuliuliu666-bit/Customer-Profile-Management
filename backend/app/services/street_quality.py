@@ -61,6 +61,9 @@ async def review(images, config, street):
                 "url": "data:image/jpeg;base64," + b64encode(out.getvalue()).decode()}})
         payload = dict(model=config.model, temperature=0, max_tokens=900,
                        messages=[dict(role="user", content=content)])
+        # GLM 的推理会占用返回长度，可能在生成候选评分前即截断。
+        if config.model.lower().startswith("glm-"):
+            payload.update(thinking={"type": "disabled"}, max_tokens=min(config.max_tokens, 2500))
         response = await asyncio.to_thread(qwen_sorting.request_vendor, config, payload)
         text = response["choices"][0]["message"]["content"].strip()
         items = json.loads(re.sub(r"^```(?:json)?\s*|\s*```$", "", text, flags=re.I))

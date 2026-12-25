@@ -51,7 +51,10 @@ class StreetTests(TestCase):
         def run(item):
             response = {"choices": [{"message": {"content": json.dumps([item])}}]}
             with patch.object(quality.qwen_sorting, "request_vendor", return_value=response) as call:
-                results = asyncio.run(quality.review([raw.getvalue()], SimpleNamespace(model="test"), "100 ST"))
+                config = SimpleNamespace(model="glm-5.3-flash", max_tokens=3000)
+                results = asyncio.run(quality.review([raw.getvalue()], config, "100 ST"))
+                self.assertEqual(call.call_args.args[1]["thinking"], {"type": "disabled"})
+                self.assertEqual(call.call_args.args[1]["max_tokens"], 2500)
                 image = call.call_args.args[1]["messages"][0]["content"][1]["image_url"]["url"]
                 self.assertEqual(Image.open(BytesIO(b64decode(image.split(",")[1]))).format, "JPEG")
                 return results
