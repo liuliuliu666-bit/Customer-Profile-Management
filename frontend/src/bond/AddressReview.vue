@@ -1368,6 +1368,10 @@ onBeforeUnmount(() => {
                   </p>
                 </template>
                 <template v-if="group.kind === 'street_view' && group.latest">
+                  <p v-if="group.latest.document_id && !group.latest.invalid && group.latest.metadata.street_rule">
+                    {{ group.latest.manual ? "人工主图" : "默认主图 · 最高分" }} · 导出使用此图
+                    <span v-if="group.latest.status === 'needs_review'">，楼栋仍需核对</span>
+                  </p>
                   <small v-if="!group.latest.manual && !group.latest.metadata.street_rule">旧版街景未经建筑复核，重采通过后可导出。</small>
                   <details v-if="streetCandidates(group.latest).length" :open="group.latest.status !== 'succeeded'">
                     <summary>已拍到 {{ streetCandidates(group.latest).length }} 张街景，点击图片可放大</summary>
@@ -1378,6 +1382,9 @@ onBeforeUnmount(() => {
                           <img :src="documentFilePath(shot.document_id)" :alt="shot.label + '街景'" loading="lazy" />
                         </button>
                         <strong>{{ shot.label }} · {{ shot.distance }} 米 · {{ shot.score == null ? "未评分" : shot.score + " 分" }}</strong>
+                        <el-tag v-if="shot.document_id === group.latest.document_id && !group.latest.invalid" size="small">
+                          {{ group.latest.manual ? "人工主图" : "默认主图" }}
+                        </el-tag>
                         <small>{{ shot.number_check === "match" ? "门牌一致" : shot.number_check === "conflict" ? "门牌冲突" : "门牌未确认" }}
                           · {{ shot.heading }}°</small>
                         <small v-if="shot.reason">{{ shot.reason }}</small>

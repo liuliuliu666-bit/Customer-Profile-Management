@@ -74,4 +74,10 @@ class StreetTests(TestCase):
         for change in (dict(size=19), dict(blocked=True), dict(indoor=True), dict(blurred=True),
                        dict(ambiguous=True), dict(number="101")):
             self.assertFalse(quality.evaluate({**row, **change}, "100")["eligible"])
-        self.assertGreater(quality.preference(dict(result, road=False)), quality.preference(result))
+        self.assertEqual(quality.default_index([result, dict(result, road=False)]), 1)
+
+    def test_default_uses_score_before_review_status(self):
+        shots = [dict(score=66, eligible=True), dict(score=75, eligible=False, road=True),
+                 dict(score=99, number_check="conflict"), {}, dict(score=True)]
+        self.assertEqual(quality.default_index(shots), 1)
+        self.assertIsNone(quality.default_index(shots[2:]))

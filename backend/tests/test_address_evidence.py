@@ -88,6 +88,37 @@ class EvidenceStoreTest(TestCase):
             address_evidence._version(store, number, "street_view", "failed", "")
             self.assertEqual(exported(), {items[0]["document_id"]})
 
+    def test_default_street_preview_and_package_follow_score_until_manual_selection(self):
+        with temporary_directory() as directory:
+            store, owner, number = self.make(directory)
+            shots = [dict(heading=i, url=str(i), score=score, eligible=i == 0,
+                          number_check="conflict" if i == 2 else "unknown")
+                     for i, score in enumerate((65, 75, 99))]
+            result = browser_evidence.Capture("needs_review", None, {
+                "street_rule": "facade-v3", "panorama": True, "candidates": shots,
+            }, "", "sample", "请确认楼栋", [png("blue"), png("red"), png("green")])
+            with patch.object(address_evidence, "_browser_capture", return_value=result), \
+                    patch.object(SESSION, "run", side_effect=asyncio.run):
+                _, version = address_evidence._capture_one(store, number, "street_view",
+                                                            address_evidence._context(store, owner, number))
+            ids = [shot["document_id"] for shot in shots]
+            def check(index, manual):
+                groups = address_evidence.detail(store, owner, number)["groups"]
+                row = next(g["latest"] for g in groups if g["kind"] == "street_view")
+                self.assertEqual(row["document_id"], ids[index])
+                self.assertEqual(row["metadata"]["selected_index"], index)
+                self.assertEqual(row["manual"], manual)
+                self.assertEqual(row["status"], "succeeded" if manual else "needs_review")
+                plan, _ = case_packages.preview(store, number, owner)
+                self.assertEqual(set(ids).intersection(x["document_id"] for x in plan["items"]), {ids[index]})
+            check(1, False)
+            # 旧版待复核记录只有候选附件，没有主图。
+            with store.db(write=True) as db:
+                db.execute("UPDATE address_evidence_versions SET document_id=NULL WHERE id=?", (version,))
+            check(1, False)
+            address_evidence.select_street(store, owner, number, version, 0)
+            check(0, True)
+
     def test_street_refresh_only_enqueues_old_street(self):
         with temporary_directory() as directory:
             store, owner, number = self.make(directory)

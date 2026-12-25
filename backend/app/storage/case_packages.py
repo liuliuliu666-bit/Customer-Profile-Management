@@ -16,7 +16,7 @@ from pathlib import PurePosixPath
 from tempfile import TemporaryFile
 from zipfile import ZipFile
 
-from backend.app.services import demo, local_recognition
+from backend.app.services import demo, local_recognition, street_quality
 from backend.app.storage.local_case_store import ApiError
 
 UNKNOWN = {"other", "identity_uncertain", "image_unclassified"}
@@ -175,18 +175,25 @@ def preview(store, number, user):
     # 「法人公司查重」列已按业务要求停用：新档案不再入档，历史档案导出时跳过。
     sheet_images = [item for item in sheet_images if item["kind"] != "person_check"]
     current_evidence = {}
+    street_docs = {key for key, doc in docs.items() if doc["role"] == "evidence:street_view"}
     for item in reversed(evidence):
         if item["kind"] == "street_view" and not item["invalid"]:
-            # 未审核的旧版街景与候选图不随包导出，保留手工主图及历史文件。
-            if item["status"] != "succeeded" or not (item["manual"] or
-                    json.loads(item["metadata_json"]).get("street_rule")):
-                current_evidence.setdefault("street_view", None)
+            if "street_view" in current_evidence:
                 continue
+            meta = json.loads(item["metadata_json"] or "{}")
+            index = street_quality.stored_default(item, meta, street_docs)
+            if index is not None:
+                current_evidence["street_view"] = meta["candidates"][index]["document_id"]
+            elif item["status"] == "succeeded" and (item["manual"] or meta.get("street_rule")):
+                current_evidence["street_view"] = item["document_id"]
+            else:
+                current_evidence["street_view"] = None
+            continue
         if item["document_id"] and not item["invalid"] and item["kind"] not in current_evidence:
             current_evidence[item["kind"]] = item["document_id"]
     current_evidence_ids = set(current_evidence.values())
     evidence_document_ids = {item["document_id"] for item in evidence}
-    evidence_document_ids.update(key for key, doc in docs.items() if doc["role"] == "evidence:street_view")
+    evidence_document_ids.update(street_docs)
     typed = {doc["id"]: doc for doc in detail["documents"]}
     fields = {field["key"]: field for field in detail["fields"]}
     company = fields.get("company.name", {})

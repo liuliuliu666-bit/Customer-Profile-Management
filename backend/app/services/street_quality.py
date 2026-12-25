@@ -38,11 +38,31 @@ def evaluate(item, number):
                 building=item["building"], blocked=item["blocked"], road=item["road"])
 
 
-def preference(item):
-    """可导出的图优先，其次为可辨建筑。门牌冲突图始终排在末尾。"""
-    return (item.get("number_check") != "conflict", bool(item.get("eligible")),
-            bool(item.get("building")) and not item.get("blocked"),
-            item.get("number_check") == "match", not item.get("road"), item.get("score", 0))
+def default_index(candidates, documents=None):
+    """返回最高分原始下标，同分优先已核实、非道路主体。无有效评分或门牌冲突不自动选。
+
+    读取旧版本时 documents 仅含本档街景附件，避免引用丢失或跨档的文件。
+    主图用于展示和导出，不能替代楼栋核验。
+    """
+    def rank(i):
+        item = candidates[i]
+        return (item["score"], bool(item.get("eligible")), item.get("number_check") == "match",
+                not item.get("road"))
+
+    valid = (i for i, item in enumerate(candidates) if isinstance(item, dict)
+             and type(item.get("score")) is int and 0 <= item["score"] <= 100
+             and item.get("number_check") != "conflict"
+             and (documents is None or (type(item.get("document_id")) is int
+                                        and item["document_id"] in documents)))
+    return max(valid, key=rank, default=None)
+
+
+def stored_default(row, metadata, documents):
+    """仅为有效自动街景计算默认主图，供详情与材料包共同使用，不改写历史回执。"""
+    if (row["manual"] or row["invalid"] or row["status"] not in ("succeeded", "needs_review")
+            or not metadata.get("street_rule") or not isinstance(metadata.get("candidates"), list)):
+        return None
+    return default_index(metadata["candidates"], documents)
 
 
 async def review(images, config, street):

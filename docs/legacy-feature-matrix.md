@@ -185,5 +185,6 @@ Smarty 增加按历史回执生成和下载的投递简图，完整核验图保�
 新版区分 OpenCorporates 队列满载、人工验证和恢复后冷却。有接管权限的用户可在当前任务
 自动打开一次验证窗口。Officers 错误回执保留姓名。街景支持近距离变焦和多方向补拍，
 能够辨认楼栋且达到 50 分的照片可参选。偏离至少 90° 的环拍和远景未核实门牌时仅供人工选图。
+未人工指定时，最高分有效候选作为默认主图展示和导出，待复核状态独立保留。人工指定优先。
 默认预览三张，可展开全部。验收见 `test_browser_session.py`、`test_address_scheduler.py`、
 `test_address_evidence.py`、`test_street_camera.py` 和 `bond-address-review.test.mjs`。

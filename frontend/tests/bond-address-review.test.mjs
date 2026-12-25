@@ -69,6 +69,8 @@ test("only a matching operator task prompts once and preserves candidate indexes
   assert.match(addressSource, /promptedChallenges.add\(task.key\)/);
   assert.match(addressSource, /launchedBatches.has\(item.batchId\)/);
   assert.match(addressSource, /chooseStreet\(group.latest, index\)/);
+  assert.match(addressSource, /默认主图 · 最高分/);
+  assert.match(addressSource, /导出使用此图/);
   assert.match(addressSource, /\{ shot, index \} in streetCandidates/);
   assert.match(addressSource, /expandedStreets.has\(group.latest.id\) \? undefined : 3/);
   assert.match(addressSource, /values.filter\(value => typeof value === "string"\)/);

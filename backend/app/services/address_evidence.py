@@ -24,7 +24,7 @@ import re
 from backend.app import audit, storage_guard
 from backend.app.services import (
     address_scheduler, browser_evidence, case_core_fields, demo, field_confidence, intake_rules, role_policy, smarty,
-    sorting_attachments, sorting_subject, subject_verification, verification_view,
+    sorting_attachments, sorting_subject, street_quality, subject_verification, verification_view,
 )
 from backend.app.services.browser_session import (
     NeedsHuman, NeedsNetwork, SiteBusy, SESSION, BrowserUnavailable, browser_temp_path, profile_path,
@@ -1017,11 +1017,16 @@ def _capture_one(store, number, kind, context):
             return "cancelled", None
         document_id = filename = None
         if kind == "street_view" and result.street_images:
+            selected = street_quality.default_index(result.metadata["candidates"])
+            result.metadata["selected_index"] = selected
             for idx, raw in enumerate(result.street_images):
                 candidate_id, name = _save_document(store, number, kind, context["company"], raw)
-                result.metadata["candidates"][idx]["document_id"] = candidate_id
-                if result.status == "succeeded" and idx == result.metadata["selected_index"]:
+                candidate = result.metadata["candidates"][idx]
+                candidate["document_id"] = candidate_id
+                if idx == selected:
                     document_id, filename = candidate_id, name
+                    result.metadata["heading"] = candidate["heading"]
+                    result.url = candidate["url"]
         elif result.image:
             document_id, filename = _save_document(store, number, kind, context["company"], result.image)
         metadata = {**result.metadata, "document_filename": filename}
@@ -1762,6 +1767,8 @@ def smarty_summary(store, user, number, version):
 def detail(store, user, number):
     with store.db() as db:
         store.require_case(db, number, user)
+        street_docs = {r["id"]: r["filename"] for r in db.execute(
+            "SELECT id,filename FROM documents WHERE case_no=? AND role='evidence:street_view'", (number,))}
         rows = [dict(row) for row in db.execute(
             "SELECT * FROM address_evidence_versions WHERE case_no=? ORDER BY id DESC", (number,))]
         active = db.execute("""SELECT i.batch_id,i.status AS item_status,b.status AS batch_status,
@@ -1776,6 +1783,14 @@ def detail(store, user, number):
         item = _evidence_row(row)
         history.setdefault(item["kind"], []).append(item)
         if item["kind"] not in latest:
+            if item["kind"] == "street_view":
+                meta = item["metadata"]
+                index = street_quality.stored_default(item, meta, street_docs)
+                if index is not None:
+                    shot = meta["candidates"][index]
+                    item = {**item, "document_id": shot["document_id"], "url": shot["url"],
+                            "metadata": {**meta, "selected_index": index, "heading": shot["heading"],
+                                         "document_filename": street_docs[shot["document_id"]]}}
             if (item["kind"] == "smarty_evidence" and not item["manual"] and not item["invalid"]
                     and item["document_id"] and browser_evidence.smarty_summary_rows(item["metadata"])):
                 item["metadata"]["summary_available"] = True

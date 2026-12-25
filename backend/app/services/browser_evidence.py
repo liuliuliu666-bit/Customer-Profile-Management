@@ -879,11 +879,14 @@ async def _facade_capture(page, address, place_url, canvas, vision, metadata):
             break
     if not candidates:
         return Capture("needs_review", None, metadata, place_url, address["value"], "未取得对准目标的清晰全景")
-    best = max(range(len(shots)), key=lambda i: street_quality.preference(candidates[i]))
+    best = street_quality.default_index(candidates)
+    if best is None:
+        return Capture("needs_review", None, metadata, place_url, address["value"],
+                       candidates[0]["reason"], shots)
     chosen = candidates[best]
     metadata.update(selected_index=best, heading=chosen["heading"])
     return Capture("succeeded" if chosen["eligible"] else "needs_review",
-                   shots[best] if chosen["eligible"] else None, metadata, chosen["url"],
+                   shots[best], metadata, chosen["url"],
                    address["value"], chosen["reason"], shots)
 
 
