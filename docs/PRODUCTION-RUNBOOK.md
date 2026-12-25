@@ -1,5 +1,13 @@
 # BOND 生产服务器部署 Runbook
 
+## 独立部署 bond-profile 的前端验收
+
+仅当 `bond-profile-web` 将 `/srv/bond-profile/current/frontend/dist` 绑定到
+`/srv/www` 时适用。发布和回滚切换 `current` 后，执行 `docker restart bond-profile-web`
+使挂载跟随新目录。核对容器内 `/srv/www/index.html`、当前发布包入口与站点实际返回的
+`/address-reviews` 的 SHA-256 一致，并核对页面依赖的 AddressReview 脚本可下载且摘要一致。
+只检查宿主机链接和 API 健康状态无法发现旧挂载。以下为通用部署参考。
+
 > 状态：服务器尚未购买，本文件是采购和授权后执行的生产操作稿。
 >
 > 未在 Linux 真机执行前，不得标记“生产联调完成”。

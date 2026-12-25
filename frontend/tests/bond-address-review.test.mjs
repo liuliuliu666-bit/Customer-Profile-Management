@@ -69,6 +69,9 @@ test("only a matching operator task prompts once and preserves candidate indexes
   assert.match(addressSource, /promptedChallenges.add\(task.key\)/);
   assert.match(addressSource, /launchedBatches.has\(item.batchId\)/);
   assert.match(addressSource, /chooseStreet\(group.latest, index\)/);
+  assert.match(addressSource, /\{ shot, index \} in streetCandidates/);
+  assert.match(addressSource, /expandedStreets.has\(group.latest.id\) \? undefined : 3/);
+  assert.match(addressSource, /values.filter\(value => typeof value === "string"\)/);
 });
 
 test("address review exposes live worker, active batch, row preflight and scoped controls", () => {

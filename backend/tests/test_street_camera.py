@@ -44,7 +44,7 @@ class StreetTests(TestCase):
         self.assertTrue(camera.side_camera(front, target, -1, camera.Camera(*point, 0, "new")))
         self.assertIsNone(camera.side_camera(front, target, -1, front))
 
-    def test_road_never_passes_even_at_full_score_and_jpeg_is_valid(self):
+    def test_clear_building_can_share_frame_with_road_and_jpeg_is_valid(self):
         raw = BytesIO()
         Image.new("RGB", (180, 100), "white").save(raw, "PNG")
         row = dict(quality.WEIGHTS, index=0, building=True, road=True, blocked=False,
@@ -59,7 +59,19 @@ class StreetTests(TestCase):
                 image = call.call_args.args[1]["messages"][0]["content"][1]["image_url"]["url"]
                 self.assertEqual(Image.open(BytesIO(b64decode(image.split(",")[1]))).format, "JPEG")
                 return results
-        self.assertFalse(run(row)[0]["eligible"])
+        self.assertTrue(run(row)[0]["eligible"])
+        self.assertFalse(run(dict(row, building=False))[0]["eligible"])
         self.assertFalse(run(dict(row, road=False, number="101"))[0]["eligible"])
         self.assertTrue(run(dict(row, road=False))[0]["eligible"])
         self.assertEqual(run(dict(row, index=False)), {})
+
+    def test_partial_building_and_unknown_number(self):
+        row = dict(quality.WEIGHTS, building=True, road=True, blocked=False, indoor=False,
+                   blurred=False, ambiguous=False, number="", center=0, facade=0)
+        result = quality.evaluate(row, "100")
+        self.assertEqual(result["score"], 50)
+        self.assertTrue(result["eligible"])
+        for change in (dict(size=19), dict(blocked=True), dict(indoor=True), dict(blurred=True),
+                       dict(ambiguous=True), dict(number="101")):
+            self.assertFalse(quality.evaluate({**row, **change}, "100")["eligible"])
+        self.assertGreater(quality.preference(dict(result, road=False)), quality.preference(result))

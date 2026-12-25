@@ -458,11 +458,25 @@ async function collectEvidence(automatic = false) {
 
 type StreetCandidate = {
   document_id: number; label: string; distance: number; heading: number; score?: number;
-  number_check?: string; reason?: string; building?: boolean; blocked?: boolean;
+  number_check?: string; reason?: string; building?: boolean; blocked?: boolean; road?: boolean;
 };
-function streetCandidates(version: AddressEvidenceVersion): StreetCandidate[] {
+const expandedStreets = reactive(new Set<number>());
+function streetCandidates(version: AddressEvidenceVersion) {
   const items = version.metadata.candidates;
-  return version.metadata.street_rule && Array.isArray(items) ? items : [];
+  if (!version.metadata.street_rule || !Array.isArray(items)) return [];
+  // 展示顺序与附件存储顺序分离。人工确认必须提交原版本中的下标。
+  return items.flatMap((shot: StreetCandidate, index) => {
+    if (!Number.isInteger(shot?.document_id)) return [];
+    const rank = shot.number_check === "conflict" ? 4 :
+      shot.document_id === version.document_id || index === version.metadata.selected_index ? 0 :
+      shot.blocked || shot.building === false ? 3 : shot.road ? 2 : 1;
+    return [{ shot, index, rank }];
+  }).sort((a, b) => a.rank - b.rank || (b.shot.score ?? 0) - (a.shot.score ?? 0));
+}
+
+function candidateNames(version: AddressEvidenceVersion) {
+  const values = version.metadata.candidates;
+  return Array.isArray(values) ? values.filter(value => typeof value === "string") : [];
 }
 
 async function chooseStreet(version: AddressEvidenceVersion, index: number) {
@@ -1356,10 +1370,10 @@ onBeforeUnmount(() => {
                 <template v-if="group.kind === 'street_view' && group.latest">
                   <small v-if="!group.latest.manual && !group.latest.metadata.street_rule">旧版街景未经建筑复核，重采通过后可导出。</small>
                   <details v-if="streetCandidates(group.latest).length" :open="group.latest.status !== 'succeeded'">
-                    <summary>查看候选图片（{{ streetCandidates(group.latest).length }}）</summary>
+                    <summary>已拍到 {{ streetCandidates(group.latest).length }} 张街景，点击图片可放大</summary>
                     <div class="street-options">
-                      <div v-for="(shot, index) in streetCandidates(group.latest)" :key="shot.document_id"
-                        :style="{ order: shot.number_check === 'conflict' ? 1 : -(shot.score ?? 0) }">
+                      <div v-for="{ shot, index } in streetCandidates(group.latest).slice(0, expandedStreets.has(group.latest.id) ? undefined : 3)"
+                        :key="shot.document_id">
                         <button type="button" @click="zoomEvidence(shot.document_id)">
                           <img :src="documentFilePath(shot.document_id)" :alt="shot.label + '街景'" loading="lazy" />
                         </button>
@@ -1373,6 +1387,10 @@ onBeforeUnmount(() => {
                             (group.latest.manual ? "人工主图" : "确认当前主图") : "设为主图" }}</el-button>
                       </div>
                     </div>
+                    <el-button v-if="streetCandidates(group.latest).length > 3" link type="primary"
+                      @click="expandedStreets.has(group.latest.id) ? expandedStreets.delete(group.latest.id) : expandedStreets.add(group.latest.id)">
+                      {{ expandedStreets.has(group.latest.id) ? "收起更多图片" : "查看全部街景" }}
+                    </el-button>
                   </details>
                 </template>
                 <template v-if="group.kind === 'smarty_evidence' && group.latest?.document_id && smartySummary">
@@ -1400,9 +1418,9 @@ onBeforeUnmount(() => {
                   <p v-if="!group.latest.metadata.name_mismatch && typeof group.latest.metadata.result_count === 'number'" class="evidence-count">
                     命中 {{ group.latest.metadata.result_count }} 条
                   </p>
-                  <ul v-if="group.kind !== 'street_view' && !group.latest.metadata.name_mismatch && Array.isArray(group.latest.metadata.candidates) && group.latest.metadata.candidates.length"
+                  <ul v-if="group.kind !== 'street_view' && !group.latest.metadata.name_mismatch && candidateNames(group.latest).length"
                     class="evidence-candidates">
-                    <li v-for="(candidate, index) in group.latest.metadata.candidates" :key="index">{{ candidate }}</li>
+                    <li v-for="(candidate, index) in candidateNames(group.latest)" :key="index">{{ candidate }}</li>
                   </ul>
                   <small v-if="group.kind !== 'opencorporates_officer'">来源 {{ group.latest.query || "—" }}</small>
                   <small>版本 #{{ group.latest.id }} · {{ group.latest.captured_at ?

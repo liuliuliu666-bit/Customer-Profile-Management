@@ -863,18 +863,21 @@ class BrowserChallengeTest(TestCase):
         page.url = "https://www.google.com/maps/@34.1001,-118.2,3a,75y,30h,90t/data=!1soutdoor!2e0"
         async def snap(page, view, target, pitch):
             return str(view.heading).encode(), view, page.url
-        for match in ("unknown", "match"):
+        for heading, match, expected, count in ((90, "unknown", "needs_review", 10),
+                                                 (90, "match", "succeeded", 5),
+                                                 (135, "unknown", "succeeded", 8)):
             async def review(images, *_):
-                return {i: dict(eligible=raw == b"90", number_check=match, score=92 if raw == b"90" else 10,
+                return {i: dict(eligible=raw == str(heading).encode(), number_check=match,
+                                score=92 if raw == str(heading).encode() else 10,
                                 reason="") for i, raw in enumerate(images)}
             with patch.object(browser_evidence, "_target_shot", new=snap), \
                     patch.object(browser_evidence, "_navigate_camera", return_value=None), \
                     patch.object(browser_evidence.street_quality, "review", new=review):
                 result = asyncio.run(browser_evidence._facade_capture(
                     page, {"value": "100 SAMPLE ST"}, "/maps/place/Test/data=!3d34.1!4d-118.2", {}, object(), {}))
-            self.assertEqual(result.metadata["heading"], 90)
-            self.assertEqual(result.status, "succeeded" if match == "match" else "needs_review")
-            self.assertEqual(len(result.street_images), 5 if match == "match" else 10)
+            self.assertEqual(result.metadata["heading"], heading)
+            self.assertEqual(result.status, expected)
+            self.assertEqual(len(result.street_images), count)
 
     def test_officer_wrong_name_does_not_save_a_search_image(self):
         class WrongName(SearchPage):

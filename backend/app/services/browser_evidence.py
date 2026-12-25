@@ -845,7 +845,7 @@ async def _facade_capture(page, address, place_url, canvas, vision, metadata):
     # 落点在路面时沿街拍摄容易错过建筑。先看道路两边，再补齐八个方位。
     rounds = ((0,), (-1, 1), (-90, 90), (-45, 45, 180), (-135, 135))
     for index, sides in enumerate(rounds):
-        if index >= 2 and (not vision or any(c["eligible"] for c in candidates)
+        if index >= 2 and (not vision or any(c["eligible"] and not c.get("road") for c in candidates)
                            or (shots and not any("score" in c for c in candidates))):
             break
         start = len(shots)
@@ -868,15 +868,18 @@ async def _facade_capture(page, address, place_url, canvas, vision, metadata):
                 item = candidates[start+i]
                 if review:
                     item.update(review)
-                    if index >= 2 and item["eligible"] and item.get("number_check") != "match":
-                        item.update(eligible=False, reason="环拍建筑未核实门牌，请核对楼栋")
-                    elif item["distance"] > 80 and item["eligible"] and item.get("number_check") != "match":
-                        item.update(eligible=False, reason="远景未核实门牌")
-        if candidates and candidates[0]["eligible"] and candidates[0]["score"] >= 85:
+                    # 小角度补拍仍朝向地址。侧向和背向容易拍到邻栋，保留图片供确认。
+                    if item["eligible"] and item.get("number_check") != "match":
+                        if index >= 2 and abs(street_camera.delta(item["heading"], front.heading)) >= 90:
+                            item.update(eligible=False, reason="已拍到建筑，方向偏离地址，请确认楼栋")
+                        elif item["distance"] > 80:
+                            item.update(eligible=False, reason="已拍到远景，请确认楼栋")
+        if (candidates and candidates[0]["eligible"] and not candidates[0].get("road")
+                and candidates[0]["score"] >= 85):
             break
     if not candidates:
         return Capture("needs_review", None, metadata, place_url, address["value"], "未取得对准目标的清晰全景")
-    best = max(range(len(shots)), key=lambda i: (candidates[i]["eligible"], candidates[i].get("score", 0)))
+    best = max(range(len(shots)), key=lambda i: street_quality.preference(candidates[i]))
     chosen = candidates[best]
     metadata.update(selected_index=best, heading=chosen["heading"])
     return Capture("succeeded" if chosen["eligible"] else "needs_review",

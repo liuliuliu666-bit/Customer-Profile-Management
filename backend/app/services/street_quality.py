@@ -10,12 +10,12 @@ from PIL import Image
 
 from backend.app.agents import qwen_sorting
 
-RULE = "facade-v2"
+RULE = "facade-v3"
 WEIGHTS = {"facade": 30, "center": 20, "size": 20, "alignment": 15, "visibility": 10, "clarity": 5}
 
 
 def evaluate(item, number):
-    """拒绝缺字段、错误类型、道路主体和明确冲突。分数不能绕过硬性条件。"""
+    """按建筑是否清晰可辨筛选。构图和路面占比用于优选，不要求正中或完整立面。"""
     if not isinstance(item, dict):
         return None
     flags = ("building", "road", "blocked", "indoor", "blurred", "ambiguous")
@@ -31,11 +31,18 @@ def evaluate(item, number):
     score = sum(item[key] for key in WEIGHTS)
     reason = next((label for block, label in (
         (match == "conflict", "门牌冲突"), (item["indoor"], "室内全景"),
-        (item["road"], "道路或停车场为主"), (not item["building"], "未见建筑"),
+        (not item["building"], "未见清晰建筑"),
         (item["blocked"], "严重遮挡"), (item["blurred"], "画面模糊"),
-        (item["ambiguous"], "目标楼栋不明确"), (score < 70, "构图评分不足")) if block), "")
+        (item["ambiguous"], "目标楼栋不明确"), (score < 50, "建筑画面需确认")) if block), "")
     return dict(score=score, number_check=match, reason=reason, eligible=not reason,
-                building=item["building"], blocked=item["blocked"])
+                building=item["building"], blocked=item["blocked"], road=item["road"])
+
+
+def preference(item):
+    """可导出的图优先，其次为可辨建筑。门牌冲突图始终排在末尾。"""
+    return (item.get("number_check") != "conflict", bool(item.get("eligible")),
+            bool(item.get("building")) and not item.get("blocked"),
+            item.get("number_check") == "match", not item.get("road"), item.get("score", 0))
 
 
 async def review(images, config, street):
@@ -44,7 +51,8 @@ async def review(images, config, street):
         return {}
     prompt = ('Rate each Street View image independently. Ignore UI, map labels and watermarks. '
               'Return only a JSON array in input order. For each image include index (zero-based integer), '
-              'building (clear exterior), road (road or parking dominates), blocked (severely occluded), '
+              'building (clearly identifiable exterior, even off-center or partial, not a distant sliver), '
+              'road (road or parking dominates, can coexist with building), blocked (severely occluded), '
               'indoor, blurred, ambiguous (multiple buildings without clear subject), all booleans. '
               'number is the clearly legible building street number as a string, empty string if unreadable. '
               'Never guess. Score with integers from 0 to each maximum, higher is better: facade completeness 30, '
