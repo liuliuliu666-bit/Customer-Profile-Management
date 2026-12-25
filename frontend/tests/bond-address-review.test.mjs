@@ -241,7 +241,9 @@ test("control preview sends the list scope and confirmation only uses its frozen
 test("Officers search replaces inline company and legacy detail screenshots", () => {
   assert.match(addressSource, /OpenCorporates Officers · 法人关联公司/);
   assert.match(addressSource, /group.latest\?\.document_id && showEvidenceImage\(group.latest\)/);
-  assert.match(addressSource, /version.kind === "opencorporates_company"\) return false/);
+  assert.match(addressSource, /shots\?\.company_search === "captured"/);
+  assert.match(addressSource, /未查询到匹配公司/);
+  assert.match(addressSource, /继续剩余档案/);
   assert.match(addressSource, /重新采集 Officers/);
   assert.doesNotMatch(addressSource, /documentFilePath\(companyDetailGroup/);
 });

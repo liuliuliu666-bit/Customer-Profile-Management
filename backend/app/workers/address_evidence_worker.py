@@ -179,7 +179,7 @@ class EvidenceWorker:
             return bool(db.execute(f"""SELECT 1 FROM address_evidence_items i
                                       JOIN address_evidence_batches b ON b.id=i.batch_id
                                       WHERE (i.status='queued' OR (i.status='running' AND i.lease_until<?))
-                                      AND b.status IN ('queued','running')
+                                      AND {address_evidence.CLAIMABLE_BATCH}
                                       {suffix} LIMIT 1""", (address_evidence._now(),)).fetchone())
 
     def run(self):

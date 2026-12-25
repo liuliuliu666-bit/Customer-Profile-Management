@@ -149,7 +149,7 @@ const workerLabel = computed(() => {
   return batchStatusLabel(worker.status) + (worker.browser_state === "idle" ? " · Chrome 已退出" : "");
 });
 const runningCases = computed(() => (evidenceActivity.value?.batches || []).flatMap(batch =>
-  batch.items.filter(item => !workerMaintenance.value && batch.status === "running" && item.status === "running").map(item => ({
+  batch.items.filter(item => !workerMaintenance.value && item.status === "running").map(item => ({
     id: item.id, caseNo: item.case_no,
     stations: Object.values(item.stations).filter(station => station.status === "running")
       .map(station => station.label).join("、"),
@@ -226,7 +226,10 @@ const visibleEvidenceGroups = computed(() => {
 
 // 旧版唯一命中时保存的是详情拼图，不能当作按姓名搜索的任职列表。
 function showEvidenceImage(version: AddressEvidenceVersion) {
-  if (version.kind === "opencorporates_company") return false;
+  if (version.kind === "opencorporates_company") {
+    const shots = version.metadata.screenshots as { company_search?: string } | undefined;
+    return version.metadata.result_count === 0 && shots?.company_search === "captured";
+  }
   if (version.manual) return true;
   // 旧版把失败时的平面地图存成街景附件。保留历史文件，只预览已确认的全景。
   if (version.kind === "street_view") {
@@ -330,7 +333,9 @@ function taskFor(caseNo: string) {
 function taskLabel(caseNo: string) {
   const task = taskFor(caseNo);
   if (!task) return "";
-  const status = ["needs_login", "needs_network"].includes(task.batch_status)
+  const waitsForLogin = task.batch_status === "needs_login" && task.status === "queued" &&
+    challengeWaits.value.some(wait => wait.itemId === task.id);
+  const status = waitsForLogin || task.batch_status === "needs_network" || task.batch_status === "paused"
     ? task.batch_status : task.status;
   let statusText = batchStatusLabel(status);
   if (status === "queued" && task.attempts === 0) {
@@ -699,6 +704,21 @@ async function pollEvidenceBatch(id: number) {
   }
 }
 
+async function continueRemaining(id: number) {
+  if (evidenceBatchBusy.value || workerMaintenance.value) return;
+  evidenceBatchBusy.value = true;
+  try {
+    await ElMessageBox.confirm("将继续本批次剩余档案，已完成的站点不会重采。", "继续剩余档案");
+    await api.commandAddressEvidenceBatch(id, "resume");
+    await loadEvidenceActivity();
+    void pollEvidenceBatch(id);
+  } catch (error) {
+    if (error instanceof Error) ElMessage.error(error.message);
+  } finally {
+    evidenceBatchBusy.value = false;
+  }
+}
+
 async function evidenceBatchCommand(action: "pause" | "resume" | "cancel") {
   if (!evidenceBatch.value) return;
   evidenceBatchBusy.value = true;
@@ -741,14 +761,17 @@ async function runChallenge(task: (typeof challengeWaits.value)[number], action:
         if (result.status === "opened") {
           challengeOpened.add(task.key);
           viewer.value = command.viewer ? { task, token: command.viewer } : null;
-        } else if (action === "open") {
-          ElMessage.warning(result.reason);
         } else if (result.status === "resumed") {
           viewer.value = null;
           challengeOpened.delete(task.key);
+          if (evidenceActivity.value?.batches.some(batch => batch.id === task.batchId && batch.remaining > 1)) {
+            showActivity.value = true;
+          }
           ElMessage.success(result.reason);
           void loadEvidenceActivity();
           void pollEvidenceBatch(task.batchId);
+        } else if (action === "open") {
+          ElMessage.warning(result.reason);
         }
         return;
       }
@@ -1125,6 +1148,10 @@ onBeforeUnmount(() => {
             待复核 {{ batch.needs_review }} · 失败 {{ batch.failed }} · 剩余 {{ batch.remaining }}</p>
           <p class="active-batch-time">更新 {{ formatDateTime(new Date(batch.updated_at * 1000).toISOString()) }}</p>
           <p v-if="batch.pause_reason" class="address-missing">{{ batch.pause_reason }}</p>
+          <el-button v-if="batch.status === 'paused' && canCollect && batch.origin !== 'backfill'" :disabled="workerMaintenance"
+            :loading="evidenceBatchBusy" type="primary" size="small" @click="continueRemaining(batch.id)">
+            继续剩余档案
+          </el-button>
           <div v-if="batch.items[0]" class="station-row">
             <span v-for="station in Object.values(batch.items[0].stations || {})" :key="station.kind"
               :class="['station-chip', 'is-' + station.status]">
@@ -1334,7 +1361,8 @@ onBeforeUnmount(() => {
                 </header>
                 <template v-if="group.latest">
                   <p class="evidence-result">
-                    {{ evidenceDisplayStatus(group.latest) === "succeeded" ? "结果通过" :
+                    {{ group.kind === "opencorporates_company" && group.latest.metadata.result_count === 0
+                      ? "未查询到匹配公司" : evidenceDisplayStatus(group.latest) === "succeeded" ? "结果通过" :
                       evidenceDisplayStatus(group.latest) === "needs_review" ? "结果待人工复核" :
                       evidenceDisplayStatus(group.latest) === "needs_login" ? "站点要求人工验证" :
                       evidenceDisplayStatus(group.latest) === "needs_network" ? "服务器出口判定为 VPN" : "采集失败" }}
@@ -1628,6 +1656,8 @@ onBeforeUnmount(() => {
           :loading="evidenceBatchBusy" @click="evidenceBatchCommand('pause')">暂停</el-button>
         <el-button v-if="evidenceBatch?.status === 'needs_login'" link
           @click="showChallengeList">查看外站验证待办</el-button>
+        <el-button v-if="evidenceBatch?.status === 'paused' && canCollect && evidenceBatch.origin !== 'backfill'" :disabled="workerMaintenance"
+          :loading="evidenceBatchBusy" type="primary" @click="continueRemaining(evidenceBatch.id)">继续剩余档案</el-button>
         <el-button v-if="canTakeover && evidenceBatch?.status === 'needs_network'" :loading="evidenceBatchBusy"
           :disabled="workerMaintenance" type="primary" @click="evidenceBatchCommand('resume')">出口已处理，继续批次</el-button>
         <el-button v-if="canCollect && evidenceBatch && !['succeeded', 'cancelled'].includes(evidenceBatch.status)"

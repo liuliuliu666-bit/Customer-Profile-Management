@@ -16,7 +16,7 @@ import random
 import re
 import shutil
 import tempfile
-from urllib.parse import urlsplit
+from urllib.parse import parse_qs, urlsplit
 from urllib.request import getproxies
 
 from backend.app.paths import WORKSPACE
@@ -115,6 +115,9 @@ async def challenge_state(page):
         return "site_busy", "OpenCorporates 站点繁忙，队列已满，请稍后重试"
     if urlsplit(url).hostname == "opencorporates.com" and "checking your browser" in title + body:
         return "needs_login", "站点正在检查浏览器，等待跳转后按页面提示验证"
+    # 搜索结果页常驻的版权徽标不属于交互式验证码。保留其余挑战文案检测。
+    if urlsplit(url).hostname == "opencorporates.com":
+        body = re.sub(r"protected by\s+recaptcha\b", "", body)
     if any(token in url + title + body for token in (
             "captcha", "verify you are human", "are you a robot", "unusual traffic",
             "too many requests", "rate limit", "couldn't confirm your browser",
@@ -126,6 +129,24 @@ async def challenge_state(page):
             token in body for token in ("sign in to continue", "log in to continue")):
         return "needs_login", "站点登录态失效，请在登录窗口登录"
     return "running", None
+
+
+async def oc_result_ready(page, expected_url):
+    """仅原站、原搜索类型、原查询词及明确的结果计数可自动结束等待。"""
+    current, expected = urlsplit(page.url), urlsplit(expected_url or "")
+    path = current.path.rstrip("/")
+    query = parse_qs(expected.query).get("q")
+    if (current.scheme != "https" or current.netloc != "opencorporates.com"
+            or path not in ("/companies", "/officers") or path != expected.path.rstrip("/")
+            or not query or parse_qs(current.query).get("q") != query):
+        return False
+    try:
+        body = await page.locator("body").inner_text(timeout=1500)
+    except Exception:
+        return False
+    noun = r"compan(?:y|ies)" if path == "/companies" else r"officers?"
+    return page.url == current.geturl() and bool(re.search(
+        rf"(?im)^\s*(?:found\s+)?(?:no|\d[\d,]*)\s+{noun}\b", body))
 
 
 async def dismiss_consent(page):
@@ -196,6 +217,7 @@ class BrowserSession:
         self._launch = RLock()
         self.takeover = Event()
         self.challenge_target = None
+        self.challenge_url = None
         self.view_command = None
         self.status = "running"
         self.reason = None
@@ -407,9 +429,12 @@ class BrowserSession:
                     raise BrowserUnavailable(f"未能到达站点验证页（{detail}）。任务仍在等待验证，请重试。") from None
             await page.bring_to_front()
             self.challenge_target = (target, domain, page)
+            self.challenge_url = url
             state, reason = await challenge_state(page)
             if state == "site_busy":
                 return {"status": "blocked", "reason": reason}
+            if domain == "opencorporates" and state == "running" and await oc_result_ready(page, url):
+                return {"status": "opened", "result_ready": True}
             self.require_human(reason or "验证窗口已打开，请检查站点后继续")
             message = "验证窗口已打开，请在采集电脑的 Chrome 检查站点。"
             return {"status": "opened", "reason": message + (reason or ""), "challenge_state": state}
@@ -434,6 +459,10 @@ class BrowserSession:
         if state != "running":
             await page.bring_to_front()
             return {"status": "blocked", "reason": reason or "站点仍在等待人工验证"}
+        if domain == "opencorporates" and await oc_result_ready(page, self.challenge_url):
+            # 仅下一次同一查询复用刚验证过的页面，其他档案仍需执行各自的搜索。
+            page.bond_verified_search = page.url
+            return {"status": "verified", "result_ready": True}
         return {"status": "verified"}
 
     def verify_challenge(self, target):
@@ -441,6 +470,7 @@ class BrowserSession:
 
     def release_challenge(self):
         self.view_command = None
+        self.challenge_url = None
         self.challenge_target = None
         self.takeover.clear()
         self._set("running")

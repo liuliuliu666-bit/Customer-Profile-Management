@@ -337,14 +337,22 @@ def auto_enabled(store):
     return address_scheduler.settings(store)["auto_enabled"]
 
 
+# 多档验证只放行该档的最新挑战。认领、重启恢复和队列统计必须共用相同条件。
+CLAIMABLE_BATCH = """(b.status IN ('queued','running') OR (b.status='needs_login' AND
+    (SELECT c.status FROM address_evidence_challenges c WHERE c.case_no=i.case_no
+     AND c.captured_at>=i.started_at AND c.status IN ('verified','needs_login')
+     ORDER BY c.id DESC LIMIT 1)='verified'))"""
+
+
 def _queue_counts(db, auto_paused):
     """Classify queued cases by scheduler gates. Running cases stay in the in-flight count."""
-    row = db.execute("""SELECT COUNT(*) AS backlog,
-        COUNT(CASE WHEN b.status IN ('queued','running')
+    row = db.execute(f"""SELECT COUNT(*) AS backlog,
+        COUNT(CASE WHEN {CLAIMABLE_BATCH}
               AND (b.origin='manual' OR NOT ?) THEN 1 END) AS executable,
-        COUNT(CASE WHEN b.status='paused' OR (b.status IN ('queued','running')
+        COUNT(CASE WHEN b.status='paused' OR ({CLAIMABLE_BATCH}
               AND b.origin!='manual' AND ?) THEN 1 END) AS paused,
-        COUNT(CASE WHEN b.status IN ('needs_login','needs_network') THEN 1 END) AS waiting_takeover
+        COUNT(CASE WHEN b.status IN ('needs_login','needs_network') AND NOT COALESCE({CLAIMABLE_BATCH},0)
+              THEN 1 END) AS waiting_takeover
         FROM address_evidence_items i JOIN address_evidence_batches b ON b.id=i.batch_id
         WHERE i.status='queued' AND i.lease_until IS NULL""",
         (auto_paused, auto_paused)).fetchone()
@@ -420,16 +428,24 @@ def activity(store, user):
                         detail = f"站点冷却中，约 {int(delay)+1} 秒后重试" if delay else "等待重新采集"
                     if station == "queued" and item["status"] == "queued" and item["reason"] == "等待其他档案释放验证窗口":
                         detail = item["reason"]
-                    if station == "needs_login" and row["status"] == "needs_login" and item["status"] == "queued":
-                        challenge = db.execute("""SELECT id,reason FROM address_evidence_challenges
-                            WHERE case_no=? AND kind=? AND status='needs_login' AND captured_at>=?
+                    if station == "needs_login" and row["status"] == "needs_login":
+                        challenge = db.execute("""SELECT id,reason,status FROM address_evidence_challenges
+                            WHERE case_no=? AND kind=? AND captured_at>=?
                             ORDER BY id DESC LIMIT 1""", (item["case_no"], kind, item["started_at"])).fetchone()
+                        if challenge and challenge["status"] == "verified":
+                            station, detail, challenge = "queued", "站点已验证，等待继续此档", None
+                        elif item["status"] != "queued" or (challenge and challenge["status"] != "needs_login"):
+                            challenge = None
                     item["stations"][kind] = {
                         "kind": kind, "site": KIND_DOMAINS.get(kind, kind),
                         "label": KIND_LABELS[kind], "status": station,
                         "reason": challenge["reason"] if challenge else detail, "captured_at": captured_at,
                         "challenge_id": challenge["id"] if challenge else None,
                     }
+            if row["status"] == "needs_login" and any(item["started_at"] for item in items):
+                waiting_login = sum(item["status"] == "queued" and any(
+                    station["status"] == "needs_login" for station in item["stations"].values()
+                ) for item in items)
             batches.append({
                 **row,
                 "current_case_no": current["case_no"] if current else None,
@@ -1265,7 +1281,9 @@ def command(store, user, batch_id, action):
             db.execute("UPDATE address_evidence_items SET status='queued',reason=NULL WHERE batch_id=? AND status='cancelled'",
                        (batch_id,))
         if external_worker_mode():
-            _command(store, batch_id, "resume")
+            # 单档已释放接管，继续剩余队列只需调度，不能关闭已验证的浏览器上下文。
+            if row["status"] != "paused":
+                _command(store, batch_id, "resume")
         else:
             SESSION.resume()
             start_batch(store, user, batch_id, force=True)
@@ -1428,26 +1446,34 @@ def _execute_challenge(store, action, target):
     item_id, challenge_id = map(int, target.split(":"))
     with store.db() as db:
         challenge = _pending_challenge(db, item_id, challenge_id)
-        if action == "challenge_resume" and db.execute("""SELECT COUNT(*) FROM address_evidence_items
-            WHERE batch_id=? AND status IN ('queued','running','needs_login','needs_network')""",
-            (challenge["batch_id"],)).fetchone()[0] != 1:
-            raise ApiError(409, "该批次还有其他未完成任务，继续整个批次需单独确认")
     domain = KIND_DOMAINS[challenge["kind"]]
     if action == "challenge_open":
-        return SESSION.open_challenge(domain, challenge["url"], target)
+        opened = SESSION.open_challenge(domain, challenge["url"], target)
+        if not opened.get("result_ready"):
+            return opened
     result = SESSION.verify_challenge(target)
     if result["status"] != "verified":
         return result
     with store.db(write=True) as db:
         current = _pending_challenge(db, item_id, challenge_id)
-        changed = db.execute("""UPDATE address_evidence_batches SET status='running',pause_reason=NULL,updated_at=?
-            WHERE id=? AND status='needs_login' AND (SELECT COUNT(*) FROM address_evidence_items
-            WHERE batch_id=? AND status IN ('queued','running','needs_login','needs_network'))=1""",
-            (_now(), current["batch_id"], current["batch_id"])).rowcount
-        if not changed:
-            raise ApiError(409, "批次状态已变，请刷新后重试")
+        others = db.execute("""SELECT 1 FROM address_evidence_items WHERE batch_id=? AND id!=?
+            AND status IN ('queued','running','needs_login','needs_network') LIMIT 1""",
+            (current["batch_id"], item_id)).fetchone()
+        db.execute("UPDATE address_evidence_challenges SET status='verified' WHERE id=?", (challenge_id,))
+        if domain == "opencorporates" and result.get("result_ready"):
+            # 只清理此次登录挑战造成的等待。站点限流和其他站点的退避保持原状。
+            db.execute("""UPDATE address_evidence_settings SET
+                value=json_set(value,'$.opencorporates.cooldown_until',0,'$.opencorporates.failures',0,
+                               '$.opencorporates.reason','')
+                WHERE key='site_state' AND json_valid(value)
+                AND json_extract(value,'$.opencorporates.reason')='登录或验证码需要人工接管'""")
+        db.execute("""UPDATE address_evidence_batches SET status=?,pause_reason=?,updated_at=? WHERE id=?""",
+                   ("needs_login" if others else "running", "已放行当前档案，其他档案保留进度" if others else None,
+                    _now(), current["batch_id"]))
+    if domain == "opencorporates" and result.get("result_ready"):
+        browser_evidence.verified_oc_result()
     SESSION.release_challenge()
-    return {"status": "resumed", "reason": "已通过站点检查，原任务将继续执行"}
+    return {"status": "resumed", "reason": "已通过站点检查，继续当前档案"}
 
 
 def open_login(store, user, domain=None):
@@ -1598,7 +1624,7 @@ def claim_items(store, worker_id, limit=2):
         if not available:
             return []
         # Use item state for claims so previously persisted cursors cannot hide unfinished work.
-        clauses = ["i.status='queued'", "b.status IN ('queued','running')",
+        clauses = ["i.status='queued'", CLAIMABLE_BATCH,
                    """(SELECT COUNT(*) FROM address_evidence_items active
                        WHERE active.batch_id=b.id AND active.status='running') < b.worker_limit"""]
         params = []
@@ -1632,6 +1658,18 @@ def finalize_completed_batches(store):
     """外部 Worker 无活动项时收口批次；取消批次保留取消状态。"""
     now = _now()
     with store.db(write=True) as db:
+        # 仅剩未触发验证的排队项时，显示单独的批次继续入口，不自动放行其他档案。
+        db.execute("""UPDATE address_evidence_batches AS b SET status='paused',
+            pause_reason='验证档案已处理，请确认是否继续剩余档案',updated_at=?
+            WHERE b.status='needs_login' AND EXISTS (
+                SELECT 1 FROM address_evidence_items i JOIN address_evidence_challenges c
+                ON c.case_no=i.case_no AND c.captured_at>=i.started_at
+                WHERE i.batch_id=b.id AND c.status='verified')
+            AND EXISTS (SELECT 1 FROM address_evidence_items i WHERE i.batch_id=b.id AND i.status='queued')
+            AND NOT EXISTS (SELECT 1 FROM address_evidence_items i WHERE i.batch_id=b.id AND
+                (i.status='running' OR (i.status='queued' AND EXISTS (
+                    SELECT 1 FROM address_evidence_challenges c WHERE c.case_no=i.case_no
+                    AND c.captured_at>=i.started_at AND c.status IN ('needs_login','verified')))))""", (now,))
         db.execute("""UPDATE address_evidence_batches SET status='succeeded',updated_at=?
                       WHERE status IN ('queued','running','paused','needs_login','needs_network')
                       AND NOT EXISTS (SELECT 1 FROM address_evidence_items i
@@ -1662,7 +1700,7 @@ def execute_commands(store, worker_id=None, *, browser_available=False,
                 result = SESSION.resume()
             status = SESSION.status if command["action"].startswith("challenge_") else result["status"]
         except (ApiError, BrowserUnavailable) as error:
-            status, result = "failed", {"status": "failed", "reason": str(error)}
+            status, result = "failed", {"status": "failed", "reason": error.detail if isinstance(error, ApiError) else str(error)}
         except Exception as error:
             status, result = "failed", {"status": "failed", "reason": type(error).__name__}
         with store.db(write=True) as db:

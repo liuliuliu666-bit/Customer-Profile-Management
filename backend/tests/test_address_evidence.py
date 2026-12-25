@@ -21,6 +21,7 @@ from backend.app.services.browser_session import NeedsHuman, NeedsNetwork, SESSI
 from backend.app.services.provider_guard import CircuitOpen
 from backend.app.storage import case_packages
 from backend.app.storage.local_case_store import Store
+from backend.app.services import address_scheduler
 from backend.app.workers import address_evidence_worker
 from backend.tests.tempdir import temporary_directory
 
@@ -819,6 +820,43 @@ class EvidenceStoreTest(TestCase):
             resumed = address_evidence.get_batch(store, owner, batch)["items"][0]
             self.assertEqual(resumed["attempts"], 2)
             self.assertEqual(json.loads(resumed["completed_kinds_json"]), ["street_view"])
+
+    def test_verified_search_resumes_only_target_in_multi_case_batch(self):
+        with temporary_directory() as directory, patch.dict(os.environ, {"BOND_EVIDENCE_WORKER_MODE": "subprocess"}):
+            store, owner, number = self.make(directory)
+            other = store.store_upload(owner, payload("OTHER LLC", "102 SAMPLE STREET"), kind="client")["case"]["case_no"]
+            kind = "opencorporates_company"
+            with store.db(write=True) as db:
+                batch = address_evidence.insert_batch(db, owner, [other, number], (kind,), "manual", 2, None, None)
+                db.execute("UPDATE address_evidence_batches SET status='needs_login' WHERE id=?", (batch,))
+                sibling, item = [r[0] for r in db.execute(
+                    "SELECT id FROM address_evidence_items WHERE batch_id=? ORDER BY id", (batch,))]
+                db.execute("UPDATE address_evidence_items SET attempts=1,started_at=1 WHERE id=?", (item,))
+                db.execute("""INSERT INTO address_evidence_versions(case_no,kind,status,captured_at)
+                              VALUES (?,?,'needs_login',3)""", (number, kind))
+            address_evidence.record_challenge(store, number, kind, "needs_login", "test",
+                                              "https://opencorporates.com/companies?q=sample", {})
+            with store.db() as db:
+                cid = db.execute("SELECT id FROM address_evidence_challenges").fetchone()[0]
+            target = f"{item}:{cid}"
+            address_scheduler.failure(store, kind, "登录或验证码需要人工接管")
+            with patch.object(SESSION, "open_challenge", return_value={"status": "opened", "result_ready": True}), \
+                    patch.object(SESSION, "verify_challenge", return_value={"status": "verified", "result_ready": True}), \
+                    patch.object(SESSION, "release_challenge"):
+                self.assertEqual(address_evidence._execute_challenge(store, "challenge_open", target)["status"], "resumed")
+                with self.assertRaises(address_evidence.ApiError):
+                    address_evidence._execute_challenge(store, "challenge_resume", target)
+            self.assertEqual(address_scheduler.settings(store)["sites"]["opencorporates"]["cooldown_remaining"], 0)
+            self.assertEqual(address_evidence.activity(store, owner)["summary"]["waiting_login"], 0)
+            self.assertEqual(address_evidence.claim_items(store, "test-worker", 4), [item])
+            self.assertEqual(address_evidence.claim_items(store, "test-worker", 4), [])
+            with store.db(write=True) as db:
+                db.execute("UPDATE address_evidence_items SET status='succeeded' WHERE id=?", (item,))
+            address_evidence.finalize_completed_batches(store)
+            self.assertEqual(address_evidence.get_batch(store, owner, batch)["status"], "paused")
+            self.assertEqual(address_evidence.claim_items(store, "test-worker", 4), [])
+            address_evidence.command(store, owner, batch, "resume")
+            self.assertEqual(address_evidence.claim_items(store, "test-worker", 4), [sibling])
 
     def test_external_takeover_token_is_one_time(self):
         with temporary_directory() as directory:

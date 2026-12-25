@@ -27,6 +27,14 @@ class ViewTest(IsolatedAsyncioTestCase):
         self.assertIn("error", await view.interact(self.session, 7, "3:4", click))
         self.assertEqual(self.page.mouse.click.await_count, 1)
 
+    async def test_matching_result_frame_reports_ready_only_after_login(self):
+        self.page.url = self.session.challenge_url = "https://opencorporates.com/companies?q=sample"
+        body = SimpleNamespace(inner_text=AsyncMock(return_value="Found 0 companies"))
+        self.page.locator = lambda _: body
+        self.assertTrue((await view.interact(self.session, 7, "3:4", {"type": "frame"}))["result_ready"])
+        body.inner_text.return_value = "Found 0 companies\nVerify and continue"
+        self.assertFalse((await view.interact(self.session, 7, "3:4", {"type": "frame"}))["result_ready"])
+
     async def test_only_recaptcha_challenge_can_be_shown_off_site(self):
         self.page.url = "https://www.google.com/recaptcha/challengepage?example=1"
         result = await view.interact(self.session, 7, "3:4", {"type": "frame"})

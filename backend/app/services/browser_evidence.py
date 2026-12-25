@@ -23,7 +23,7 @@ from backend.app.services import smarty, street_camera, street_quality
 from backend.app.services import subject_verification
 from backend.app.services.provider_guard import CircuitOpen, ThrottleCircuit
 from backend.app.services.browser_session import (
-    NeedsHuman, NeedsNetwork, SiteBusy, challenge_state, human_pause, prepare_page, type_like_user,
+    NeedsHuman, NeedsNetwork, SiteBusy, challenge_state, human_pause, oc_result_ready, prepare_page, type_like_user,
 )
 
 SMARTY_URL = "https://www.smarty.com/products/single-address"
@@ -999,13 +999,13 @@ async def _opencorporates_results_rect(page, query):
         const end = rows.length ? bottom : Math.min(document.documentElement.scrollHeight, Math.max(bottom, y+360))
         return {x,y,width:right-x,height:end-y}
       }
-      const matches = [...document.querySelectorAll('div,section,p,span')].filter(element => {
+      const matches = [...document.querySelectorAll('h1,h2,h3,p,span,a,div,section')].filter(element => {
         if (!visible(element) || element.children.length > 6) return false
         const text = (element.innerText || '').trim()
         return /(?:^|\\s)(?:no|0|\\d[\\d,]*)\\s+(?:companies|officers|results?)\\b/i.test(text)
         || /^Search Google for/i.test(text)
       })
-      const count = matches.find(element =>
+      const count = matches.sort((a,b) => a.innerText.length - b.innerText.length).find(element =>
         /(?:^|\\s)(?:no|0|\\d[\\d,]*)\\s+(?:companies|officers|results?)\\b/i.test(element.innerText || ''))
       const google = matches.find(element => /^Search Google for/i.test((element.innerText || '').trim()))
       if (!count) return null
@@ -1026,7 +1026,7 @@ async def _opencorporates_results_rect(page, query):
       const desiredRight = Math.max(boxRect.right, inputRect.right, countRect.right) + 16
       const right = Math.min(innerWidth, left + 740, desiredRight)
       const bottom = Math.min(document.documentElement.scrollHeight,
-        (googleRect ? googleRect.bottom : Math.max(inputRect.bottom, countRect.bottom)) + scrollY + 14)
+        Math.max((googleRect ? googleRect.bottom : inputRect.bottom) + scrollY + 14, top + 300))
       if (right - left < 620 || bottom - top < 260) return null
       return {x:left,y:top,width:right-left,height:bottom-top}
     }""", query)
@@ -1149,20 +1149,23 @@ def _officer_count(body):
 
 
 async def _open_corporates_search(page, url, query):
-    await page.goto(url, wait_until="domcontentloaded", timeout=45000)
+    reuse = getattr(page, "bond_verified_search", None) == page.url and await oc_result_ready(page, url)
+    page.bond_verified_search = None
+    if not reuse:
+        await page.goto(url, wait_until="domcontentloaded", timeout=45000)
     await prepare_page(page)
     await _assert_loaded(page)
     await _check_challenge(page)
     # Officers 已通过 URL 提交姓名。页首通用搜索框默认 Companies，不能再次回车。
     officer_search = urlsplit(url).path == "/officers"
-    if officer_search:
+    if officer_search and not reuse:
         # 站点未回填查询值时，只在 Officers 表单中补填，禁止提交页首 Companies 表单。
         field = page.locator('form[action*="/officers"] input[name="q"]:visible').first
         if await field.is_visible(timeout=1000) and (await field.input_value()).strip().casefold() != query.casefold():
             await field.fill(query)
             await field.press("Enter")
             await prepare_page(page)
-    else:
+    elif not officer_search and not reuse and not await oc_result_ready(page, url):
         field = await _first(page, ('input[name="q"]', 'input[type="search"]', 'input[placeholder*="Search"]'))
         await type_like_user(page, field, query)
         await field.press("Enter")
@@ -1209,6 +1212,12 @@ async def _open_corporates_search(page, url, query):
                 "zero_result": count == 0, "url": page.url, "result_boundary": bool(rect),
                 "candidates": candidates, "candidate_links": candidate_links}
     shot = None
+    if not officer_search and count == 0 and rect:
+        if not await oc_result_ready(page, url):
+            raise RuntimeError("公司零结果与当前查询不一致，请核对")
+        await _check_challenge(page)
+        shot = await _clip_screenshot(page, rect)
+        metadata.update(screenshots={"company_search": "captured"}, candidates=[], candidate_links=[])
     if officer_search:
         names = await page.evaluate("""() => [...document.querySelectorAll('a[href*="/officers/"]')]
           .filter(a => a.getClientRects().length && a.pathname.split('/').filter(Boolean).length === 2)
@@ -1416,16 +1425,22 @@ async def _wait_opencorporates_result(page, timeout=35000):
     return (await page.locator("body").inner_text(timeout=3000)).casefold()
 
 
+def verified_oc_result():
+    """公司及人员共享已验证的浏览器会话，只解除登录挑战引起的熔断。"""
+    if _OC_GUARD.snapshot()["last_reason"] == "challenge":
+        _OC_GUARD.success()
+
+
 async def capture_opencorporates_company(page, address, company_name=None):
+    query = str(company_name or "").strip() or address["value"]
+    url = OC_COMPANY_URL + "?q=" + quote_plus(query)
     try:
         _OC_GUARD.before()
     except CircuitOpen as error:
         return await _page_failure(page, str(error))
     await human_pause(page)
-    query = str(company_name or "").strip() or address["value"]
     try:
-        company_meta, company_shot = await _open_corporates_search(
-            page, OC_COMPANY_URL + "?q=" + quote_plus(query), query)
+        company_meta, company_shot = await _open_corporates_search(page, url, query)
     except SiteBusy:
         raise
     except (NeedsHuman, NeedsNetwork):
@@ -1440,7 +1455,7 @@ async def capture_opencorporates_company(page, address, company_name=None):
     if not company_meta["result_boundary"]:
         return await _page_failure(page, "OpenCorporates 公司结果区边界缺失")
     if company_meta.get("result_count") != 1:
-        return _opencorporates_capture(company_meta, company_shot, address["value"], "公司")
+        return _opencorporates_capture(company_meta, company_shot, query, "公司")
     try:
         detail_url = await _open_unique_result(page, company_meta)
         detail = await _company_detail(page)

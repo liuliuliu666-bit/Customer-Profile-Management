@@ -635,6 +635,23 @@ class BrowserChallengeTest(TestCase):
         self.assertEqual(result.status, "needs_review")
         self.assertEqual(result.query, address["value"])
 
+    def test_matching_verified_zero_page_is_saved_without_resubmitting(self):
+        page = SearchPage()
+        page.url = "https://opencorporates.com/companies?q=SAMPLE+LLC"
+        page.body = "Found 0 companies\nYour search did not match any companies\nprotected by reCAPTCHA"
+        page.bond_verified_search = page.url
+        self.assertEqual(asyncio.run(challenge_state(page))[0], "running")
+        self.assertFalse(asyncio.run(browser_evidence.oc_result_ready(page, page.url + "X")))
+        with patch.object(page, "goto", side_effect=AssertionError("重新提交了验证后的搜索")):
+            result = asyncio.run(browser_evidence.capture_opencorporates_company(page, {"value": "100 MAIN"}, "SAMPLE LLC"))
+        self.assertEqual(result.status, "succeeded", result.reason)
+        self.assertTrue(result.image)
+        self.assertEqual(result.metadata["screenshots"]["company_search"], "captured")
+        self.assertEqual(result.query, "SAMPLE LLC")
+        self.assertIsNone(page.bond_verified_search)
+        page.body += "\nVerify and continue"
+        self.assertEqual(asyncio.run(challenge_state(page))[0], "needs_login")
+
     def test_zero_officers_require_review(self):
         address = {"value": "100 SAMPLE ST, SAMPLE CITY, CA 90000"}
         result = asyncio.run(browser_evidence.capture_opencorporates(
