@@ -134,6 +134,29 @@ class EvidenceStoreTest(TestCase):
                                   (batch["id"],)).fetchall()
             self.assertEqual([json.loads(r[0]) for r in rows], [["street_view"]])
 
+    def test_failed_recollection_keeps_previous_street_document(self):
+        with temporary_directory() as directory:
+            store, owner, number = self.make(directory)
+            document_id, _ = address_evidence._save_document(
+                store, number, "street_view", "PREVIOUS", png("green"))
+            address_evidence._version(store, number, "street_view", "succeeded", "old",
+                                      metadata={"street_rule": "facade-v3", "score": 88},
+                                      document_id=document_id, url="https://maps.test/old")
+            failed = browser_evidence.Capture("failed", None,
+                                              {"panorama": False, "camera_errors": ["画布超时"]},
+                                              "https://maps.test/new", "sample", "街景画布未加载")
+            context = address_evidence._context(store, owner, number)
+            with patch.object(address_evidence, "_browser_capture", return_value=failed), \
+                    patch.object(SESSION, "run", side_effect=asyncio.run):
+                status, version = address_evidence._capture_one(store, number, "street_view", context)
+            self.assertEqual(status, "needs_review")
+            with store.db() as db:
+                row = db.execute("SELECT status,document_id,metadata_json FROM address_evidence_versions WHERE id=?",
+                                 (version,)).fetchone()
+            self.assertEqual(row["status"], "needs_review")
+            self.assertEqual(row["document_id"], document_id)
+            self.assertTrue(json.loads(row["metadata_json"])["preserved_previous"])
+
     def test_versions_stay_historical_and_only_latest_is_exported(self):
         with temporary_directory() as directory:
             store, owner, first_number = self.make(directory)

@@ -35,6 +35,9 @@ class StreetTests(TestCase):
         front = camera.aim(actual, target)
         self.assertEqual(front.heading, 0)
         self.assertTrue(camera.aligned(actual, front))
+        # Google reloads can round the same pano by a few metres/degrees.
+        self.assertTrue(camera.aligned(actual._replace(lat=actual.lat + 0.00004,
+                                                       heading=(actual.heading + 8) % 360), front))
         self.assertFalse(camera.aligned(actual._replace(pano="bad"), front))
         self.assertIsNone(camera.aim(actual, actual[:2]))
         self.assertIsNone(camera.aim(actual, (35, -118.2)))

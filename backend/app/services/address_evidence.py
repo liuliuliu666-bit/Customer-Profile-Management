@@ -964,6 +964,34 @@ def _capture_stopped(store, context):
             (context["capture_item_id"], context["capture_owner"])).fetchone()
 
 
+def _preserved_street_failure(store, number, metadata, reason):
+    """在重采失败时保留上一张有效主图，同时把本次失败留给人工复核。
+
+    外站的短暂限流、机位漂移或画布加载失败不应抹掉已经取得的证据。
+    失败版本仍会成为最新版本，便于展示本次诊断，但沿用旧文档和 URL。
+    """
+    with store.db() as db:
+        previous = db.execute(
+            """SELECT id,document_id,url,metadata_json FROM address_evidence_versions
+               WHERE case_no=? AND kind='street_view' AND status='succeeded'
+                 AND invalid=0 AND document_id IS NOT NULL
+               ORDER BY id DESC LIMIT 1""", (number,)).fetchone()
+    if not previous:
+        return None
+    try:
+        old_meta = json.loads(previous["metadata_json"] or "{}")
+    except (TypeError, ValueError):
+        old_meta = {}
+    merged = {**old_meta, **(metadata or {}),
+              "preserved_previous": True,
+              "previous_version_id": previous["id"]}
+    return {
+        "status": "needs_review", "metadata": merged,
+        "url": previous["url"] or "", "document_id": previous["document_id"],
+        "error": reason or "本次重采失败，已保留上一张有效街景",
+    }
+
+
 def _capture_one(store, number, kind, context):
     if kind == "street_view":
         with store.db() as db:
@@ -1019,9 +1047,15 @@ def _capture_one(store, number, kind, context):
         except Exception as error:
             if _capture_stopped(store, context):
                 return "cancelled", None
+            failure_meta = {"error_type": type(error).__name__}
+            preserved = _preserved_street_failure(store, number, failure_meta, str(error)) \
+                if kind == "street_view" else None
             version = _version(
-                store, number, kind, "failed", query,
-                metadata={"error_type": type(error).__name__}, error=str(error)[:1000],
+                store, number, kind, preserved["status"] if preserved else "failed", query,
+                metadata=preserved["metadata"] if preserved else failure_meta,
+                url=preserved["url"] if preserved else "",
+                document_id=preserved["document_id"] if preserved else None,
+                error=preserved["error"] if preserved else str(error)[:1000],
                 started=started, attempts=attempt)
             if kind == "subject_verification":
                 break
@@ -1053,9 +1087,18 @@ def _capture_one(store, number, kind, context):
             kind == "street_view" and result.status == "failed"
             and result.reason in STREET_VIEW_REVIEW_REASONS
         ) else result.status
+        preserved = None
+        if kind == "street_view" and status == "failed":
+            preserved = _preserved_street_failure(store, number, metadata, result.reason)
+            if preserved:
+                status = preserved["status"]
+                metadata = preserved["metadata"]
+                result.url = preserved["url"]
+                document_id = preserved["document_id"]
         version = _version(store, number, kind, status, result.query,
-                           metadata=metadata, url=result.url, document_id=document_id,
-                           error=result.reason, started=started, attempts=attempt)
+                           metadata=metadata, url=preserved["url"] if preserved else result.url,
+                           document_id=document_id, error=preserved["error"] if preserved else result.reason,
+                           started=started, attempts=attempt)
         if status != "failed":
             return status, version
         if kind == "subject_verification":

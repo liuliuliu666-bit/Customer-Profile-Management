@@ -817,6 +817,9 @@ async def _target_shot(page, view, target, pitch):
         rect = await _street_canvas(page)
         if not rect or not street_camera.aligned(actual, view):
             failure = "全景画布缺失" if not rect else "全景机位或方向不符"
+            if actual and view:
+                failure += (f"（距离 {street_camera.metres(actual, view):.1f} 米，"
+                            f"方向差 {abs(street_camera.delta(actual.heading, view.heading)):.1f}°）")
             continue
         shot = await _panorama_screenshot(page, rect)
         failure = "截图时方向变化或画面空白"

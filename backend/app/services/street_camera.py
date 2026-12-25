@@ -12,6 +12,13 @@ class Camera(NamedTuple):
     pano: str
 
 
+# Google Maps may round the returned camera position and heading after a
+# reload.  A small drift is still the same usable street-view frame; rejecting
+# it made re-collection fail even when the building was plainly visible.
+MAX_ALIGNED_DISTANCE_METRES = 8
+MAX_ALIGNED_HEADING_DEGREES = 12
+
+
 def pin(url):
     """仅采用地点详情中的唯一地址标记，排除路线和搜索结果。"""
     path = urlsplit(url).path
@@ -75,8 +82,9 @@ def side_camera(front, target, side, actual):
 
 
 def aligned(actual, wanted):
-    return bool(actual and actual.pano == wanted.pano and metres(actual, wanted) <= 3
-                and abs(delta(actual.heading, wanted.heading)) <= 3)
+    return bool(actual and wanted and actual.pano == wanted.pano
+                and metres(actual, wanted) <= MAX_ALIGNED_DISTANCE_METRES
+                and abs(delta(actual.heading, wanted.heading)) <= MAX_ALIGNED_HEADING_DEGREES)
 
 
 def url(point, target=None, pitch=6):
