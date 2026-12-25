@@ -13,6 +13,7 @@ test("Smarty keeps the original evidence separately from the downloadable delive
 
 test("street view distinguishes unmatched places before missing street entry", () => {
   assert.match(addressSource, /metadata\.place_matched === false[\s\S]*地图地点未匹配[\s\S]*v-else-if="[^"]*metadata\.street_entry === false/);
+  assert.match(addressSource, /group\.latest\.document_id && group\.latest\.metadata\.panorama === true &&\s*!group\.latest\.metadata\.street_rule">旧版街景/);
 });
 
 test("address review is in the shared menu for every signed-in role", () => {

@@ -155,6 +155,10 @@
 
 ### 街景网络隔离
 
+Google 地点核对按街道名称中的位置区分 Doctor 和 Drive，兼容州内常见道路后缀、方向缩写和套间省略。
+保留门牌、城市、州和邮编约束。无全景附件时不提示旧版街景。验收见
+`test_browser_session.py` 的地址缩写及加州公路用例和 `bond-address-review.test.mjs`。
+
 街景采集可使用独立浏览器上下文与认证隧道。其他核验站点沿用原出口。
 验收见 [地址核验](address-evidence.md#google-街景专用隧道) 和 `backend/tests/test_maps_tunnel.py`。
 

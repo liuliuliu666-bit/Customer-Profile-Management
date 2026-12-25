@@ -792,6 +792,26 @@ class BrowserChallengeTest(TestCase):
         self.assertEqual(mismatch.status, "failed")
         self.assertIn("主体名不匹配", mismatch.reason)
 
+    def test_map_abbreviations_preserve_address_and_locality(self):
+        matches = browser_evidence.map_body_matches
+        address = dict(street="123 DOCTOR SAMPLE BOULEVARD STE 4", city="TEST CITY",
+                       state="CA", zipcode="90000-1234")
+        line = "123 Dr. Sample Blvd, Test City, CA 90000, USA"
+        self.assertTrue(matches("Saved\nBuilding\n" + line, address))
+        self.assertTrue(matches(line.replace("Blvd, ", "Blvd\n"), address))
+        self.assertTrue(matches(line.replace("Dr.", "Doctor"), dict(address, street="123 DR SAMPLE BLVD")))
+        for old, new in (("123", "9123"), ("123", "123A"), ("Sample", "Other"), ("Dr.", "Drive"),
+                         ("Blvd", "Rd"), ("Test City", "Other City"), ("CA", "NV"),
+                         ("90000", "90001"), ("90000", "900001"), (", Test City", "\nSaved\nTest City")):
+            self.assertFalse(matches(line.replace(old, new), address), (old, new))
+        self.assertFalse(matches("123 Dr Sample Blvd\n456 Main St, Test City, CA 90000", address))
+        self.assertTrue(matches("123 N Sample Dr, Test City, CA 90000",
+                                dict(address, street="123 NORTH SAMPLE DRIVE")))
+        self.assertFalse(matches("123 N Sample Dr, Test City, CA 90000",
+                                 dict(address, street="123 NORTH SAMPLE DOCTOR")))
+        self.assertTrue(matches("123 Sample Ave, Test City, CA 90000",
+                                dict(address, street="123 SAMPLE AVENUE #7")))
+
     def test_california_highway_requires_one_complete_place(self):
         address = {"street": "123 HIGHWAY 987 STE 9 FL 2", "city": "SAMPLE CITY",
                    "state": "CA", "zipcode": "90000"}

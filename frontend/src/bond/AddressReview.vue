@@ -1369,7 +1369,7 @@ onBeforeUnmount(() => {
                     · {{ group.latest.metadata.selected_from ? "人工选图" : group.latest.manual ? "人工补图" : "站点采集" }}
                   </p>
                   <p v-if="group.kind === 'street_view' && group.latest.metadata.place_matched === false"
-                    class="address-missing">地图地点未匹配，请打开原文核对门牌、街道和邮编。</p>
+                    class="address-missing">地图地点未匹配，请打开原文核对门牌、街道、城市、州和邮编。</p>
                   <p v-else-if="group.kind === 'street_view' && group.latest.metadata.street_entry === false"
                     class="address-missing">未能打开街景入口，请重试街景或打开原文核对。</p>
                   <p v-else-if="group.latest.error" class="address-missing">{{ group.latest.error }}</p>
@@ -1400,7 +1400,8 @@ onBeforeUnmount(() => {
                     {{ group.latest.manual ? "人工主图" : "默认主图 · 最高分" }} · 导出使用此图
                     <span v-if="group.latest.status === 'needs_review'">，楼栋仍需核对</span>
                   </p>
-                  <small v-if="!group.latest.manual && !group.latest.metadata.street_rule">旧版街景未经建筑复核，重采通过后可导出。</small>
+                  <small v-if="!group.latest.manual && group.latest.document_id && group.latest.metadata.panorama === true &&
+                    !group.latest.metadata.street_rule">旧版街景未经建筑复核，重采通过后可导出。</small>
                   <details v-if="streetCandidates(group.latest).length" :open="group.latest.status !== 'succeeded'">
                     <summary>已拍到 {{ streetCandidates(group.latest).length }} 张街景，点击图片可放大</summary>
                     <div class="street-options">

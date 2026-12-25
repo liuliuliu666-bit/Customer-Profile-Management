@@ -21,6 +21,7 @@ from PIL import Image, ImageDraw, ImageFont, ImageOps
 
 from backend.app.services import smarty, street_camera, street_quality
 from backend.app.services import subject_verification
+from backend.app.services.extractors._normalize import STREET_ABBR
 from backend.app.services.provider_guard import CircuitOpen, ThrottleCircuit
 from backend.app.services.browser_session import (
     NeedsHuman, NeedsNetwork, SiteBusy, challenge_state, human_pause, oc_result_ready, prepare_page, type_like_user,
@@ -590,7 +591,7 @@ def _text_key(value):
 
 def _base_street_key(value):
     """Google 地点标题通常不显示套间号，比对时只保留门牌和街道。"""
-    key = re.sub(r"(?:^|\s)#\s*[a-z0-9-]+\b.*$", "", _text_key(value))
+    key = _text_key(re.split(r"(?:^|\s)#\s*[\w-]+", value or "", maxsplit=1)[0])
     return re.sub(
         r"\b(?:apt|ste|suite|unit|fl|floor|rm|room)\b\s+[a-z0-9-]+\b.*$",
         "", key).strip()
@@ -612,15 +613,45 @@ def _california_highway_matches(body, address):
                for line in (body or "").splitlines())
 
 
+def _map_street_key(street):
+    """仅标准化地图街道，Dr 在街名前可代表 Doctor，在街尾才按 Drive 处理。"""
+    words = _base_street_key(street).upper().split()
+    if len(words) < 3:
+        return words
+    directions = {"N", "S", "E", "W", "NE", "NW", "SE", "SW"}
+    for pos in (1, -1):
+        short = STREET_ABBR.get(words[pos])
+        if short in directions:
+            words[pos] = short
+    suffix = len(words) - 2 if words[-1] in directions else len(words) - 1
+    if suffix > 1:
+        words[suffix] = STREET_ABBR.get(words[suffix], words[suffix])
+    start = 2 if words[1] in directions else 1
+    if start + 1 < suffix and words[start] == "DOCTOR":
+        words[start] = "DR"
+    return words
+
+
 def map_body_matches(body, address):
-    if _california_highway_matches(body, address):
+    """地点须含完整门牌、街道和同一城市州邮编，仅允许地点卡的相邻两行。"""
+    parts = smarty.address_components(address.get("value") or "")
+    parts.update({key: address[key] for key in parts if address.get(key)})
+    parts["zipcode"] = parts["zipcode"].split("-")[0]
+    if not smarty.complete(parts) or not re.fullmatch(r"\d{5}", parts["zipcode"]):
+        return False
+    if _california_highway_matches(body, parts):
         return True
-    body = _text_key(body)
-    full = _text_key(address.get("value"))
-    street = _base_street_key(address.get("street"))
-    zipcode = _text_key(address.get("zipcode"))
-    return bool((full and full in body) or
-                (street and street in body and zipcode and zipcode in body))
+    expected = _map_street_key(parts["street"])
+    locality = _text_key(f"{parts['city']} {parts['state']} {parts['zipcode']}")
+    tail = re.compile(r"(?:^| )" + re.escape(locality) + r"(?![a-z0-9])")
+    previous = ""
+    for line in (body or "").splitlines():
+        key = _text_key(line)
+        match = tail.search(key)
+        if match and _map_street_key(key[:match.start()] or previous) == expected:
+            return True
+        previous = key
+    return False
 
 
 async def _street_canvas(page):
