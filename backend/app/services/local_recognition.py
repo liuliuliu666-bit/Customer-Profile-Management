@@ -221,6 +221,35 @@ def _person_sources_corroborate(hard_groups, support_groups):
     return len(supported) == 1
 
 
+def _restore_holder_spacing(core, blocked, sheet_officer):
+    """仅凭地址表完整拼写和独立税务责任人共同佐证，恢复证件名中的空格。
+
+    返回修正后的姓名或空串。拒绝多候选、被拦截证据、缩写猜测和姓氏变化。
+    """
+    if any(blocked.get(key) or len(core.get(key, ())) != 1
+           for key in ("holder", "responsible_party")):
+        return ""
+    parts = sheet_officer.split() if sheet_officer else []
+    if len(parts) < 3 or not all(part.isascii() and part.isalpha() for part in parts):
+        return ""
+    given, *middle, surname = parts
+    party = _person_key(core["responsible_party"][0][1])
+    if party not in {(given.upper(), surname.upper()), tuple(part.upper() for part in parts)}:
+        return ""
+    holder = core["holder"][0][1].split()
+    if len(holder) != 2 or holder[1].casefold() != surname.casefold():
+        return ""
+    if holder[0].casefold() != (given + "".join(middle)).casefold():
+        return ""
+    # 只插入空格，保留证件大小写和原始 OCR 引用。
+    offset = 0
+    restored = []
+    for part in parts[:-1]:
+        restored.append(holder[0][offset:offset + len(part)])
+        offset += len(part)
+    return " ".join([*restored, holder[1]])
+
+
 def _company_identity_resolution(core, blocked, sheet_officer=""):
     """Resolve legal-person evidence without letting one noisy role field block all.
 
@@ -610,10 +639,10 @@ cache_backfill 仅用于离线历史重算：旧类型只提示核对范围，�
         def passport_holders(entry):
             doc, _, fields, _ = entry
             if holder := demo.mrz_holder(rows_by_id[doc["id"]]):
-                return {holder[0]}
+                return {holder[0].casefold()}
             values = set()
             if fields.get("holder"):
-                values.add(fields["holder"][0])
+                values.add(fields["holder"][0].casefold())
             return values
 
         note = None
@@ -702,6 +731,15 @@ cache_backfill 仅用于离线历史重算：旧类型只提示核对范围，�
     core, blocked, role_notes, absent = case_core_fields.extract(
         materials, rows_by_id, core_classification,
         [logical] if logical else identities if not conflict else [], today, owner_ids=owner_ids)
+    if not conflict and (restored := _restore_holder_spacing(core, blocked, sheet_officer)):
+        doc, _, *evidence = core["holder"][0]
+        core["holder"][0] = (doc, restored, *evidence)
+        candidates["holder"] = [
+            (source, restored if source["id"] == doc["id"] else value, refs, rule)
+            for source, value, refs, rule in candidates["holder"]
+        ]
+        checks.append(issue("holder_spacing_restored",
+                            "证件名与中间名粘连，已按地址表和税务责任人核对并补空格", "officer.name"))
     identity_resolution = _company_identity_resolution(core, blocked, sheet_officer)
     identity_company_conflict = identity_resolution["conflict"]
     if identity_resolution["corroborated"]:
@@ -719,7 +757,7 @@ cache_backfill 仅用于离线历史重算：旧类型只提示核对范围，�
     for doc, value, refs, *_ in core.get("holder", []):
         if core_keys == {"holder"} and back_text_fallback:
             continue
-        if not any(item[1] == value for item in candidates["holder"]):
+        if not any(field_confidence.equivalent("holder", item[1], value) for item in candidates["holder"]):
             candidates["holder"].append((doc, value, refs, "aamva_layout"))
     for doc, value, refs, *_ in core.get("issue", []):
         if not any(item[1] == value for item in candidates["issue"]):

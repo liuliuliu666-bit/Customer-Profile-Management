@@ -323,6 +323,17 @@ class CompanySubjectTest(TestCase):
         self.assertEqual([item["fields"][1]["value"] for item in details], names)
         self.assertTrue(all(item["fields"][0]["value"] == "SAMPLE LLC" for item in details))
 
+    def test_joined_given_names_require_exact_independent_support(self):
+        core = {"holder": [("id", "AveryLee SAMPLE")],
+                "responsible_party": [("tax", "AVERY Sample MBR")]}
+        restore = recognition._restore_holder_spacing
+        self.assertEqual(restore(core, {}, "avery LEE sample"), "Avery Lee SAMPLE")
+        for sheet in ("", "Avery L Sample", "Avery Lea Sample", "Avery Lee Stone", "Lee Avery Sample"):
+            self.assertFalse(restore(core, {}, sheet))
+        self.assertFalse(restore(core, core, "Avery Lee Sample"))
+        for parties in ([], [("tax", "Blake Sample")], core["responsible_party"] * 2):
+            self.assertFalse(restore(dict(core, responsible_party=parties), {}, "Avery Lee Sample"))
+
     def test_company_name_waits_for_legal_person_consistency(self):
         """章程/EIN给出的公司名不能越过法人证件与税务责任人的冲突。"""
         tax = ["INTERNAL REVENUE SERVICE", "EIN: 99-0012345", "EXAMPLE TERRACE SERVICES LLC",
@@ -356,6 +367,16 @@ class CompanySubjectTest(TestCase):
         self.assertFalse(any(item["code"] == "company_identity_conflict" for item in checks))
         self.assertEqual(found["company.name"]["value"], "EXAMPLE TERRACE SERVICES LLC")
         self.assertEqual(found["officer.name"]["value"], "AVERY MARIE SAMPLE")
+
+        texts[1]["rows"][3][0] = "AVERY SAMPLE SOLE MBR"
+        texts[3]["rows"][1][0] = "FN AVERYMARIE"
+        texts[2]["rows"][2][0] = "ENTITY NAME: Example Terrace Services LLC"
+        fields, checks, _ = recognition.extract_case(
+            docs, texts, today=date(2026, 12, 4), sheet_officer="Avery Marie Sample")
+        found = {field["key"]: field for field in fields}
+        self.assertEqual(found["company.name"]["value"].upper(), "EXAMPLE TERRACE SERVICES LLC")
+        self.assertEqual(found["officer.name"]["value"], "AVERY MARIE SAMPLE")
+        self.assertIn("holder_spacing_restored", [item["code"] for item in checks])
 
     def test_role_confusion_with_subject_name_waits_for_review(self):
         """收件人或代理栏与公司主体同名时转人工复核，并给出具体原因。"""
@@ -674,6 +695,19 @@ class PassportMrzLayoutTest(TestCase):
         self.assertEqual(documents[1]["passport_pair"], "matched")
         self.assertEqual(documents[2]["passport_pair"], "matched")
         self.assertFalse(any(check["code"] == "identity_conflict" for check in checks))
+
+    def test_passport_pair_ignores_holder_case(self):
+        original = recognition.demo.mrz_holder
+
+        def mixed_case(rows):
+            result = original(rows)
+            if result and len(rows) <= 3:
+                return result[0].title(), result[1]
+            return result
+
+        with patch.object(recognition.demo, "mrz_holder", mixed_case):
+            _, _, documents = self.extract_pair(self.mrz_only_rows())
+        self.assertEqual(documents[2]["passport_pair"], "matched")
 
     def test_blank_passport_back_is_preserved_as_supplement(self):
         fields, checks, documents = self.extract_pair([], back_name="护照_02_封底.jpg")
