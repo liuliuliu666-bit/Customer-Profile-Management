@@ -97,6 +97,9 @@ class PortraitAssessmentTest(TestCase):
         self.assertEqual(self.detect([], rotated=[face]), "strong")
         self.assertEqual(self.detect([face, (182, 122, 40, 40, .95)]), "strong")
         self.assertEqual(self.detect([face, (320, 120, 50, 60, .98)]), "group")
+        rotated = [(180, 120, 40, 40, .82), (320, 120, 50, 60, .70)]
+        self.assertEqual(self.detect([face], rotated=rotated), "strong")
+        self.assertEqual(self.detect(rotated, rotated=[(180, 120, 40, 40, .82)]), "group")
         self.assertEqual(self.detect([(180, 120, 40, 40, .89)]), "review")
         self.assertEqual(self.detect([(5, 10, 100, 100, .75)]), "close")
         for box in [(180, 120, 39, 40, .99), (5, 120, 40, 40, .98), (175, 400, 50, 60, .98)]:

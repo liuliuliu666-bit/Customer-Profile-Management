@@ -80,27 +80,27 @@ def _yunet_signal(cv, image, directory):
                 boxes.append((x + left, y + top, w, h, float(item[-1])))
         return _merge_overlapping_faces(boxes)
 
-    best = "none"
-    weak = None
+    # 同一张单人照旋转后可能多出弱误检框。沿用最高置信方向，同分时优先保留合照证据。
+    best = None
+    best_score = None
     for rotation in range(4):
         frame = _rotate_image(bgr, rotation)
         faces = detect(frame)
-        if len(faces) > 1:
-            return "group"
         if not faces:
             continue
-        decision = _face_decision(faces[0], frame.shape[1], frame.shape[0])
-        if decision == "strong":
-            best = decision
-        elif decision == "close" and best != "strong":
-            best = decision
-        elif decision == "review" and (weak is None or faces[0][-1] > weak[1][-1]):
-            weak = (frame, faces[0])
-    if best != "none":
-        return best
+        score = (max(face[-1] for face in faces), len(faces))
+        if best_score is None or score > best_score:
+            best_score, best = score, (frame, faces)
+    frame, faces = best or (bgr, [])
+    if len(faces) > 1:
+        return "group"
+    prior = faces[0] if faces else None
+    if prior:
+        decision = _face_decision(prior, frame.shape[1], frame.shape[0])
+        if decision != "review":
+            return decision
 
     # 局部图坐标必须回投原图，放大本身不能使远处小脸达标。
-    frame, prior = weak or (bgr, None)
     height, width = frame.shape[:2]
     left, top = width // 10, height // 12
     crop = frame[top:height - top, left:width - left]
