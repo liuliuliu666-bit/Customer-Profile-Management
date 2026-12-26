@@ -176,6 +176,12 @@ OpenCorporates 的 Google 验证组件支持独立网络通道，主站直连并
 Smarty 增加按历史回执生成和下载的投递简图，完整核验图保留。
 见 [接管与简图说明](address-evidence.md#opencorporates-验证资源与-smarty-投递简图)。
 
+### 法人照片与护照补页
+
+`local_recognition` 在推断无文字护照补页前调用 `sorting_photos`。YuNet 对人脸占画面 4% 以上的近景沿用原规则。
+竖版图中仅有一个占比至少 1.5%、宽高均至少 24 像素的候选脸时，若检测置信度至少 0.90、脸中心横向位于 25% 至 75%、纵向位于 15% 至 60%，也可归为人物照片。
+证件和正文排除规则、Haar 回退阈值、证件归属与跨档关联规则不变。历史档案需重新识别。验收见 `test_sorting_photos.py` 和 `test_local_recognition.py`。
+
 ### 法人姓名与公司名确认
 
 同档税务责任人、持证人、地址表法人及同名公司跨档核对均使用 `legal_person_name`。

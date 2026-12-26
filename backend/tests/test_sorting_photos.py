@@ -105,6 +105,30 @@ class PortraitAssessmentTest(TestCase):
         self.assertEqual(len(faces), 1)
         self.assertEqual(tuple(faces[0][:2]), (20.0, 20.0))
 
+    def test_yunet_relaxes_only_centered_single_portraits(self):
+        import numpy as np
+        # 400 × 500 画面，50 × 60 恰为 1.5%。模拟同一朝向的检测结果。
+        face = (175, 120, 50, 60, .90)
+
+        def detect(boxes, width=400, height=500):
+            results = iter([boxes, [], [], []])
+            detector = SimpleNamespace(setInputSize=lambda size: None,
+                                       detect=lambda image: (None, next(results)))
+            cv = SimpleNamespace(FaceDetectorYN=SimpleNamespace(create=lambda *args: detector),
+                                 COLOR_RGB2BGR=0, cvtColor=lambda image, code: image)
+            return sorting_photos._yunet_dominant_faces(
+                cv, np.zeros((height, width, 3), dtype=np.uint8), Path("."))
+
+        self.assertEqual(detect([face]), [face[:4]])
+        self.assertFalse(detect([face], 500, 400))
+        for boxes in ([(175, 120, 49, 60, .99)], [(175, 120, 50, 60, .89)],
+                      [(20, 120, 50, 60, .98)], [(175, 400, 50, 60, .98)],
+                      [face, (320, 120, 50, 60, .98)]):
+            with self.subTest(boxes=boxes):
+                self.assertFalse(detect(boxes))
+        self.assertEqual(len(detect([face, (177, 122, 50, 60, .94)])), 1)
+        self.assertEqual(len(detect([(5, 10, 100, 100, .75)], 500, 400)), 1)
+
     def test_haar_detection_uses_finer_scale_for_small_or_tilted_faces(self):
         calls = []
         class FakeClassifier:
@@ -119,7 +143,7 @@ class PortraitAssessmentTest(TestCase):
         with patch.object(sorting_photos, "image_for_face", return_value=np.zeros((20, 20, 3), dtype=np.uint8)), \
                 patch.object(sorting_photos, "_model_directory", return_value=None), \
                 patch.object(sorting_photos, "_haar_dominant_faces", return_value=[(1, 1, 4, 4)]):
-            self.assertTrue(sorting_photos.has_person_photo(Path("portrait.png")))
+            self.assertTrue(sorting_photos.has_person_photo(Path("portrait.PNG")))
 
     def test_overlapping_same_face_boxes_are_merged_before_group_check(self):
         faces = [(10, 10, 100, 100), (18, 12, 102, 104), (320, 200, 100, 100)]

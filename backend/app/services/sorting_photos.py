@@ -10,6 +10,7 @@ MIN_SCORE = 0.60
 MIN_MARGIN = 0.12
 FACE_DETECTOR_MODEL = "face_detection_yunet_2023mar.onnx"
 FACE_AREA_RATIO = .04
+PORTRAIT_FACE_AREA_RATIO = .015
 PORTRAIT_LABEL = re.compile(r"法人照片|人像|证件照|照片|photo_|selfie", re.I)
 # 照片背景、水印可以带少量文字；出现整份证件或业务表单的证据时仍让正文规则优先。
 DOCUMENT_TEXT = re.compile(
@@ -52,6 +53,19 @@ def _rotate_image(image, rotation):
     return np.ascontiguousarray(np.rot90(image, rotation))
 
 
+def _portrait_candidates(candidates, width, height):
+    """保留近景规则。竖版半身照仅放宽高置信居中单脸，边缘第二人也参与合照排除。"""
+    area = width * height
+    close = [face for face in candidates if face[2] * face[3] >= area * FACE_AREA_RATIO]
+    if close or height <= width or len(candidates) != 1:
+        return close
+    x, y, w, h, confidence = candidates[0]
+    if (confidence >= .90 and .25 <= (x + w / 2) / width <= .75
+            and .15 <= (y + h / 2) / height <= .60):
+        return candidates
+    return []
+
+
 def _yunet_dominant_faces(cv, image, directory):
     """优先按 YuNet 置信度选择方向，再以主脸数量和面积打破同分。"""
     detector = cv.FaceDetectorYN.create(
@@ -75,7 +89,7 @@ def _yunet_dominant_faces(cv, image, directory):
         for item in faces:
             x, y, face_width, face_height = [float(value) for value in item[:4]]
             confidence = float(item[-1])
-            if min(face_width, face_height) < 24 or face_width * face_height < area * FACE_AREA_RATIO:
+            if min(face_width, face_height) < 24 or face_width * face_height < area * PORTRAIT_FACE_AREA_RATIO:
                 continue
             candidates.append((max(0.0, x), max(0.0, y), face_width, face_height, confidence))
         if not candidates:
@@ -88,6 +102,9 @@ def _yunet_dominant_faces(cv, image, directory):
                                   if _face_iou(box, item[:4]) >= .95), default=.0)
                 merged.append((*box, confidence))
             candidates = merged
+        candidates = _portrait_candidates(candidates, width, height)
+        if not candidates:
+            continue
         max_confidence = max(item[4] for item in candidates)
         max_area = max(item[2] * item[3] for item in candidates)
         score = (max_confidence, len(candidates), max_area, -rotation)
@@ -202,7 +219,7 @@ def image_for_face(path, page=1):
 def has_person_photo(path, model_dir=None):
     """检测单张近景人脸；优先 YuNet，未部署模型时回退 Haar。"""
     path = Path(path)
-    if path.suffix not in IMAGE_TYPES:
+    if path.suffix.lower() not in IMAGE_TYPES:
         return False
     try:
         import cv2
