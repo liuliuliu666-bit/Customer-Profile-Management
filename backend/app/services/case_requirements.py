@@ -54,6 +54,11 @@ def summarize(documents, active, address, validations=None):
     missing = [label for kind, label in REQUIRED.items()
                if not kinds.intersection(REQUIRED_EVIDENCE.get(kind, (kind,)))]
     review = []
+    # 人工改判为其他材料后不再沿用旧的疑似照片信号。
+    if "person_photo" not in kinds and any(
+            doc.get("portrait_review") and not doc.get("reviewed_type") for doc in primary):
+        missing.remove(REQUIRED["person_photo"])
+        review.append("法人照片待确认")
     passports = [doc for doc in primary if doc.get("doc_type") == "passport"]
     if not kinds.intersection({"license", "passport"}):
         if kinds.intersection({"license_back", "identity_uncertain"}):

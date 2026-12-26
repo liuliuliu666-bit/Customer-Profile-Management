@@ -10,7 +10,7 @@ MIN_SCORE = 0.60
 MIN_MARGIN = 0.12
 FACE_DETECTOR_MODEL = "face_detection_yunet_2023mar.onnx"
 FACE_AREA_RATIO = .04
-PORTRAIT_FACE_AREA_RATIO = .015
+PORTRAIT_FACE_AREA_RATIO = .008
 PORTRAIT_LABEL = re.compile(r"法人照片|人像|证件照|照片|photo_|selfie", re.I)
 # 照片背景、水印可以带少量文字；出现整份证件或业务表单的证据时仍让正文规则优先。
 DOCUMENT_TEXT = re.compile(
@@ -53,70 +53,73 @@ def _rotate_image(image, rotation):
     return np.ascontiguousarray(np.rot90(image, rotation))
 
 
-def _portrait_candidates(candidates, width, height):
-    """保留近景规则。竖版半身照仅放宽高置信居中单脸，边缘第二人也参与合照排除。"""
-    area = width * height
-    close = [face for face in candidates if face[2] * face[3] >= area * FACE_AREA_RATIO]
-    if close or height <= width or len(candidates) != 1:
-        return close
-    x, y, w, h, confidence = candidates[0]
-    if (confidence >= .90 and .25 <= (x + w / 2) / width <= .75
-            and .15 <= (y + h / 2) / height <= .60):
-        return candidates
-    return []
+def _face_decision(face, width, height):
+    """按原图比例判断，较弱的单脸仅提示人工复核，不参与照片归属。"""
+    x, y, w, h, score = face
+    if w * h >= width * height * FACE_AREA_RATIO:
+        return "strong" if score >= .90 else "close"
+    if .15 <= (x + w / 2) / width <= .85 and .10 <= (y + h / 2) / height <= .75:
+        return "strong" if score >= .90 else "review"
+    return "none"
 
 
-def _yunet_dominant_faces(cv, image, directory):
-    """优先按 YuNet 置信度选择方向，再以主脸数量和面积打破同分。"""
+def _yunet_signal(cv, image, directory):
+    """四向检测仅保留单人。弱信号或漏检时最多放大重试一次，不能裁掉合照中的其他人。"""
     detector = cv.FaceDetectorYN.create(
         str(directory / FACE_DETECTOR_MODEL), "", (320, 320), .65, .3, 5000)
     bgr = cv.cvtColor(image, cv.COLOR_RGB2BGR)
-    height, width = bgr.shape[:2]
-    area = max(1, width * height)
-    best = []
-    best_score = None
+    area = image.shape[0] * image.shape[1]
+
+    def detect(frame, left=0, top=0, scale=1):
+        detector.setInputSize((frame.shape[1], frame.shape[0]))
+        _, faces = detector.detect(frame)
+        boxes = []
+        for item in (() if faces is None else faces):
+            x, y, w, h = (float(value) / scale for value in item[:4])
+            if min(w, h) >= 24 and w * h >= area * PORTRAIT_FACE_AREA_RATIO:
+                boxes.append((x + left, y + top, w, h, float(item[-1])))
+        return _merge_overlapping_faces(boxes)
+
+    best = "none"
+    weak = None
     for rotation in range(4):
-        rotated = _rotate_image(bgr, rotation)
-        height, width = rotated.shape[:2]
-        detector.setInputSize((width, height))
-        try:
-            _, faces = detector.detect(rotated)
-        except Exception:
+        frame = _rotate_image(bgr, rotation)
+        faces = detect(frame)
+        if len(faces) > 1:
+            return "group"
+        if not faces:
             continue
-        if faces is None or not len(faces):
-            continue
-        candidates = []
-        for item in faces:
-            x, y, face_width, face_height = [float(value) for value in item[:4]]
-            confidence = float(item[-1])
-            if min(face_width, face_height) < 24 or face_width * face_height < area * PORTRAIT_FACE_AREA_RATIO:
-                continue
-            candidates.append((max(0.0, x), max(0.0, y), face_width, face_height, confidence))
-        if not candidates:
-            continue
-        boxes = _merge_overlapping_faces([item[:4] for item in candidates])
-        if len(boxes) != len(candidates):
-            merged = []
-            for box in boxes:
-                confidence = max((item[4] for item in candidates
-                                  if _face_iou(box, item[:4]) >= .95), default=.0)
-                merged.append((*box, confidence))
-            candidates = merged
-        candidates = _portrait_candidates(candidates, width, height)
-        if not candidates:
-            continue
-        max_confidence = max(item[4] for item in candidates)
-        max_area = max(item[2] * item[3] for item in candidates)
-        score = (max_confidence, len(candidates), max_area, -rotation)
-        if best_score is None or score > best_score:
-            best = [item[:4] for item in candidates]
-            best_score = score
-    return best
+        decision = _face_decision(faces[0], frame.shape[1], frame.shape[0])
+        if decision == "strong":
+            best = decision
+        elif decision == "close" and best != "strong":
+            best = decision
+        elif decision == "review" and (weak is None or faces[0][-1] > weak[1][-1]):
+            weak = (frame, faces[0])
+    if best != "none":
+        return best
+
+    # 局部图坐标必须回投原图，放大本身不能使远处小脸达标。
+    frame, prior = weak or (bgr, None)
+    height, width = frame.shape[:2]
+    left, top = width // 10, height // 12
+    crop = frame[top:height - top, left:width - left]
+    zoom = cv.resize(crop, None, fx=1.5, fy=1.5)
+    faces = detect(zoom, left, top, 1.5)
+    if len(faces) > 1 or (prior and faces and _face_iou(prior, faces[0]) < .35):
+        return "group"
+    if faces:
+        decision = _face_decision(faces[0], width, height)
+        if decision == "strong":
+            return "strong"
+        if decision != "none":
+            return "review"
+    return "review" if prior else "none"
 
 
 def _face_iou(left, right):
-    ax, ay, aw, ah = left
-    bx, by, bw, bh = right
+    ax, ay, aw, ah = left[:4]
+    bx, by, bw, bh = right[:4]
     x1, y1 = max(ax, bx), max(ay, by)
     x2, y2 = min(ax + aw, bx + bw), min(ay + ah, by + bh)
     overlap = max(0, x2 - x1) * max(0, y2 - y1)
@@ -216,20 +219,23 @@ def image_for_face(path, page=1):
     return np.asarray(image)
 
 
-def has_person_photo(path, model_dir=None):
-    """检测单张近景人脸；优先 YuNet，未部署模型时回退 Haar。"""
-    path = Path(path)
-    if path.suffix.lower() not in IMAGE_TYPES:
-        return False
+def _face_signal(path, model_dir=None):
+    """只返回分类信号。未部署模型时沿用 Haar 近景规则，不以其结果放宽文字限制。"""
     try:
         import cv2
         image = image_for_face(path)
         directory = _model_directory(model_dir)
-        faces = _yunet_dominant_faces(cv2, image, directory) if directory else _haar_dominant_faces(cv2, image)
-        # 多张明显人脸的照片可能是合照，不直接作为法人单人人像自动归档。
-        return len(faces) == 1
+        if directory:
+            return _yunet_signal(cv2, image, directory)
+        return "close" if len(_haar_dominant_faces(cv2, image)) == 1 else "none"
     except Exception:
-        return False
+        return "none"
+
+
+def has_person_photo(path, model_dir=None):
+    """布尔接口仅接受可自动归类的单人照。"""
+    path = Path(path)
+    return path.suffix.lower() in IMAGE_TYPES and _face_signal(path, model_dir) in {"strong", "close"}
 
 
 def portrait_assessment(path, filename, rows, *, allow_unlabelled_text=True, model_dir=None):
@@ -258,17 +264,23 @@ def portrait_assessment(path, filename, rows, *, allow_unlabelled_text=True, mod
         return reject("license_signals")
     if rules.license_side(rows, filename, evidence_only=True)[0]:
         return reject("license_side")
-    if lines and not explicit_label:
-        # 允许背景或水印带少量文字；大段正文、表单词仍交由正文分类链路。
-        if len(lines) > 12 or len(text) > 400 or DOCUMENT_TEXT.search(text):
-            return reject("text_density")
-    if not has_person_photo(path, model_dir):
-        return reject("no_dominant_face")
+    # 背景招牌与水印可多行；证件栏、业务表单和地图截图优先排除。
+    if DOCUMENT_TEXT.search(text) or re.search(
+            r"\b(?:SURNAME|GIVEN NAMES?|DATE OF BIRTH|NATIONALITY|STREET VIEW|GOOGLE MAPS|SMARTY)\b", text):
+        return reject("document_signals")
+    dense = len(lines) > 12 or len(text) > 400
+    if len(lines) > 32 or len(text) > 600:
+        return reject("text_density")
+    signal = _face_signal(path, model_dir)
+    if signal == "review" or (dense and signal == "close"):
+        return reject("portrait_review")
+    if signal not in {"strong", "close"}:
+        return reject("text_density" if dense else "no_dominant_face")
     basis = ["single_dominant_face", "no_identity_signals"]
     if explicit_label:
         basis.insert(0, "explicit_filename")
     elif lines:
-        basis.append("short_background_text")
+        basis.append("background_text" if dense else "short_background_text")
     else:
         basis.append("no_text")
     return {

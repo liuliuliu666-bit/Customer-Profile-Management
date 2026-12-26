@@ -53,7 +53,7 @@ class SortingPhotosTest(TestCase):
 class PortraitAssessmentTest(TestCase):
     def test_random_name_with_short_text_can_be_a_portrait(self):
         rows = [SimpleNamespace(text="SAMPLE WATERMARK", page=1, location=1)]
-        with patch.object(sorting_photos, "has_person_photo", return_value=True):
+        with patch.object(sorting_photos, "_face_signal", return_value="strong"):
             result = sorting_photos.portrait_assessment(
                 Path("b49c9fc10d8d1a4370.jpg"), "b49c9fc10d8d1a4370.jpg", rows)
         self.assertTrue(result["is_portrait"])
@@ -61,13 +61,13 @@ class PortraitAssessmentTest(TestCase):
         self.assertGreaterEqual(result["confidence"], .86)
 
     def test_dense_text_and_identity_signals_do_not_become_portrait(self):
-        with patch.object(sorting_photos, "has_person_photo", return_value=True):
+        with patch.object(sorting_photos, "_face_signal", return_value="strong"):
             background = sorting_photos.portrait_assessment(
                 Path("random.jpg"), "random.jpg",
                 [SimpleNamespace(text=f"LINE {index}", page=1, location=index) for index in range(1, 7)])
             dense = sorting_photos.portrait_assessment(
                 Path("random.jpg"), "random.jpg",
-                [SimpleNamespace(text=f"LINE {index}", page=1, location=index) for index in range(1, 14)])
+                [SimpleNamespace(text=f"LINE {index}", page=1, location=index) for index in range(1, 34)])
             identity = sorting_photos.portrait_assessment(
                 Path("photo.jpg"), "photo.jpg",
                 [SimpleNamespace(text="SOCIAL SECURITY NUMBER", page=1, location=1)])
@@ -77,57 +77,50 @@ class PortraitAssessmentTest(TestCase):
         self.assertFalse(identity["is_portrait"])
         self.assertEqual(identity["reason"], "identity_signals")
 
-    def test_yunet_prefers_higher_confidence_orientation_and_keeps_group_face_count(self):
+    @staticmethod
+    def detect(boxes, retry=(), width=400, height=500, rotated=()):
         import numpy as np
-        class FakeDetector:
-            def __init__(self):
-                self.calls = 0
-            def setInputSize(self, _size):
-                pass
-            def detect(self, _image):
-                self.calls += 1
-                if self.calls == 1:
-                    return None, [[10, 10, 40, 40, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, .78]]
-                if self.calls == 2:
-                    return None, [[20, 20, 40, 40, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, .95]]
-                return None, []
-        class FakeFaceDetectorYN:
-            @staticmethod
-            def create(*_args, **_kwargs):
-                return FakeDetector()
-        class FakeCV:
-            COLOR_RGB2BGR = 0
-            FaceDetectorYN = FakeFaceDetectorYN
-            @staticmethod
-            def cvtColor(image, _code):
-                return image
-        faces = sorting_photos._yunet_dominant_faces(FakeCV, np.zeros((100, 100, 3), dtype=np.uint8), Path("."))
-        self.assertEqual(len(faces), 1)
-        self.assertEqual(tuple(faces[0][:2]), (20.0, 20.0))
+        results = iter([boxes, rotated, [], [], retry])
+        detector = SimpleNamespace(setInputSize=lambda size: None,
+                                   detect=lambda image: (None, next(results)))
+        cv = SimpleNamespace(FaceDetectorYN=SimpleNamespace(create=lambda *args: detector),
+                             COLOR_RGB2BGR=0, cvtColor=lambda image, code: image,
+                             resize=lambda image, *args, **kwargs: image)
+        return sorting_photos._yunet_signal(
+            cv, np.zeros((height, width, 3), dtype=np.uint8), Path("."))
 
-    def test_yunet_relaxes_only_centered_single_portraits(self):
-        import numpy as np
-        # 400 × 500 画面，50 × 60 恰为 1.5%。模拟同一朝向的检测结果。
-        face = (175, 120, 50, 60, .90)
+    def test_yunet_single_face_limits_and_group_veto(self):
+        # 400 × 500 图中 40 × 40 恰为 0.8%。
+        face = (180, 120, 40, 40, .90)
+        self.assertEqual(self.detect([face]), "strong")
+        self.assertEqual(self.detect([face], width=500, height=400), "strong")
+        self.assertEqual(self.detect([], rotated=[face]), "strong")
+        self.assertEqual(self.detect([face, (182, 122, 40, 40, .95)]), "strong")
+        self.assertEqual(self.detect([face, (320, 120, 50, 60, .98)]), "group")
+        self.assertEqual(self.detect([(180, 120, 40, 40, .89)]), "review")
+        self.assertEqual(self.detect([(5, 10, 100, 100, .75)]), "close")
+        for box in [(180, 120, 39, 40, .99), (5, 120, 40, 40, .98), (175, 400, 50, 60, .98)]:
+            self.assertEqual(self.detect([box]), "none")
 
-        def detect(boxes, width=400, height=500):
-            results = iter([boxes, [], [], []])
-            detector = SimpleNamespace(setInputSize=lambda size: None,
-                                       detect=lambda image: (None, next(results)))
-            cv = SimpleNamespace(FaceDetectorYN=SimpleNamespace(create=lambda *args: detector),
-                                 COLOR_RGB2BGR=0, cvtColor=lambda image, code: image)
-            return sorting_photos._yunet_dominant_faces(
-                cv, np.zeros((height, width, 3), dtype=np.uint8), Path("."))
+    def test_retry_uses_original_area_and_cannot_replace_another_face(self):
+        zoomed = (210, 120, 60, 60, .94)
+        self.assertEqual(self.detect([], [zoomed]), "strong")
+        self.assertEqual(self.detect([], [(210, 120, 50, 50, .99)]), "none")
+        self.assertEqual(self.detect([(180, 120, 40, 40, .78)], [zoomed]), "strong")
+        self.assertEqual(self.detect([(70, 120, 40, 40, .78)], [zoomed]), "group")
 
-        self.assertEqual(detect([face]), [face[:4]])
-        self.assertFalse(detect([face], 500, 400))
-        for boxes in ([(175, 120, 49, 60, .99)], [(175, 120, 50, 60, .89)],
-                      [(20, 120, 50, 60, .98)], [(175, 400, 50, 60, .98)],
-                      [face, (320, 120, 50, 60, .98)]):
-            with self.subTest(boxes=boxes):
-                self.assertFalse(detect(boxes))
-        self.assertEqual(len(detect([face, (177, 122, 50, 60, .94)])), 1)
-        self.assertEqual(len(detect([(5, 10, 100, 100, .75)], 500, 400)), 1)
+    def test_background_text_requires_strong_face_and_no_document_signals(self):
+        rows = [SimpleNamespace(text="CAFE", page=1, location=i) for i in range(26)]
+        for signal, expected in (("close", "portrait_review"), ("strong", "portrait")):
+            with patch.object(sorting_photos, "_face_signal", return_value=signal):
+                result = sorting_photos.portrait_assessment(Path("random.png"), "random.png", rows)
+                self.assertEqual(result["reason"], expected)
+        for label in ("GOOGLE MAPS", "STREET VIEW", "INVOICE", "DATE OF BIRTH"):
+            with patch.object(sorting_photos, "_face_signal") as detector:
+                result = sorting_photos.portrait_assessment(
+                    Path("photo.png"), "photo.png", [SimpleNamespace(text=label, page=1, location=1)])
+                self.assertFalse(result["is_portrait"])
+                detector.assert_not_called()
 
     def test_haar_detection_uses_finer_scale_for_small_or_tilted_faces(self):
         calls = []

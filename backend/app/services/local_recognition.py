@@ -15,7 +15,7 @@ from backend.app.services import legal_person_name
 from backend.app.services.extractors import legacy_identity
 from backend.app.services.image_reading import ProcessingLimit, UnreadableOriginal
 from backend.app.services.office_reading import OFFICE_MIME, read_office_lines
-from backend.app.services.sorting_photos import PORTRAIT_LABEL, portrait_material
+from backend.app.services.sorting_photos import portrait_assessment
 
 MAX_PAGES = 20
 MAX_PDF_PAGES = 50
@@ -166,7 +166,7 @@ def late_passport_front(rows, today):
 
 
 def face_model_directory(originals):
-    """定位仓库 .local/face-models；未部署时由 portrait_material 回退 Haar。"""
+    """定位仓库 .local/face-models；未部署时由 portrait_assessment 回退 Haar。"""
     if originals is None:
         return None
     base = Path(originals).resolve()
@@ -383,20 +383,17 @@ cache_backfill 仅用于离线历史重算：旧类型只提示核对范围，�
             if back["kind"] == "license_back":
                 kind = "license_back"
                 backs.append((doc, back))
-            elif (not cache_backfill and kind in ("other", "image_unclassified") and path is not None
-                  and portrait_material(path, doc["filename"], rows, allow_unlabelled_text=True,
-                                        model_dir=face_models)):
-                kind = "person_photo"
-                explicit = bool(PORTRAIT_LABEL.search(doc["filename"] or ""))
-                basis = ["single_dominant_face", "no_identity_signals"]
-                if explicit:
-                    basis.insert(0, "explicit_filename")
-                else:
-                    basis.append("short_background_text" if rows else "no_text")
-                classification_evidence[doc["id"]] = {
-                    "classification_basis": basis,
-                    "classification_confidence": .95 if explicit else .86 if rows else .90,
-                }
+            elif not cache_backfill and kind in ("other", "image_unclassified") and path is not None:
+                portrait = portrait_assessment(path, doc["filename"], rows, model_dir=face_models)
+                if portrait["is_portrait"]:
+                    kind = "person_photo"
+                    classification_evidence[doc["id"]] = {
+                        "classification_basis": portrait["basis"],
+                        "classification_confidence": portrait["confidence"],
+                    }
+                elif portrait["reason"] == "portrait_review":
+                    # 只提示确认材料类型，不能自动关联人员或当作无文字护照补页。
+                    classification_evidence[doc["id"]] = {"portrait_review": True}
         if kind in intake_rules.CORPORATE:
             analysis = sorting_subject.subject_analysis(rows, kind)
             subject_analyses[doc["id"]] = analysis
@@ -419,7 +416,7 @@ cache_backfill 仅用于离线历史重算：旧类型只提示核对范围，�
         if kind == "other" and (doc["filename"].lower().endswith(".txt") or Path(doc["filename"]).suffix.lower() in OFFICE_MIME) and any(case_core_fields.contacts(rows)):
             kind = "contact_note"
         rows_by_id[doc["id"]] = rows
-        if routing.get("model_passport_probability") is not None:
+        if routing.get("model_passport_probability") is not None and doc["id"] not in classification_evidence:
             classification_evidence[doc["id"]] = {
                 "classification_basis": ["passport_model"],
                 "classification_confidence": round(float(routing["model_passport_probability"]), 2),
@@ -582,6 +579,7 @@ cache_backfill 仅用于离线历史重算：旧类型只提示核对范围，�
     no_text_images = [
         doc for doc in materials
         if doc["role"] == "primary"
+        and not document_results.get(doc["id"], {}).get("portrait_review")
         and document_results.get(doc["id"], {}).get("ocr_status") == "no_text"
         and classification.get(doc["id"], ("",))[0] in {
             "other", "identity_uncertain", "image_unclassified"}

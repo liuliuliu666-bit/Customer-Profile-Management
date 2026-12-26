@@ -732,11 +732,27 @@ class PassportMrzLayoutTest(TestCase):
             1: {"rows": [[row.text, row.page, row.location] for row in self.passport_rows()], "pages": ["text"]},
             2: {"rows": [], "pages": ["image"]},
         }
-        with patch.object(recognition.sorting_identity, "inspect"), patch.object(recognition, "portrait_material", return_value=True):
+        with patch.object(recognition.sorting_identity, "inspect"), patch("backend.app.services.sorting_photos._face_signal", return_value="strong"):
             _, checks, documents = recognition.extract_case(docs, texts, originals=Path("."))
 
         self.assertEqual(documents[2]["doc_type"], "person_photo")
         self.assertFalse(any(check["code"] == "passport_back_review" for check in checks))
+
+        with patch.object(recognition.sorting_identity, "inspect"), \
+                patch("backend.app.services.sorting_photos._face_signal", return_value="review"):
+            _, checks, documents = recognition.extract_case(docs, texts, originals=Path("."))
+        self.assertTrue(documents[2]["portrait_review"])
+        self.assertNotIn("person_link", documents[2])
+        self.assertFalse(any(check["code"] == "passport_back_review" for check in checks))
+        primary = [dict(item, role="primary") for item in documents.values()]
+        summary = recognition.case_requirements.summarize(primary, False, "same")
+        self.assertNotIn("法人照片", summary["missing"])
+        self.assertIn("法人照片待确认", summary["review"])
+        self.assertFalse(summary["auto_archive"]["ready"])
+        primary[1].update(reviewed_type="other", doc_type="other")
+        summary = recognition.case_requirements.summarize(primary, False, "same")
+        self.assertIn("法人照片", summary["missing"])
+        self.assertNotIn("法人照片待确认", summary["review"])
 
     def test_different_passport_number_enters_review(self):
         number, dob, expiry = "N7654321<", "850104", "280504"
@@ -1472,14 +1488,14 @@ class LabelledPortraitTest(TestCase):
             ("法人照片.jpg", ["SAMPLE WATERMARK"], "person_photo"),
             ("unmarked.jpg", ["SAMPLE WATERMARK"], "person_photo"),
             ("unmarked.jpg", ["SAMPLE WATERMARK", "LINE 2", "LINE 3", "LINE 4", "LINE 5", "LINE 6"], "person_photo"),
-            ("unmarked.jpg", [f"LINE {index}" for index in range(1, 14)], "other"),
+            ("unmarked.jpg", [f"LINE {index}" for index in range(1, 14)], "person_photo"),
             ("法人照片.jpg", ["CALIFORNIA DRIVER LICENSE", "DL D1234567", "DOB 03/04/1988"], "license"),
             ("法人照片.jpg", ["4dDLN D1234567"], "other"),
             ("法人照片.jpg", ["RESTRICTIONS: NONE", "ENDORSEMENTS: NONE"], "license_back"),
         ]
         for name, lines, expected in fixtures:
             with (self.subTest(lines=lines),
-                  patch.object(sorting_photos, "has_person_photo", return_value=True),
+                  patch.object(sorting_photos, "_face_signal", return_value="strong"),
                   patch.object(sorting_identity, "barcode", return_value=None)):
                 doc = {"id": 1, "role": "primary", "filename": name, "path": "image.jpg"}
                 raw = {"rows": [[text, 1, index] for index, text in enumerate(lines, 1)], "pages": ["image"]}
@@ -1542,7 +1558,7 @@ class LicenseBackPairingTest(TestCase):
                     "dob": "1988-03-04", "issue": "2023-03-04", "expiry": "2027-03-04",
                 }
         with patch.object(sorting_identity, "inspect", side_effect=inspect), \
-                patch.object(recognition, "portrait_material", return_value=portrait):
+                patch("backend.app.services.sorting_photos._face_signal", return_value="strong" if portrait else "none"):
             return recognition.extract_case(docs, texts, today=date(2026, 11, 28),
                                             originals=Path("."))
 
