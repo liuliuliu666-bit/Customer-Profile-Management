@@ -614,7 +614,7 @@ MATERIAL_TYPES = {
     "power_of_attorney": "授权委托书",
     "annual_report": "年度报告",
     "tax_return": "税务申报表",
-    "ein_notice": "ein", "articles": "公司章程", "statement": "信息声明",
+    "ein_notice": "ein", "articles": "公司章程", "statement": "信息申报表",
     "registration": "公司登记", "application_notice": "申请通知书",
     "license": "法人驾照正面", "passport": "法人护照",
     "contact_note": "联系方式", "credit_report": "法人信誉报告",

@@ -41,7 +41,7 @@ const documents = computed(() => (batch.value?.documents ?? []).filter(doc => fi
   (filter.value === "exceptions" && ["pending", "failed"].includes(doc.status))));
 const documentsById = computed(() => new Map(batch.value?.documents.map(doc => [doc.id, doc])));
 const labels: Record<string, string> = { ein_notice: "税号信", articles: "公司章程", registration: "公司登记",
-  statement: "信息声明", application_notice: "申请通知书", license: "驾照", passport: "护照", other: "待分类",
+  statement: "信息申报表", application_notice: "申请通知书", license: "驾照", passport: "护照", other: "待分类",
   identity_uncertain: "证件待分类", person_photo: "法人照片", contact_note: "联系方式", credit_report: "法人信誉报告",
   customs_bond: "海关保证书", customs_bond_application: "海关保证书申请", residence_card: "永久居民卡",
   identity_photo: "证件照片",

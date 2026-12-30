@@ -2,7 +2,7 @@
 import { randomUUID } from "node:crypto";
 
 const names = ["EXAMPLE COAST LLC", "NORTH RIDGE LLC"];
-const types = { ein_notice: "ein", articles: "公司章程", statement: "信息声明", registration: "公司登记",
+const types = { ein_notice: "ein", articles: "公司章程", statement: "信息申报表", registration: "公司登记",
   application_notice: "申请通知书", license: "法人驾照正面", passport: "法人护照", contact_note: "联系方式",
   credit_report: "法人信誉报告", person_photo: "法人照片", other: "其他材料",
   license_back: "法人驾照反面", ssn_record: "ssn", search_capture: "查重",

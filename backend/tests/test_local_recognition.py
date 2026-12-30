@@ -1507,7 +1507,7 @@ class LabelledPortraitTest(TestCase):
             "search_capture": "查重", "address_check": "地址查验", "street_view": "地址街景",
             "license_back": "法人驾照反面", "credit_report": "法人信誉报告", "person_photo": "法人照片",
             "property_info": "房产信息", "articles": "公司章程", "application_notice": "申请通知书",
-            "ssn_record": "ssn",
+            "statement": "信息申报表", "ssn_record": "ssn",
         }
         for kind, label in labels.items():
             self.assertEqual(recognition.TYPES[kind], label)

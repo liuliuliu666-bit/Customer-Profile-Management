@@ -282,6 +282,7 @@ class CasePackages(TestCase):
             "property_info": "房产信息.txt",
             "articles": "公司章程.pdf",
             "application_notice": "申请通知书.pdf",
+            "statement": "信息申报表.pdf",
             "ein_notice": "ein.pdf",
             "ssn_record": "ssn.txt",
         }
@@ -296,6 +297,9 @@ class CasePackages(TestCase):
             demo.attachment_name("SAMPLE LLC", "articles", ".PDF", 2),
             "SAMPLE LLC——公司章程2.pdf",
         )
+
+        self.assertEqual(demo.attachment_name("SAMPLE LLC", "statement", ".PDF", 2),
+                         "SAMPLE LLC——信息申报表2.pdf")
 
     def test_full_company_name_is_not_silently_truncated(self):
         name = "A" * 140 + " LLC"

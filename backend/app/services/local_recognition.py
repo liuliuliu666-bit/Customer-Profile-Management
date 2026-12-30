@@ -35,7 +35,7 @@ MIME = {".pdf": "application/pdf", ".jpg": "image/jpeg", ".jpeg": "image/jpeg",
         ".png": "image/png", ".gif": "image/gif", ".webp": "image/webp",
         ".bmp": "image/bmp", ".tif": "image/tiff", ".tiff": "image/tiff",
         ".txt": "text/plain", ".heic": "image/heic", ".heif": "image/heic", **OFFICE_MIME}
-TYPES = {"ein_notice": "EIN 税号信", "articles": "公司章程", "statement": "信息声明",
+TYPES = {"ein_notice": "EIN 税号信", "articles": "公司章程", "statement": demo.material_type("statement"),
          "registration": "公司登记", "license": "驾照",
          "passport": "护照", "license_back": "法人驾照反面", "identity_uncertain": "证件类型待确认",
          "contact_note": "联系方式",
