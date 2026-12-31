@@ -1136,7 +1136,7 @@ def _renew_item_lease(store, item_id, worker_id=None):
             db.execute("UPDATE address_evidence_items SET heartbeat_at=? WHERE id=?", (now, item_id))
 
 
-def _run_item(store, user, item_id):
+def _run_item(store, user, item_id, *, blocked_kinds=()):
     with store.db(write=True) as db:
         item = db.execute("""SELECT i.*,b.origin,b.worker_limit,b.cursor_item_id
                              FROM address_evidence_items i JOIN address_evidence_batches b
@@ -1158,8 +1158,12 @@ def _run_item(store, user, item_id):
         context.update(capture_item_id=item_id, capture_owner=item["lease_owner"])
         requested = json.loads(item["kinds_json"])
         waiting = {}
+        deferred = False
         for kind in requested:
             if kind in completed:
+                continue
+            if kind in blocked_kinds:
+                deferred = True
                 continue
             with store.db() as db:
                 current = db.execute("""SELECT i.status,b.status AS batch_status
@@ -1205,7 +1209,7 @@ def _run_item(store, user, item_id):
                             db.execute("""UPDATE address_evidence_items SET running_kind=NULL
                                 WHERE id=? AND lease_owner IS ?""", (item_id, item["lease_owner"]))
             except address_scheduler.SiteOccupied:
-                # 独立 Worker 在接管期间暂停认领。归还租约，避免一直续租空闲任务。
+                # 同一轮并发任务刚触发接管，归还租约，由下一轮按站点筛选。
                 with store.db(write=True) as db:
                     db.execute("""UPDATE address_evidence_items SET status='queued',lease_owner=NULL,
                                   lease_until=NULL,reason='等待其他档案释放验证窗口'
@@ -1256,6 +1260,14 @@ def _run_item(store, user, item_id):
                               SET status=?,pause_reason=?,updated_at=?
                               WHERE id=? AND status IN ('queued','running')""",
                            (status, reason, _now(), batch_id))
+            return
+        if deferred:
+            # 只归还当前租约，保留已采集站点；依赖公司详情的主体核验随后执行。
+            with store.db(write=True) as db:
+                db.execute("""UPDATE address_evidence_items SET status='queued',lease_owner=NULL,
+                              lease_until=NULL,reason='等待其他档案释放验证窗口'
+                              WHERE id=? AND status='running' AND lease_owner IS ?""",
+                           (item_id, item["lease_owner"]))
             return
         with store.db() as db:
             latest = {row["kind"]: row["status"] for row in db.execute(
@@ -1656,7 +1668,43 @@ def recover_expired(store):
                       WHERE status='running' AND lease_until IS NOT NULL AND lease_until<?""", (_now(),))
 
 
-def claim_items(store, worker_id, limit=2):
+def blocked_stations(store):
+    """独立 Worker 无在途采集时核对接管归属。取消只撤销窗口，不标记验证通过。"""
+    opened = SESSION.challenge_target
+    if not opened and not SESSION.takeover.is_set():
+        # 已验证的档案仍由 CLAIMABLE_BATCH 单独放行，不能被其他待验证档案阻塞。
+        return set()
+    with store.db() as db:
+        if opened:
+            item_id, challenge_id = map(int, opened[0].split(":"))
+            try:
+                _pending_challenge(db, item_id, challenge_id)
+            except ApiError as error:
+                if error.status != 409:
+                    raise
+                SESSION.release_challenge()
+                return set()
+        # 站点尚未打开验证窗口时，也要保留仍有排队任务的挑战。
+        domains = {KIND_DOMAINS[r[0]] for r in db.execute("""
+            SELECT DISTINCT c.kind FROM address_evidence_items i
+            JOIN address_evidence_batches b ON b.id=i.batch_id
+            JOIN address_evidence_challenges c ON c.case_no=i.case_no AND c.captured_at>=i.started_at
+            WHERE b.status='needs_login' AND i.status='queued' AND c.status='needs_login'
+              AND c.id=(SELECT MAX(x.id) FROM address_evidence_challenges x
+                        WHERE x.case_no=c.case_no AND x.kind=c.kind)
+              AND NOT EXISTS (SELECT 1 FROM json_each(i.completed_kinds_json) WHERE value=c.kind)
+        """) if r[0] in KIND_DOMAINS}
+    if SESSION.manual_login or SESSION.status == "needs_network":
+        return set(KINDS)
+    if not domains:
+        SESSION.release_challenge()
+    blocked = {kind for kind, domain in KIND_DOMAINS.items() if domain in domains}
+    if "opencorporates" in domains:
+        blocked.add("subject_verification")
+    return blocked
+
+
+def claim_items(store, worker_id, limit=2, *, blocked_kinds=()):
     recover_expired(store)
     now = _now()
     config = address_scheduler.settings(store)
@@ -1671,6 +1719,12 @@ def claim_items(store, worker_id, limit=2):
                    """(SELECT COUNT(*) FROM address_evidence_items active
                        WHERE active.batch_id=b.id AND active.status='running') < b.worker_limit"""]
         params = []
+        if blocked_kinds:
+            # 在 LIMIT 前过滤，防止队首只剩等待站点的档案被反复认领。
+            clauses.append("""EXISTS (SELECT 1 FROM json_each(i.kinds_json) k
+                WHERE k.value NOT IN (SELECT value FROM json_each(?))
+                AND k.value NOT IN (SELECT value FROM json_each(i.completed_kinds_json)))""")
+            params.append(json.dumps(sorted(blocked_kinds)))
         if pause_reason:
             clauses.append("b.origin='manual'")
         rows = db.execute("""SELECT i.id FROM address_evidence_items i

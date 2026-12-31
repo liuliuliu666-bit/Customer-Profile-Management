@@ -775,6 +775,45 @@ class EvidenceStoreTest(TestCase):
                     self.assertEqual(row["status"], "needs_review")
                     self.assertEqual(row["error"], reason)
 
+    def test_cancel_releases_window_and_other_sites_keep_progress(self):
+        with temporary_directory() as directory, patch.dict(os.environ, {"BOND_EVIDENCE_WORKER_MODE": "subprocess"}):
+            store, owner, other = self.make(directory)
+            number = store.store_upload(owner, payload("OTHER LLC", "102 SAMPLE STREET"), kind="client")["case"]["case_no"]
+            kind = "opencorporates_company"
+            with store.db(write=True) as db:
+                batch = address_evidence.insert_batch(db, owner, [number], (kind,), "manual", 1, None, None)
+                item = db.execute("SELECT id FROM address_evidence_items WHERE batch_id=?", (batch,)).fetchone()[0]
+                db.execute("UPDATE address_evidence_batches SET status='needs_login' WHERE id=?", (batch,))
+                db.execute("UPDATE address_evidence_items SET started_at=1 WHERE id=?", (item,))
+                db.execute("""INSERT INTO address_evidence_versions(case_no,kind,status,captured_at)
+                              VALUES (?,?,'needs_login',3)""", (number, kind))
+                second = address_evidence.insert_batch(db, owner, [other], address_evidence.KINDS, "manual", 1, None, None)
+                next_id = db.execute("SELECT id FROM address_evidence_items WHERE batch_id=?", (second,)).fetchone()[0]
+            address_evidence.record_challenge(store, number, kind, "needs_login", "test",
+                                              "https://opencorporates.com/companies?q=sample", {})
+            with store.db() as db:
+                cid = db.execute("SELECT id FROM address_evidence_challenges").fetchone()[0]
+            self.addCleanup(SESSION.release_challenge)
+            SESSION.last_domain = "opencorporates"
+            SESSION.require_human("test")
+            SESSION.challenge_target = (f"{item}:{cid}", "opencorporates", object())
+            SESSION.view_command = 123
+            blocked = address_evidence.blocked_stations(store)
+            self.assertTrue(SESSION.takeover.is_set())
+            self.assertEqual(address_evidence.claim_items(store, "worker", blocked_kinds=blocked), [next_id])
+            with patch.object(address_evidence, "_capture_one", return_value=("succeeded", 1)) as capture:
+                address_evidence._run_item(store, owner, next_id, blocked_kinds=blocked)
+                self.assertEqual([call.args[2] for call in capture.call_args_list], ["smarty_evidence", "street_view"])
+            self.assertEqual(address_evidence.claim_items(store, "worker", blocked_kinds=blocked), [])
+            address_evidence.command(store, owner, batch, "cancel")
+            self.assertFalse(address_evidence.blocked_stations(store))
+            self.assertFalse(SESSION.takeover.is_set())
+            self.assertIsNone(SESSION.view_command)
+            self.assertIsNone(SESSION.challenge_target)
+            self.assertEqual(address_evidence.claim_items(store, "worker"), [next_id])
+            with store.db() as db:
+                self.assertEqual(db.execute("SELECT status FROM address_evidence_challenges").fetchone()[0], "needs_login")
+
     def test_challenge_command_targets_waiting_item_and_resumes_after_site_check(self):
         with temporary_directory() as directory, patch.dict(os.environ, {"BOND_EVIDENCE_WORKER_MODE": "subprocess"}):
             store, owner, number = self.make(directory)

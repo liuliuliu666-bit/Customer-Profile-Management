@@ -216,6 +216,7 @@ class BrowserSession:
         self._domain_locks = {}
         self._launch = RLock()
         self.takeover = Event()
+        self.manual_login = False
         self.challenge_target = None
         self.challenge_url = None
         self.view_command = None
@@ -367,13 +368,16 @@ class BrowserSession:
         if domain not in DOMAINS:
             raise ValueError("unknown_browser_domain")
         async with self._domain_locks[domain]:
-            self.last_domain = domain
+            # 其他站点继续采集时，不覆盖人工验证的站点和提示。
+            if not self.takeover.is_set() or self.manual_login:
+                self.last_domain = domain
             page = self._pages.get(domain)
             if page is None or page.is_closed():
                 page = await self._new_page(domain)
                 self._pages[domain] = page
-            await page.bring_to_front()
-            self._set("running")
+            if not self.takeover.is_set() or self.last_domain == domain:
+                await page.bring_to_front()
+                self._set("running")
             try:
                 yield page
             finally:
@@ -405,8 +409,12 @@ class BrowserSession:
             return self.snapshot()
 
     def open_login(self, domain=None):
+        self.manual_login = True
         domain = domain if domain in DOMAINS else self.last_domain if self.last_domain in DOMAINS else "opencorporates"
-        return self.run(self._open_login(domain))
+        try:
+            return self.run(self._open_login(domain))
+        finally:
+            self.manual_login = self.takeover.is_set()
 
     async def _open_challenge(self, domain, url, target):
         await self._ensure_visible()
@@ -429,6 +437,8 @@ class BrowserSession:
                     raise BrowserUnavailable(f"未能到达站点验证页（{detail}）。任务仍在等待验证，请重试。") from None
             await page.bring_to_front()
             self.challenge_target = (target, domain, page)
+            self.last_domain = domain
+            self.manual_login = False
             self.challenge_url = url
             state, reason = await challenge_state(page)
             if state == "site_busy":
@@ -469,6 +479,7 @@ class BrowserSession:
         return self.run(self._verify_challenge(target), timeout=12)
 
     def release_challenge(self):
+        self.manual_login = False
         self.view_command = None
         self.challenge_url = None
         self.challenge_target = None
@@ -582,6 +593,7 @@ class BrowserSession:
         self._loop = self._thread = self._playwright = self._browser = self._context = None
         self._pages = {}
         self.challenge_target = None
+        self.manual_login = False
         self.takeover.clear()
 
 

@@ -142,9 +142,9 @@ class EvidenceWorker:
         if not self.browser_available:
             self.start_maintenance_browser()
 
-    def run_item(self, item_id):
+    def run_item(self, item_id, blocked_kinds=()):
         try:
-            address_evidence._run_item(self.store, BATCH_WORKER_USER, item_id)
+            address_evidence._run_item(self.store, BATCH_WORKER_USER, item_id, blocked_kinds=blocked_kinds)
         except BrowserUnavailable as error:
             self.browser_available = False
             self._set("failed", str(error))
@@ -203,18 +203,20 @@ class EvidenceWorker:
                     self.process_commands()
                 except Exception as error:
                     self._set("failed", f"命令处理失败：{type(error).__name__}: {error}")
-                if self.browser_available and not SESSION.takeover.is_set():
+                # 在途任务可能尚未持久化挑战，等其归还租约后再判断接管是否失效。
+                if self.browser_available and (not futures or not SESSION.takeover.is_set()):
                     config = address_scheduler.settings(self.store)
                     slots = config["max_workers"] - len(futures)
                     if slots > 0:
                         try:
+                            blocked = address_evidence.blocked_stations(self.store)
                             item_ids = address_evidence.claim_items(
-                                self.store, self.worker_id, slots)
+                                self.store, self.worker_id, slots, blocked_kinds=blocked)
                         except Exception as error:
                             self._set("failed", f"队列认领失败：{type(error).__name__}: {error}")
                             item_ids = []
                         for item_id in item_ids:
-                            futures[item_id] = self.driver.submit(self.run_item, item_id)
+                            futures[item_id] = self.driver.submit(self.run_item, item_id, blocked)
                 if futures:
                     done, _ = wait(tuple(futures.values()), timeout=1)
                     address_evidence.renew_leases(self.store, self.worker_id, list(futures))
